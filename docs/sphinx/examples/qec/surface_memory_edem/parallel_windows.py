@@ -4,7 +4,7 @@
 # This source code and the accompanying materials are made available under
 # the terms of the Apache License 2.0 which accompanies this distribution.
 # ============================================================================ #
-"""Build reusable A/B windows and check task-side updates with fixed estimates."""
+"""Compare monolithic decoding with three A windows followed by two B windows."""
 
 import argparse
 from collections import Counter
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import cudaq_edem as edem
+import numpy as np
 
 
 def coordinate(binding):
@@ -39,30 +40,43 @@ class ParallelMemory:
     dem: edem.DEM
     a0: edem.Window
     a1: edem.Window
-    b: edem.Window
+    a2: edem.Window
+    b0: edem.Window
+    b1: edem.Window
     sources: tuple
     detectors: tuple
     observables: tuple
 
+    @property
+    def windows(self):
+        return self.a0, self.a1, self.a2, self.b0, self.b1
+
 
 def build_windows(prep, sec, mz, region_rounds=3):
-    """Two A endcaps and one B seam; all intervals use occurrence order."""
+    """Three A regions and two B seams; intervals use occurrence order."""
     if not isinstance(region_rounds, int) or region_rounds < 1:
         raise ValueError("region_rounds must be a positive integer")
     r = region_rounds
-    program = [prep] + [sec] * (6 * r - 2) + [mz]
+    program = [prep] + [sec] * (9 * r - 2) + [mz]
 
-    def project(begin, end, commit_begin, commit_end, smooth=False):
+    def project(begin,
+                end,
+                commit_begin,
+                commit_end,
+                smooth=False,
+                detector_end=None):
         tail = edem.compose_chain(program[end:]) if end < len(program) else None
         imports = []
         for kind, attribute in ((edem.PortKind.DETECTOR, "detectors"),
                                 (edem.PortKind.OBSERVABLE, "observables")):
             if kind == edem.PortKind.DETECTOR and not smooth:
                 continue
+            stop = detector_end if kind == edem.PortKind.DETECTOR else len(
+                program)
             imports.extend(
                 edem.WindowImport(edem.Endpoint(kind, port), binding)
                 for port, binding in enumerate(
-                    bindings(program, end, len(program), attribute)))
+                    bindings(program, end, stop, attribute)))
         return edem.project_window(
             edem.compose_chain(program[begin:end]),
             occurrences=[
@@ -87,15 +101,17 @@ def build_windows(prep, sec, mz, region_rounds=3):
     # A windows overlap B's candidates but commit only their own regions.
     # Physical endcaps extend A's commit regions to cover preparation/readout.
     a0 = project(0, 3 * r, 0, 2 * r)
-    a1 = project(3 * r, 6 * r, 4 * r, 6 * r)
-    b = project(2 * r, 4 * r, 2 * r, 4 * r, smooth=True)
+    a1 = project(3 * r, 6 * r, 4 * r, 5 * r)
+    a2 = project(6 * r, 9 * r, 7 * r, 9 * r)
+    b0 = project(2 * r, 4 * r, 2 * r, 4 * r, smooth=True, detector_end=5 * r)
+    b1 = project(5 * r, 7 * r, 5 * r, 7 * r, smooth=True, detector_end=9 * r)
     # [End Windows]
     memory = ParallelMemory(edem.project_DEM(edem.compose_chain(program)), a0,
-                            a1, b, coordinates(program, "faults"),
+                            a1, a2, b0, b1, coordinates(program, "faults"),
                             coordinates(program, "detectors"),
                             coordinates(program, "observables"))
     ownership = Counter()
-    for window in (a0, a1, b):
+    for window in memory.windows:
         sources = window.source_bindings
         ownership.update(
             coordinate(sources[column]) for column in window.commit_columns)
@@ -153,29 +169,168 @@ def check_fixed_estimates(memory, estimates):
             for source in window.source_bindings
         ]
 
-    # [Begin Updates]
-    # These two solves can run independently. The fixture supplies estimates;
-    # a decoder would return vectors in each window's candidate-column basis.
     left, left_o = committed_response(memory.a0, candidate_estimates(memory.a0))
-    right, right_o = committed_response(memory.a1,
-                                        candidate_estimates(memory.a1))
-    # B becomes ready after its own detector data and both A results exist.
-    b_detectors = update_detectors(memory.b, raw, left, right)
-    seam, seam_o = committed_response(memory.b, candidate_estimates(memory.b))
-    assert b_detectors == [
-        seam[coordinate(row)] for row in memory.b.detector_bindings
-    ]
-    # [End Updates]
+    middle, middle_o = committed_response(memory.a1,
+                                          candidate_estimates(memory.a1))
+    right, right_o = committed_response(memory.a2,
+                                        candidate_estimates(memory.a2))
+    b0_detectors = update_detectors(memory.b0, raw, left, middle)
+    b1_detectors = update_detectors(memory.b1, raw, middle, right)
+    seam0, seam0_o = committed_response(memory.b0,
+                                        candidate_estimates(memory.b0))
+    seam1, seam1_o = committed_response(memory.b1,
+                                        candidate_estimates(memory.b1))
+    for window, detectors, response_part in ((memory.b0, b0_detectors, seam0),
+                                             (memory.b1, b1_detectors, seam1)):
+        assert detectors == [
+            response_part[coordinate(row)] for row in window.detector_bindings
+        ]
     summed = []
-    for keys, parts in ((memory.detectors, (left, right, seam)),
-                        (memory.observables, (left_o, right_o, seam_o))):
+    for keys, parts in ((memory.detectors, (left, middle, right, seam0, seam1)),
+                        (memory.observables, (left_o, middle_o, right_o,
+                                              seam0_o, seam1_o))):
         for key in keys:
             value = 0
             for part in parts:
                 value ^= part.get(key, 0)
             summed.append(value)
     assert summed == response
-    return b_detectors
+    return b0_detectors, b1_detectors
+
+
+def dem_matrices(model):
+    """Materialize a closed independent DEM's H, O and rates for QEC."""
+    widths = [fault.size for fault in model.faults]
+    columns = sum(widths)
+    offsets = np.cumsum([0] + widths[:-1])
+    H = np.zeros((sum(model.detectors), columns), dtype=np.uint8)
+    O = np.zeros((sum(model.observables), columns), dtype=np.uint8)
+    row_offsets = {}
+    for kind, sizes in ((edem.PortKind.DETECTOR, model.detectors),
+                        (edem.PortKind.OBSERVABLE, model.observables)):
+        start = 0
+        for port, width in enumerate(sizes):
+            row_offsets[kind, port] = start
+            start += width
+    for block in model.blocks:
+        target = H if block.output.kind == edem.PortKind.DETECTOR else O
+        start = row_offsets[block.output.kind, block.output.index]
+        for row, column in block.matrix.entries:
+            target[start + row, offsets[block.input.index] + column] = 1
+    probabilities = np.zeros(columns, dtype=np.float64)
+    for offset, fault in zip(offsets, model.faults):
+        for group in fault.groups:
+            assert group.kind == edem.GroupKind.INDEPENDENT
+            for column, probability in zip(group.fault_ids,
+                                           group.probabilities):
+                probabilities[offset + column] = probability
+    return H, O, probabilities
+
+
+@dataclass
+class MatchingDecoder:
+    decoder: object
+    columns: np.ndarray
+    O: np.ndarray
+
+    def decode(self, syndrome):
+        result = self.decoder.decode([float(value) for value in syndrome])
+        # Scatter the backend's errors into the DEM's original column order.
+        estimates = np.zeros(self.O.shape[1], dtype=np.uint8)
+        estimates[self.columns] = np.asarray(result.result) > .5
+        return estimates.tolist(), result.converged
+
+
+def matching_decoder(independent):
+    import cudaq_qec as qec
+
+    H, O, probabilities = dem_matrices(independent)
+    # PyMatching requires one or two detector entries per column. Silent and
+    # zero-probability candidates have estimate zero but retain their positions.
+    columns = np.flatnonzero(H.any(axis=0) & (probabilities > 0))
+    decoder = qec.get_decoder("pymatching",
+                              H[:, columns],
+                              O=O[:, columns],
+                              error_rate_vec=probabilities[columns],
+                              output="errors",
+                              merge_strategy="smallest_weight")
+    return MatchingDecoder(decoder, columns, O)
+
+
+def decode_window(window, decoder, values, *deltas):
+    syndrome = update_detectors(window, values, *deltas)
+    estimates, converged = decoder.decode(syndrome)
+    delta, flips = committed_response(window, estimates)
+    return delta, flips, converged
+
+
+def decode_two_stage(memory, decoders, raw):
+    decode_a0, decode_a1, decode_a2, decode_b0, decode_b1 = decoders
+    # [Begin Updates]
+    # Three independent A decodes, each committing only its own region.
+    d0, o0, c0 = decode_window(memory.a0, decode_a0, raw)
+    d1, o1, c1 = decode_window(memory.a1, decode_a1, raw)
+    d2, o2, c2 = decode_window(memory.a2, decode_a2, raw)
+    # Each B receives the detector deltas from its two adjacent A windows.
+    d3, o3, c3 = decode_window(memory.b0, decode_b0, raw, d0, d1)
+    d4, o4, c4 = decode_window(memory.b1, decode_b1, raw, d1, d2)
+    flips = [
+        o0[key] ^ o1[key] ^ o2[key] ^ o3[key] ^ o4[key]
+        for key in memory.observables
+    ]
+    # [End Updates]
+    converged = all((c0, c1, c2, c3, c4))
+    if converged:
+        assert all(
+            raw[key] == (d0.get(key, 0) ^ d1.get(key, 0) ^ d2.get(key, 0) ^
+                         d3.get(key, 0) ^ d4.get(key, 0))
+            for key in memory.detectors)
+    return flips, converged
+
+
+def compare_decoding(memory, shots=1000, seed=13):
+    import cudaq_qec as qec
+
+    independent = edem.factorize_dem(memory.dem)
+    # Only the full sampler's DEM is coalesced. Window candidates and commit
+    # selections keep their column coordinates throughout decoder preparation.
+    sampling_dem, _ = edem.coalesce_dem_columns(independent)
+    H, O, probabilities = dem_matrices(sampling_dem)
+    # [Begin Comparison]
+    detectors, faults = qec.dem_sampling(H,
+                                         shots,
+                                         probabilities,
+                                         seed=seed,
+                                         backend="cpu")
+    truth = (faults @ O.T) % 2
+    full_decoder = matching_decoder(independent)
+    decoders = [
+        matching_decoder(edem.factorize_dem(window.dem))
+        for window in memory.windows
+    ]
+    counts = dict(shots=shots,
+                  monolithic_failures=0,
+                  two_stage_failures=0,
+                  prediction_disagreements=0,
+                  monolithic_nonconverged=0,
+                  two_stage_nonconverged=0)
+    for shot in range(shots):
+        syndrome = detectors[shot]
+        estimates, full_ok = full_decoder.decode(syndrome)
+        full_flips = (
+            full_decoder.O @ np.asarray(estimates, dtype=np.uint8)) % 2
+        raw = dict(zip(memory.detectors, syndrome.tolist()))
+        staged_flips, staged_ok = decode_two_stage(memory, decoders, raw)
+        counts["monolithic_failures"] += int(not full_ok or
+                                             np.any(full_flips != truth[shot]))
+        counts["two_stage_failures"] += int(not staged_ok or
+                                            np.any(staged_flips != truth[shot]))
+        counts["prediction_disagreements"] += int(
+            np.any(full_flips != staged_flips))
+        counts["monolithic_nonconverged"] += int(not full_ok)
+        counts["two_stage_nonconverged"] += int(not staged_ok)
+    # [End Comparison]
+    return counts
 
 
 def main(argv=None):
@@ -183,24 +338,31 @@ def main(argv=None):
     parser.add_argument("directory",
                         type=Path,
                         help="Directory of gadget EDEMs")
+    parser.add_argument("--region-rounds", type=int, default=3)
+    parser.add_argument("--shots", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=13)
     args = parser.parse_args(argv)
+    if args.region_rounds < 1 or args.shots < 1:
+        parser.error("--region-rounds and --shots must be positive")
     prep, sec, mz = (edem.EDEM.from_bytes(
         (args.directory / f"{name}.edemb").read_bytes())
                      for name in ("prep", "sec", "mz"))
-    memory = build_windows(prep, sec, mz)
-    # A deterministic candidate pattern, with one alternative per fault port.
-    widths = Counter(key[:2] for key in memory.sources)
-    estimates = {
-        key: 1
-        for key in memory.sources
-        if key[2] == (17 * key[0]) % widths[key[:2]]
-    }
-    check_fixed_estimates(memory, estimates)
-    for name, window in (("A0", memory.a0), ("A1", memory.a1), ("B", memory.b)):
-        print(f"{name}: {len(window.source_bindings)} candidates, "
-              f"{len(window.detector_bindings)} detector rows, "
-              f"{len(window.commit_columns)} committed columns")
-    print("A/B fixed-estimate updates and observable sum match the full DEM")
+    memory = build_windows(prep, sec, mz, args.region_rounds)
+    for name, window in zip(("A0", "A1", "A2", "B0", "B1"), memory.windows):
+        print(
+            f"{name}: {len(window.source_bindings)} candidates, "
+            f"{len(window.detector_bindings)} detector rows, "
+            f"{len(window.commit_columns)} committed columns",
+            flush=True)
+    counts = compare_decoding(memory, args.shots, args.seed)
+    print(f"shots: {args.shots} (seed {args.seed})")
+    for label in ("monolithic", "two_stage"):
+        failures = counts[f"{label}_failures"]
+        print(f"{label}: {failures} logical failures, "
+              f"rate {failures / args.shots:.6g}, "
+              f"{counts[f'{label}_nonconverged']} nonconverged")
+    print(f"logical prediction disagreements: "
+          f"{counts['prediction_disagreements']}")
 
 
 if __name__ == "__main__":
