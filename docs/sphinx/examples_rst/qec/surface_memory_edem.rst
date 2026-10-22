@@ -115,3 +115,73 @@ converge. The reported rate is per complete memory experiment, rather than
 per extraction round.
 
 For the introductory composition example, see :ref:`edem_composition_example`.
+
+Reusable problems for two-stage parallel decoding
++++++++++++++++++++++++++++++++++++++++++++++++++
+
+:download:`parallel_windows.py <../../examples/qec/surface_memory_edem/parallel_windows.py>`
+loads the same three gadget files and manually constructs two layer A windows
+and one layer B window. This step requires ``cudaq-edem`` with ``project_window``
+and ``Window`` support. Run it after compiling the gadget files:
+
+.. code-block:: bash
+
+   python3 parallel_windows.py surface-memory
+
+The recipe has eighteen occurrences: preparation, sixteen SECs, and readout.
+Preparation and readout include extraction, as above. Occurrence IDs distinguish
+repeated uses of the same SEC definition:
+
+.. code-block:: text
+
+   occurrences:   1--6     7--9     10--12     13--18
+   A0:            commit   buffer
+   A1:                              buffer     commit
+   B:                      commit   commit
+
+The two A windows can decode independently. Their physical endcaps include
+preparation and readout; their internal cuts are rough. A1's rough input adds
+independent boundary candidates with explicit prior 0.5. Each A window commits
+only original fault columns in its commit region. Buffer estimates and
+artificial boundary estimates are masked out before applying H or O.
+
+The B window owns occurrences 7--12 and has smooth cuts. It imports detector
+responses from occurrences 13--18 without importing their fault candidates or
+laws. All windows include the final observable response to their own sources,
+using continuation context where needed. Fault columns and exclusive groups
+remain intact; there is no automatic factorization or column coalescing.
+
+.. literalinclude:: ../../examples/qec/surface_memory_edem/parallel_windows.py
+   :language: python
+   :start-after: [Begin Windows]
+   :end-before: [End Windows]
+   :dedent: 4
+
+The native window provides H, O, exact fault laws, commit columns, occurrence
+zones, and source and row bindings. A task aligns detector values by
+``(occurrence, local_port, coordinate)``. The task graph owns its mutable buffers,
+detector updates, dependencies and routing. B becomes ready once its detector
+data and both adjacent A results are available. Updating B's detector buffer
+XORs away both A windows' committed detector responses, including contributions
+to imported rows. A missing detector value is an error; a zero value is valid
+data.
+
+.. literalinclude:: ../../examples/qec/surface_memory_edem/parallel_windows.py
+   :language: python
+   :start-after: [Begin Updates]
+   :end-before: [End Updates]
+   :dedent: 4
+
+This fixture supplies fixed candidate estimates to check the algebra. It does
+not run a decoder or measure decoding accuracy. Under identical commitments,
+the three windows' detector responses and observable corrections must XOR to
+the full memory DEM's response. The example also checks that every original
+source is committed exactly once. Its tests cover distance-three and
+distance-five circuits, faults crossing both cuts, unchanged exclusive laws,
+and reusable windows across different input buffers.
+
+To attach a decoder, return candidate estimates in the window's original
+source-column basis before applying its commit selection. An observable-only
+result is insufficient. If a backend changes the column basis, it must map its
+estimates back explicitly. Per-shot measurement maps and a scheduled task graph
+are outside this fixture.
