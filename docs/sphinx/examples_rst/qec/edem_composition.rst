@@ -48,7 +48,7 @@ Compose, project, and sample
 ++++++++++++++++++++++++++++
 
 The fixture's ``memory_experiment`` helper creates the occurrence list. The
-library's ``compose_chain`` connects the gadgets, and ``cudaq_edem_is_dem``
+library's ``compose_chain`` connects the EDEM interfaces, and ``cudaq_edem_is_dem``
 checks that the resulting model has no exposed input or output code boundary.
 Strict ``project_DEM`` requires this closure and preserves the original fault
 columns and their exact laws.
@@ -100,3 +100,5 @@ are flips relative to the ideal readout.
 
 For the conversion interface, see :ref:`edem_conversion_cpp_api`. For more
 sampling examples, see :ref:`dem_sampling_example`.
+For compiled surface-code gadgets and a complete decoding experiment, see
+:ref:`surface_memory_edem_example`.
