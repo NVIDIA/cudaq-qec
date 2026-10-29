@@ -42,8 +42,10 @@ std::vector<size_t> row_offsets(const cudaq_edem_view &value, uint32_t kind,
     cudaq_gf2_wire wire;
     uint32_t width;
     uint64_t offset;
-    check(cudaq_edem_resolve_endpoint(&value, 1, {kind, i}, &wire));
-    check(cudaq_gf2_map_get_wire(&value.map, 1, wire, &width, &offset));
+    check(cudaq_edem_resolve_endpoint(&value, CUDAQ_EDEM_OUTPUT, {kind, i},
+                                      &wire));
+    check(cudaq_gf2_map_get_wire(&value.map, CUDAQ_GF2_OUTPUT, wire, &width,
+                                 &offset));
     offsets.push_back(append(offsets.back(), width));
   }
   return offsets;
@@ -70,16 +72,17 @@ detector_error_model dem_from_edem(const cudaq_edem_dem_view &projected) {
   cudaq_edem_shape shape;
   check(cudaq_edem_get_shape(&value, &shape));
   auto detectors =
-      row_offsets(value, CUDAQ_EDEM_DETECTOR, shape.detector_ports);
+      row_offsets(value, CUDAQ_EDEM_DETECTOR, shape.detector_ports_count);
   auto observables =
-      row_offsets(value, CUDAQ_EDEM_OBSERVABLE, shape.observable_ports);
-  auto successes = row_offsets(value, CUDAQ_EDEM_SUCCESS, shape.success_ports);
+      row_offsets(value, CUDAQ_EDEM_OBSERVABLE, shape.observable_ports_count);
+  auto successes =
+      row_offsets(value, CUDAQ_EDEM_SUCCESS, shape.success_ports_count);
   if (successes.back())
     throw std::invalid_argument("QEC DEM has no success outputs; choose a "
                                 "success/postselection policy first");
   std::vector<size_t> columns{0};
-  columns.reserve(size_t{shape.fault_ports} + 1);
-  for (uint32_t p = 0; p < shape.fault_ports; ++p) {
+  columns.reserve(size_t{shape.fault_ports_count} + 1);
+  for (uint32_t p = 0; p < shape.fault_ports_count; ++p) {
     uint32_t size, groups;
     check(cudaq_edem_get_fault(&value, p, &size, &groups));
     columns.push_back(append(columns.back(), size));
@@ -91,7 +94,7 @@ detector_error_model dem_from_edem(const cudaq_edem_dem_view &projected) {
   result.error_rates.resize(columns.back());
   result.error_ids.emplace(columns.back());
   size_t next_id = 0;
-  for (uint32_t p = 0; p < shape.fault_ports; ++p) {
+  for (uint32_t p = 0; p < shape.fault_ports_count; ++p) {
     uint32_t size, groups;
     check(cudaq_edem_get_fault(&value, p, &size, &groups));
     for (uint32_t g = 0; g < groups; ++g) {
@@ -110,11 +113,13 @@ detector_error_model dem_from_edem(const cudaq_edem_dem_view &projected) {
   cudaq_gf2_map_shape map;
   check(cudaq_gf2_map_get_shape(&value.map, &map));
   for (uint64_t b = 0; b < map.block_count; ++b) {
-    cudaq_gf2_map_block block;
+    cudaq_gf2_map_matrix_block block;
     cudaq_edem_endpoint input, output;
-    check(cudaq_gf2_map_get_block(&value.map, b, &block));
-    check(cudaq_edem_describe_wire(&value, 0, block.input, &input));
-    check(cudaq_edem_describe_wire(&value, 1, block.output, &output));
+    check(cudaq_gf2_map_get_matrix_block(&value.map, b, &block));
+    check(cudaq_edem_describe_wire(&value, CUDAQ_EDEM_INPUT, block.input,
+                                   &input));
+    check(cudaq_edem_describe_wire(&value, CUDAQ_EDEM_OUTPUT, block.output,
+                                   &output));
     auto &target = output.kind == CUDAQ_EDEM_DETECTOR
                        ? result.detector_error_matrix
                        : result.observables_flips_matrix;

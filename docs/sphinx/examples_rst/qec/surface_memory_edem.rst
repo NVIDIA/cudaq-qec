@@ -120,36 +120,61 @@ Reusable problems for two-stage parallel decoding
 +++++++++++++++++++++++++++++++++++++++++++++++++
 
 :download:`parallel_windows.py <../../examples/qec/surface_memory_edem/parallel_windows.py>`
-loads the same three gadget files and manually constructs two layer A windows
-and one layer B window. This step requires ``cudaq-edem`` with ``project_window``
-and ``Window`` support. Run it after compiling the gadget files:
+loads the same three gadget files and constructs three layer A windows and two
+layer B windows. It also composes the full monolithic DEM, samples it with
+QEC's CPU DEM sampler, and decodes the same shots with both workflows. This
+step requires CUDA-Q QEC with its PyMatching plugin and ``cudaq-edem`` with
+``project_window`` and ``Window`` support. Run it after compiling the gadgets:
 
 .. code-block:: bash
 
-   python3 parallel_windows.py surface-memory
+   python3 parallel_windows.py surface-memory --shots 10000 --seed 13
 
-The recipe has eighteen occurrences: preparation, sixteen SECs, and readout.
-Preparation and readout include extraction, as above. Occurrence IDs distinguish
-repeated uses of the same SEC definition:
+The default recipe has twenty-seven occurrences: preparation, twenty-five SECs,
+and readout. Preparation and readout each include extraction, as above.
+Occurrence IDs distinguish repeated uses of the same SEC definition:
 
-.. code-block:: text
+.. list-table:: Five decoder problems
+   :header-rows: 1
+   :widths: 12 25 25 38
 
-   occurrences:   1--6     7--9     10--12     13--18
-   A0:            commit   buffer
-   A1:                              buffer     commit
-   B:                      commit   commit
+   * - Window
+     - Candidate occurrences
+     - Commit occurrences
+     - Imported detector occurrences
+   * - A0
+     - 1--9
+     - 1--6
+     - None
+   * - A1
+     - 10--18
+     - 13--15
+     - None
+   * - A2
+     - 19--27
+     - 22--27
+     - None
+   * - B0
+     - 7--12
+     - 7--12
+     - 13--15
+   * - B1
+     - 16--21
+     - 16--21
+     - 22--27
 
-The two A windows can decode independently. Their physical endcaps include
-preparation and readout; their internal cuts are rough. A1's rough input adds
-independent boundary candidates with explicit prior 0.5. Each A window commits
-only original fault columns in its commit region. Buffer estimates and
-artificial boundary estimates are masked out before applying H or O.
+The three A windows decode first. Their physical endcaps include preparation
+and readout; their internal cuts are rough. A1 and A2 add independent boundary
+candidates at their rough inputs, with explicit prior 0.5. Each A window commits
+only fault columns in its commit region. Buffer and artificial boundary estimates
+are masked out before applying H or O.
 
-The B window owns occurrences 7--12 and has smooth cuts. It imports detector
-responses from occurrences 13--18 without importing their fault candidates or
-laws. All windows include the final observable response to their own sources,
-using continuation context where needed. Fault columns and exclusive groups
-remain intact; there is no automatic factorization or column coalescing.
+Each B window has smooth cuts and imports detector rows from its adjacent A
+commit region, without importing that region's fault candidates or laws.
+B0 uses detector deltas from A0 and A1; B1 uses deltas from A1 and A2. All five
+windows include the final observable response to their own sources, using
+continuation context where needed. The native windows retain their fault columns,
+exclusive groups, zones, and selections.
 
 .. literalinclude:: ../../examples/qec/surface_memory_edem/parallel_windows.py
    :language: python
@@ -157,14 +182,26 @@ remain intact; there is no automatic factorization or column coalescing.
    :end-before: [End Windows]
    :dedent: 4
 
-The native window provides H, O, exact fault laws, commit columns, occurrence
-zones, and source and row bindings. A task aligns detector values by
-``(occurrence, local_port, coordinate)``. The task graph owns its mutable buffers,
-detector updates, dependencies and routing. B becomes ready once its detector
-data and both adjacent A results are available. Updating B's detector buffer
-XORs away both A windows' committed detector responses, including contributions
-to imported rows. A missing detector value is an error; a zero value is valid
-data.
+``prepare_windows`` uses ``(occurrence, local_port, coordinate)`` bindings to
+prepare array indices for raw detector gathers and A-to-B detector updates.
+It checks every committed column's detector and observable responses against
+the full DEM, including responses beyond the window's buffer. It also checks
+exactly-once commitment and that each B window's rows depend only on its own
+faults and the two adjacent A commit regions. Missing raw rows, incorrect
+bindings, and insufficient response coverage fail during preparation.
+
+The resulting ``PreparedMemory`` holds matrices and index arrays. Its shot
+loop uses vector gathers, indexed XORs, and matrix operations; it does not
+consult the occurrence metadata. The metadata-based reference helpers remain
+available for checking the prepared operations in tests.
+
+The example makes three A decode calls, prepares each B detector buffer by
+XORing away the two adjacent A windows' committed detector responses, then
+makes two B decode calls. This includes updating imported rows. A and B share
+the same ``decode_window`` interface: an aligned detector vector with all
+incoming corrections already applied. Each B gets its own residual buffer,
+and the original sampled detectors stay unchanged. The example finally XORs
+all five committed observable flips into one logical correction.
 
 .. literalinclude:: ../../examples/qec/surface_memory_edem/parallel_windows.py
    :language: python
@@ -172,16 +209,36 @@ data.
    :end-before: [End Updates]
    :dedent: 4
 
-This fixture supplies fixed candidate estimates to check the algebra. It does
-not run a decoder or measure decoding accuracy. Under identical commitments,
-the three windows' detector responses and observable corrections must XOR to
-the full memory DEM's response. The example also checks that every original
-source is committed exactly once. Its tests cover distance-three and
-distance-five circuits, faults crossing both cuts, unchanged exclusive laws,
-and reusable windows across different input buffers.
+Decoder preparation explicitly factorizes the supported depolarizing channels
+to independent events. Factorization preserves response-column order, so the
+window's bindings and commit selection still apply. The PyMatching adapter omits
+detector-silent and zero-probability columns from its input and scatters returned
+error estimates back into the complete window column order before commitment.
+Silent estimates are zero. Both monolithic and window decoders use PyMatching's
+``smallest_weight`` policy for parallel edges, selecting an original column
+representative. Window columns are not coalesced across commit and buffer zones.
 
-To attach a decoder, return candidate estimates in the window's original
-source-column basis before applying its commit selection. An observable-only
-result is insufficient. If a backend changes the column basis, it must map its
-estimates back explicitly. Per-shot measurement maps and a scheduled task graph
-are outside this fixture.
+Only the full DEM used for sampling is coalesced. This preserves its exact joint
+detector/observable distribution while reducing the number of sampled independent
+mechanisms. The sampled fault vectors determine the true logical flips through O;
+the same detector shots and logical truth are used for both decoding workflows.
+
+.. literalinclude:: ../../examples/qec/surface_memory_edem/parallel_windows.py
+   :language: python
+   :start-after: [Begin Comparison]
+   :end-before: [End Comparison]
+   :dedent: 4
+
+The output reports both logical error rates, nonconverged solves, and the number
+of shots for which the predicted logical corrections differ. Nonconverged solves
+count as failures. Finite windows can choose a different correction from the
+monolithic decoder; identical predictions are not required. When all five window
+decoders converge, the example checks that their committed detector corrections
+reproduce the full sampled syndrome.
+
+``--region-rounds`` sets the basic region width, with default three. Gadget
+EDEMs and prepared decoders are reused across shots. Tests check exactly-once
+commitment, fixed-estimate agreement with the full DEM at distances three and
+five, faults crossing both seams, retained exclusive laws, decoder column
+mapping, and the manual A-then-B call order. Task graphs and measurement maps
+are outside this example.

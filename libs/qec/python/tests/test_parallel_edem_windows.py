@@ -7,6 +7,7 @@
 """Manual A/B windows over compiler-generated surface-code memory gadgets."""
 
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 import random
 import runpy
@@ -144,7 +145,7 @@ def test_manual_decode_order_and_neighbor_deltas(parallel_memory):
     example, _, memory = parallel_memory
     selected = {key: int(key[2] == key[0] % 13) for key in memory.sources}
     full = memory.dem.apply([selected[key] for key in memory.sources])
-    raw = dict(zip(memory.detectors, full))
+    raw = np.asarray(full[:len(memory.detectors)], dtype=np.uint8)
     row_indices = {key: index for index, key in enumerate(memory.detectors)}
     calls = []
 
@@ -161,10 +162,10 @@ def test_manual_decode_order_and_neighbor_deltas(parallel_memory):
                 response = memory.dem.apply([
                     selected[key] if key in own else 0 for key in memory.sources
                 ])
-                assert syndrome == [
+                assert np.array_equal(syndrome, [
                     response[row_indices[example["coordinate"](row)]]
                     for row in self.window.detector_bindings
-                ]
+                ])
             estimates = [1] * len(sources)
             for column in self.window.commit_columns:
                 estimates[column] = selected[example["coordinate"](
@@ -175,10 +176,75 @@ def test_manual_decode_order_and_neighbor_deltas(parallel_memory):
         ControlledDecoder(name, window)
         for name, window in zip(("A0", "A1", "A2", "B0", "B1"), memory.windows)
     ]
-    flips, converged = example["decode_two_stage"](memory, decoders, raw)
+    prepared = example["prepare_windows"](memory)
+    flips, converged = example["decode_two_stage"](prepared, decoders, raw)
     assert calls == ["A0", "A1", "A2", "B0", "B1"]
     assert converged
-    assert flips == full[len(memory.detectors):]
+    assert flips.tolist() == full[len(memory.detectors):]
+    assert raw.tolist() == full[:len(memory.detectors)]
+
+
+def test_prepared_arrays_match_metadata_reference(parallel_memory):
+    example, _, memory = parallel_memory
+    prepared = example["prepare_windows"](memory)
+    rng = random.Random(109)
+    raw = np.asarray([rng.randrange(2) for _ in memory.detectors],
+                     dtype=np.uint8)
+    raw_before = raw.copy()
+    values = dict(zip(memory.detectors, raw.tolist()))
+    deltas, responses = [], []
+    for window, layout in zip(memory.windows, prepared.windows):
+        estimates = [rng.randrange(2) for _ in window.source_bindings]
+        decoder = SimpleNamespace(decode=lambda detectors: (estimates, True))
+        delta, flips, converged = example["decode_window"](layout, decoder,
+                                                           raw[layout.raw_rows])
+        expected_d, expected_o = example["committed_response"](window,
+                                                               estimates)
+        assert converged
+        assert delta.tolist() == [
+            expected_d[example["coordinate"](row)]
+            for row in window.detector_bindings
+        ]
+        assert flips.tolist() == [
+            expected_o.get(key, 0) for key in memory.observables
+        ]
+        deltas.append(delta)
+        responses.append(expected_d)
+
+    for index, neighbors, routes in ((3, (0, 1), (prepared.b0_from_a0,
+                                                  prepared.b0_from_a1)),
+                                     (4, (1, 2), (prepared.b1_from_a1,
+                                                  prepared.b1_from_a2))):
+        residual = raw[prepared.windows[index].raw_rows].copy()
+        for neighbor, route in zip(neighbors, routes):
+            route.apply(residual, deltas[neighbor])
+        expected = example["update_detectors"](
+            memory.windows[index], values,
+            *(responses[neighbor] for neighbor in neighbors))
+        assert residual.tolist() == expected
+    np.testing.assert_array_equal(raw, raw_before)
+
+
+def test_prepare_rejects_incorrect_bindings(parallel_memory):
+    example, _, memory = parallel_memory
+    with pytest.raises(ValueError, match="unique"):
+        example["prepare_windows"](replace(memory,
+                                           detectors=(memory.detectors[0],) +
+                                           memory.detectors[:-1]))
+    with pytest.raises(ValueError, match="dimensions"):
+        example["prepare_windows"](replace(memory,
+                                           detectors=memory.detectors[1:]))
+
+    window = memory.a0
+    rows = list(window.detector_bindings)
+    rows[0], rows[1] = rows[1], rows[0]
+    mismatched = SimpleNamespace(dem=window.dem,
+                                 source_bindings=window.source_bindings,
+                                 detector_bindings=rows,
+                                 observable_bindings=window.observable_bindings,
+                                 commit_columns=window.commit_columns)
+    with pytest.raises(ValueError, match="detector responses"):
+        example["prepare_windows"](replace(memory, a0=mismatched))
 
 
 def test_matching_error_frame_returns_to_original_columns(

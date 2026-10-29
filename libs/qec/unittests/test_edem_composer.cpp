@@ -184,15 +184,16 @@ cudaq::edem::PackedEDEM law_fixture() {
   uint32_t detector_size = 3, observable_size = 1;
   uint64_t offsets[]{0, 1, 2, 3}, observable_offsets[]{0, 1, 1, 2};
   uint32_t rows[]{0, 1, 2}, observable_rows[]{0, 0};
-  cudaq_edem_block blocks[]{{{CUDAQ_EDEM_DETECTOR, 0},
-                             {CUDAQ_EDEM_FAULT, 0},
-                             {3, 3, 3, offsets, rows}},
-                            {{CUDAQ_EDEM_OBSERVABLE, 0},
-                             {CUDAQ_EDEM_FAULT, 0},
-                             {1, 3, 2, observable_offsets, observable_rows}}};
+  cudaq_edem_matrix_block blocks[]{
+      {{CUDAQ_EDEM_DETECTOR, 0},
+       {CUDAQ_EDEM_FAULT, 0},
+       {3, 3, 3, offsets, rows}},
+      {{CUDAQ_EDEM_OBSERVABLE, 0},
+       {CUDAQ_EDEM_FAULT, 0},
+       {1, 3, 2, observable_offsets, observable_rows}}};
   cudaq_edem_description d{
-      {0, 0, 0, 2, 1, 1, 0, 2}, nullptr,          nullptr, nullptr, faults,
-      &detector_size,           &observable_size, nullptr, blocks};
+      {0, 0, 2, 1, 1, 0}, {},      nullptr, nullptr, faults, &detector_size,
+      &observable_size,   nullptr, 2,       blocks};
   return construct(d);
 }
 
@@ -267,8 +268,8 @@ TEST(EDEMComposer, OwnsConvertedData) {
 TEST(EDEMComposer, RejectsSuccessOutputs) {
   uint32_t size = 1;
   cudaq_edem_description d{};
-  d.shape.success_ports = 1;
-  d.success_sizes = &size;
+  d.shape.success_ports_count = 1;
+  d.success_ports_sizes = &size;
   auto heralded = construct(d);
   ASSERT_TRUE(is_dem(heralded));
   auto success_dem = project_dem(heralded);

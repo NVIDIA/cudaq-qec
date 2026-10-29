@@ -30,7 +30,7 @@ def select_z_detectors(model, detector_rows):
                    if row in rows]
         if entries:
             blocks.append(
-                edem.Block(
+                edem.MatrixBlock(
                     edem.Endpoint(edem.PortKind.DETECTOR, 0), block.input,
                     edem.SparseMatrix(len(rows), block.matrix.shape[1],
                                       entries)))
@@ -54,10 +54,10 @@ def compile_gadget_edems(distance=3, probability=.001):
         after_reset_flip_probability=probability)
     # [Begin Compile]
     models = []
-    for profile, z_rows in definitions:
-        build = cql.compile(profile)
+    for contract, z_rows in definitions:
+        build = cql.compile(contract)
         projection = cql.compiler.project_clifford(build,
-                                                   gadget=profile.gadget.name)
+                                                   gadget=contract.gadget.name)
         port, = projection.interface.inputs or projection.interface.outputs
         entry = next(op for op in projection.instructions if op.kind != "R")
         placements = (cql.compiler.Depolarize1Placement(entry.site_id,

@@ -22,8 +22,8 @@ def gadget(kind, probability):
 
     def block(output, source, rows, columns, entries):
         blocks.append(
-            edem.Block(edem.Endpoint(output), edem.Endpoint(source),
-                       edem.SparseMatrix(rows, columns, entries)))
+            edem.MatrixBlock(edem.Endpoint(output), edem.Endpoint(source),
+                             edem.SparseMatrix(rows, columns, entries)))
 
     block(p.DETECTOR, p.FAULT, 1, 2, [(0, 0)])
     if kind != "prep":
@@ -37,7 +37,7 @@ def gadget(kind, probability):
         if kind != "prep":
             block(p.LOGICAL, p.LOGICAL, 2, 2, [(0, 0), (1, 1)])
     return edem.EDEM(
-        codes=[edem.CodePresentation("parallel-decoding-test", 1, 1)],
+        codes=[edem.CodePresentation("parallel-decoding-test", 1, 1, 1)],
         inputs=[] if kind == "prep" else [0],
         outputs=[] if kind == "mz" else [0],
         faults=[edem.FaultDistribution.independent([probability, probability])],

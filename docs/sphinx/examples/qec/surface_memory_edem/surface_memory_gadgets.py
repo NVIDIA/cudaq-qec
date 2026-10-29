@@ -4,11 +4,11 @@
 # This source code and the accompanying materials are made available under
 # the terms of the Apache License 2.0 which accompanies this distribution.
 # ============================================================================ #
-"""Surface-code gadget profiles and Z-detector bindings for the memory example."""
+"""Surface-code gadget contracts and Z-detector bindings for the memory example."""
 
 
 def surface_memory_gadgets(distance):
-    """Return preparation, SEC, and readout profiles with their Z-detector rows.
+    """Return preparation, SEC, and readout contracts with their Z-detector rows.
 
     Use the rotated-memory schedule from cudaq-logical's surface-memory
     example: horizontal X hooks and vertical Z hooks cross the corresponding
@@ -89,7 +89,7 @@ def surface_memory_gadgets(distance):
 
     mz = define(readout, "readout_z", cql.logical.measure_z, bool)
 
-    def profile(gadget, kind):
+    def contract(gadget, kind):
         projection = cql.compiler.project_clifford(cql.compile(gadget))
         port, = projection.interface.inputs or projection.interface.outputs
         measured = {
@@ -101,7 +101,7 @@ def surface_memory_gadgets(distance):
             (partition, i): measured[q] for partition in ("sx", "sz")
             for i, q in enumerate(port.carriers(partition))
         }
-        graph = cql.gadgets.ProfileGraph(gadget.interface)
+        graph = cql.gadgets.GadgetContractBuilder(gadget.interface)
         z_rows, row = [], 0
 
         def detector(parity, is_z):
@@ -134,4 +134,5 @@ def surface_memory_gadgets(distance):
                       for i in range(len(faces))))
         return graph.freeze(), tuple(z_rows)
 
-    return (profile(prep, "prep"), profile(sec, "sec"), profile(mz, "readout"))
+    return (contract(prep, "prep"), contract(sec,
+                                             "sec"), contract(mz, "readout"))

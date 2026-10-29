@@ -139,7 +139,7 @@ def committed_response(window, estimates):
 
 
 def update_detectors(window, values, *corrections):
-    """Task-owned buffers align by occurrence, local port and row coordinate."""
+    """Reference update using occurrence, local port and row coordinates."""
     result = []
     for row in window.detector_bindings:
         key = coordinate(row)
@@ -153,7 +153,7 @@ def update_detectors(window, values, *corrections):
 
 
 def check_fixed_estimates(memory, estimates):
-    """Check the graph algebra under identical commits, without a decoder."""
+    """Check composition under identical commits, without a decoder."""
     source_set = set(memory.sources)
     if any(key not in source_set or bit not in (0, 1)
            for key, bit in estimates.items()):
@@ -198,8 +198,8 @@ def check_fixed_estimates(memory, estimates):
     return b0_detectors, b1_detectors
 
 
-def dem_matrices(model):
-    """Materialize a closed independent DEM's H, O and rates for QEC."""
+def response_matrices(model):
+    """Materialize H and O in the DEM's semantic row and column order."""
     widths = [fault.size for fault in model.faults]
     columns = sum(widths)
     offsets = np.cumsum([0] + widths[:-1])
@@ -217,6 +217,15 @@ def dem_matrices(model):
         start = row_offsets[block.output.kind, block.output.index]
         for row, column in block.matrix.entries:
             target[start + row, offsets[block.input.index] + column] = 1
+    return H, O
+
+
+def dem_matrices(model):
+    """Materialize a closed independent DEM's H, O and rates for QEC."""
+    H, O = response_matrices(model)
+    widths = [fault.size for fault in model.faults]
+    offsets = np.cumsum([0] + widths[:-1])
+    columns = H.shape[1]
     probabilities = np.zeros(columns, dtype=np.float64)
     for offset, fault in zip(offsets, model.faults):
         for group in fault.groups:
@@ -225,6 +234,111 @@ def dem_matrices(model):
                                            group.probabilities):
                 probabilities[offset + column] = probability
     return H, O, probabilities
+
+
+@dataclass(frozen=True)
+class PreparedWindow:
+    raw_rows: np.ndarray
+    commit_columns: np.ndarray
+    commit_H: np.ndarray
+    commit_O: np.ndarray
+
+
+@dataclass(frozen=True)
+class RowMap:
+    source_rows: np.ndarray
+    target_rows: np.ndarray
+
+    def apply(self, detectors, delta):
+        detectors[self.target_rows] ^= delta[self.source_rows]
+
+
+@dataclass(frozen=True)
+class PreparedMemory:
+    windows: tuple
+    b0_from_a0: RowMap
+    b0_from_a1: RowMap
+    b1_from_a1: RowMap
+    b1_from_a2: RowMap
+
+
+def positions(keys):
+    result = {key: index for index, key in enumerate(keys)}
+    if len(result) != len(keys):
+        raise ValueError("coordinate bindings must be unique")
+    return result
+
+
+def prepare_windows(memory):
+    """Check bindings against the full DEM, then retain only arrays and indices."""
+    full_H, full_O = response_matrices(memory.dem)
+    source_positions = positions(memory.sources)
+    detector_positions = positions(memory.detectors)
+    observable_positions = positions(memory.observables)
+    if (full_H.shape != (len(memory.detectors), len(memory.sources)) or
+            full_O.shape != (len(memory.observables), len(memory.sources))):
+        raise ValueError(
+            "full DEM dimensions must match its coordinate bindings")
+    windows, original_columns = [], []
+    for window in memory.windows:
+        H, O = response_matrices(window.dem)
+        detector_keys = [coordinate(row) for row in window.detector_bindings]
+        observable_keys = [
+            coordinate(row) for row in window.observable_bindings
+        ]
+        positions(detector_keys)
+        positions(observable_keys)
+        raw_rows = np.array([detector_positions[key] for key in detector_keys],
+                            dtype=np.intp)
+        observable_rows = np.array(
+            [observable_positions[key] for key in observable_keys],
+            dtype=np.intp)
+        sources = window.source_bindings
+        commits = np.asarray(window.commit_columns, dtype=np.intp)
+        if any(sources[column].kind != edem.PortKind.FAULT or
+               sources[column].zone != 0 for column in commits):
+            raise ValueError(
+                "only original fault columns in zone zero may commit")
+        columns = np.array([
+            source_positions[coordinate(sources[column])] for column in commits
+        ],
+                           dtype=np.intp)
+        # Missing response rows must be structural zeros, including beyond the
+        # window's buffer. Check every committed column, not sampled estimates.
+        scattered_H = np.zeros((full_H.shape[0], len(commits)), dtype=np.uint8)
+        scattered_O = np.zeros((full_O.shape[0], len(commits)), dtype=np.uint8)
+        scattered_H[raw_rows] = H[:, commits]
+        scattered_O[observable_rows] = O[:, commits]
+        if not np.array_equal(scattered_H, full_H[:, columns]):
+            raise ValueError(
+                "window detector responses do not match the full DEM")
+        if not np.array_equal(scattered_O, full_O[:, columns]):
+            raise ValueError(
+                "window observable responses do not match the full DEM")
+        windows.append(
+            PreparedWindow(raw_rows, commits, H[:, commits], scattered_O))
+        original_columns.append(columns)
+    if sorted(np.concatenate(original_columns).tolist()) != list(
+            range(len(memory.sources))):
+        raise ValueError("window commits must cover each original source once")
+
+    def row_map(source, target):
+        lookup = positions(windows[source].raw_rows)
+        pairs = [(lookup[row], index)
+                 for index, row in enumerate(windows[target].raw_rows)
+                 if row in lookup]
+        return RowMap(np.array([pair[0] for pair in pairs], dtype=np.intp),
+                      np.array([pair[1] for pair in pairs], dtype=np.intp))
+
+    for target, neighbors in ((3, (0, 1)), (4, (1, 2))):
+        outside = np.ones(len(memory.sources), dtype=bool)
+        for source in (target, *neighbors):
+            outside[original_columns[source]] = False
+        if full_H[np.ix_(windows[target].raw_rows,
+                         np.flatnonzero(outside))].any():
+            raise ValueError("B detector rows depend on an unconnected window")
+    return PreparedMemory(tuple(windows), row_map(0, 3), row_map(1, 3),
+                          row_map(1, 4), row_map(2, 4))
 
 
 @dataclass
@@ -257,34 +371,39 @@ def matching_decoder(independent):
     return MatchingDecoder(decoder, columns, O)
 
 
-def decode_window(window, decoder, values, *deltas):
-    syndrome = update_detectors(window, values, *deltas)
-    estimates, converged = decoder.decode(syndrome)
-    delta, flips = committed_response(window, estimates)
-    return delta, flips, converged
+def decode_window(window, decoder, detectors):
+    """Decode an aligned detector vector with incoming corrections already applied."""
+    estimates, converged = decoder.decode(detectors)
+    committed = np.asarray(estimates, dtype=np.uint8)[window.commit_columns]
+    return ((window.commit_H @ committed) % 2,
+            (window.commit_O @ committed) % 2, converged)
 
 
 def decode_two_stage(memory, decoders, raw):
+    a0, a1, a2, b0, b1 = memory.windows
     decode_a0, decode_a1, decode_a2, decode_b0, decode_b1 = decoders
     # [Begin Updates]
     # Three independent A decodes, each committing only its own region.
-    d0, o0, c0 = decode_window(memory.a0, decode_a0, raw)
-    d1, o1, c1 = decode_window(memory.a1, decode_a1, raw)
-    d2, o2, c2 = decode_window(memory.a2, decode_a2, raw)
-    # Each B receives the detector deltas from its two adjacent A windows.
-    d3, o3, c3 = decode_window(memory.b0, decode_b0, raw, d0, d1)
-    d4, o4, c4 = decode_window(memory.b1, decode_b1, raw, d1, d2)
-    flips = [
-        o0[key] ^ o1[key] ^ o2[key] ^ o3[key] ^ o4[key]
-        for key in memory.observables
-    ]
+    d0, o0, c0 = decode_window(a0, decode_a0, raw[a0.raw_rows])
+    d1, o1, c1 = decode_window(a1, decode_a1, raw[a1.raw_rows])
+    d2, o2, c2 = decode_window(a2, decode_a2, raw[a2.raw_rows])
+    # Each B gets its own buffer; the sampled raw detectors stay unchanged.
+    det_b0 = raw[b0.raw_rows].copy()
+    memory.b0_from_a0.apply(det_b0, d0)
+    memory.b0_from_a1.apply(det_b0, d1)
+    d3, o3, c3 = decode_window(b0, decode_b0, det_b0)
+    det_b1 = raw[b1.raw_rows].copy()
+    memory.b1_from_a1.apply(det_b1, d1)
+    memory.b1_from_a2.apply(det_b1, d2)
+    d4, o4, c4 = decode_window(b1, decode_b1, det_b1)
+    flips = o0 ^ o1 ^ o2 ^ o3 ^ o4
     # [End Updates]
     converged = all((c0, c1, c2, c3, c4))
     if converged:
-        assert all(
-            raw[key] == (d0.get(key, 0) ^ d1.get(key, 0) ^ d2.get(key, 0) ^
-                         d3.get(key, 0) ^ d4.get(key, 0))
-            for key in memory.detectors)
+        correction = np.zeros_like(raw)
+        for window, delta in zip(memory.windows, (d0, d1, d2, d3, d4)):
+            correction[window.raw_rows] ^= delta
+        assert np.array_equal(raw, correction)
     return flips, converged
 
 
@@ -308,6 +427,7 @@ def compare_decoding(memory, shots=1000, seed=13):
         matching_decoder(edem.factorize_dem(window.dem))
         for window in memory.windows
     ]
+    prepared = prepare_windows(memory)
     counts = dict(shots=shots,
                   monolithic_failures=0,
                   two_stage_failures=0,
@@ -319,8 +439,7 @@ def compare_decoding(memory, shots=1000, seed=13):
         estimates, full_ok = full_decoder.decode(syndrome)
         full_flips = (
             full_decoder.O @ np.asarray(estimates, dtype=np.uint8)) % 2
-        raw = dict(zip(memory.detectors, syndrome.tolist()))
-        staged_flips, staged_ok = decode_two_stage(memory, decoders, raw)
+        staged_flips, staged_ok = decode_two_stage(prepared, decoders, syndrome)
         counts["monolithic_failures"] += int(not full_ok or
                                              np.any(full_flips != truth[shot]))
         counts["two_stage_failures"] += int(not staged_ok or
