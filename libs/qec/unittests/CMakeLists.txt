@@ -235,6 +235,26 @@ gtest_discover_tests(test_decoding_window
   DISCOVERY_TIMEOUT ${CUDAQX_GTEST_DISCOVERY_TIMEOUT}
   TEST_FILTER "-${_cpu_window_cases}")
 
+# Circuit-level accuracy of the window layouts: Stim models, split into
+# rounds by the app examples' chunker, decoded with pymatching.
+add_executable(test_window_accuracy test_window_accuracy.cpp)
+target_link_libraries(test_window_accuracy PRIVATE GTest::gtest_main
+                                              cudaq-qec
+                                              cudaq-qec-decoders
+                                              libstim
+                                              cudaq::cudaq-stim-target)
+target_include_directories(test_window_accuracy PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/realtime/app_examples)
+set_target_properties(test_window_accuracy PROPERTIES
+  BUILD_RPATH
+    "${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/lib/decoder-plugins")
+add_dependencies(test_window_accuracy cudaq-qec-pymatching)
+add_dependencies(CUDAQXQECUnitTests test_window_accuracy)
+# Stim sampling and pymatching only, so the CPU job covers it.
+gtest_discover_tests(test_window_accuracy
+  DISCOVERY_TIMEOUT ${CUDAQX_GTEST_DISCOVERY_TIMEOUT}
+  PROPERTIES LABELS "cpu_only")
+
 add_executable(test_decoding_task_graph test_decoding_task_graph.cpp)
 target_link_libraries(test_decoding_task_graph PRIVATE GTest::gtest_main
                                               cudaq-qec
