@@ -92,8 +92,9 @@ The sweep is the Cartesian product of:
 - `--noise P` or `--noises P[,P,...]` (default: 0.001)
 - `--decoder_instances N[,N,...]` (default: 1)
 - `--executions E[,E,...]` (`decoder`, `task-graph`, `task-graph-async`,
-  `parallel-window`, `parallel-window-async`, `sliding-window`, or
-  `sliding-window-async`; default: `decoder`)
+  `parallel-window`, `parallel-window-async`, `sliding-window`,
+  `sliding-window-async`, `guard-window`, or `guard-window-async`;
+  default: `decoder`)
 
 Option names accept either hyphens or underscores.
 
@@ -131,7 +132,7 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--commit_rounds N` (default: the distance)
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
-- `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async parallel-window rows use it: a synchronous row decodes one window at a time whatever its value, and sliding-window rows always build one copy.
+- `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async rows use it, and not the sequential sliding-window ones: a synchronous row decodes one window at a time whatever its value, and sequential sliding-window rows always build one copy.
 
 For example, to compare windowed decoding with monolithic pymatching on long shots:
 
@@ -157,6 +158,16 @@ A window decodes to error mechanisms, so pymatching in a window needs a merge st
   --distances 5,11 --rounds 1000 \
   --mode stream --round_interval_us 1 \
   --shots 1000 --csv
+```
+
+`guard-window` and `guard-window-async` decode through a guard sliding window, also written out as `ingest` and one `decode_window` node: each window commits `--commit_rounds` rounds between `--buffer_rounds` on each side, with an open input at the model's largest prior and nothing passed between windows, so up to `--max_in_flight` windows decode at once. The first round of each commit zone has no finalizing window, so the layer declares `soundness_class: unchecked_seams`. Compare the layouts' logical error rates against the monolithic `decoder` row:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions decoder,parallel-window,sliding-window,guard-window \
+  --distances 3,5,7 --rounds 60 --noises 0.002,0.004,0.006 \
+  --buffer_rounds 3 --mode batch --shots 10000 --csv
 ```
 
 The notes on merge strategy, `--source` and `--output` above apply to these rows too.
