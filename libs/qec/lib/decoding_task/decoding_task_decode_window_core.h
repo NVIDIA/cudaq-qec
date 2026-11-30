@@ -49,6 +49,14 @@ struct window_send_payload {
   std::size_t first_row = 0;
 };
 
+/// A copy owns its values; the send it names is shared.
+template <>
+struct edge_value_storage<window_send_payload> {
+  static std::size_t bytes(const window_send_payload &value) {
+    return sizeof(value) + value.values.size();
+  }
+};
+
 /// Copy a fire's send @p from into @p to. Allocates nothing once @p to has
 /// held as many values.
 inline void copy_send(const window_send_value &from, window_send_payload &to) {

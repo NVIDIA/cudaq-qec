@@ -18619,33 +18619,50 @@ private:
                          edge_value{logical_outcome{{1}, true}}};
 };
 
-// A 64 KiB window payload of type Payload, as a decode window sends or
-// ingest hands over.
-template <typename Payload>
-Payload large_window_payload();
+// A registered payload that owns heap storage and reports it, as a plugin's
+// would.
+struct test_bulk_payload {
+  std::vector<uint8_t> bytes;
+};
 template <>
-window_send_payload large_window_payload<window_send_payload>() {
+struct edge_value_storage<test_bulk_payload> {
+  static std::size_t bytes(const test_bulk_payload &value) {
+    return sizeof(value) + value.bytes.size();
+  }
+};
+CUDAQ_REGISTER_EDGE_VALUE_TYPE(test_bulk_payload, "test_bulk_payload")
+
+// A 64 KiB payload of type Payload: what a decode window sends or ingest
+// hands over, or a registered payload of a plugin.
+template <typename Payload>
+Payload large_payload();
+template <>
+window_send_payload large_payload<window_send_payload>() {
   window_send_payload send;
   send.values.resize(snapshot_relay_probe::frame_bytes);
   return send;
 }
 template <>
-window_rows large_window_payload<window_rows>() {
+window_rows large_payload<window_rows>() {
   window_rows rows;
   rows.detectors.resize(snapshot_relay_probe::frame_bytes);
   return rows;
 }
+template <>
+test_bulk_payload large_payload<test_bulk_payload>() {
+  return {std::vector<uint8_t>(snapshot_relay_probe::frame_bytes)};
+}
 
-// An indexed join whose `send` output is a 64 KiB window payload.
+// An indexed join whose `send` output is a 64 KiB payload of type Payload.
 template <typename Payload>
-class window_payload_join : public index_probe_node {
+class large_payload_join : public index_probe_node {
 public:
-  explicit window_payload_join(const std::string &id)
+  explicit large_payload_join(const std::string &id)
       : index_probe_node(id, "join_send", 1 << 30, 0, -1, false,
                          active_pipeline_probe),
-        payload_(large_window_payload<Payload>()) {}
+        payload_(large_payload<Payload>()) {}
 
-  // Send the window payload instead of a measurement frame.
+  // Send the payload instead of a measurement frame.
   std::optional<edge_value_type> output_type(std::size_t slot) const override {
     if (slot == 1)
       return edge_value_type::of<Payload>();
@@ -18686,6 +18703,24 @@ public:
   }
 };
 
+// A staged `join` whose corrections are a 64 KiB frame, so the output it
+// feeds stages intervals that wide.
+class wide_staged_join : public index_probe_node {
+public:
+  explicit wide_staged_join(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, /*staged=*/true,
+                         active_pipeline_probe) {}
+
+  // One observable per frame byte.
+  std::size_t num_observables() const override { return frame_.size(); }
+  // The whole frame, as wide as num_observables().
+  const uint8_t *corrections() const override { return frame_.data(); }
+
+private:
+  std::vector<uint8_t> frame_ =
+      std::vector<uint8_t>(snapshot_relay_probe::frame_bytes);
+};
+
 static const bool snapshot_probe_kinds_registered = [] {
   const auto add = []<typename Probe>(std::string name) {
     task_graph_node_kind_spec kind;
@@ -18699,10 +18734,12 @@ static const bool snapshot_probe_kinds_registered = [] {
   add.operator()<large_send_join>("test_large_send_join");
   add.operator()<bit_reader_join>("test_bit_reader_join");
   add.operator()<alternating_burst_node>("test_alternating_burst");
-  add.operator()<window_payload_join<window_send_payload>>(
+  add.operator()<large_payload_join<window_send_payload>>(
       "test_window_send_join");
-  add.operator()<window_payload_join<window_rows>>("test_window_rows_join");
+  add.operator()<large_payload_join<window_rows>>("test_window_rows_join");
+  add.operator()<large_payload_join<test_bulk_payload>>("test_bulk_send_join");
   add.operator()<payload_reader_join>("test_payload_reader_join");
+  add.operator()<wide_staged_join>("test_wide_staged_join");
   return true;
 }();
 
@@ -18837,12 +18874,40 @@ TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
   EXPECT_NE(warnings[0].find("grew past"), std::string::npos) << warnings[0];
 } // end - TEST(DeliverySnapshotsGrowAndSaySoOnce)
 
+// A value reports the bytes a copy of it takes: the built-in and window
+// payloads count their elements, a registered type counts what its
+// edge_value_storage specialization says, and one without counts its size.
+TEST(DecodingTaskGraph, EdgeValueReportsItsPayloadStorage) {
+  ASSERT_TRUE(dummy_value_registered && snapshot_probe_kinds_registered);
+  EXPECT_EQ(edge_value{}.storage_bytes(), 0u);
+  EXPECT_EQ(edge_value{measurement_results{std::vector<uint8_t>(100)}}
+                .storage_bytes(),
+            sizeof(measurement_results) + 100);
+  EXPECT_EQ(
+      edge_value{detection_events{std::vector<float_t>(100)}}.storage_bytes(),
+      sizeof(detection_events) + 100 * sizeof(float_t));
+  EXPECT_EQ(
+      edge_value{logical_outcome{std::vector<uint8_t>(100)}}.storage_bytes(),
+      sizeof(logical_outcome) + 100);
+  EXPECT_EQ(edge_value{completion{}}.storage_bytes(), sizeof(completion));
+  EXPECT_EQ(edge_value{large_payload<window_send_payload>()}.storage_bytes(),
+            sizeof(window_send_payload) + snapshot_relay_probe::frame_bytes);
+  EXPECT_EQ(edge_value{large_payload<window_rows>()}.storage_bytes(),
+            sizeof(window_rows) + snapshot_relay_probe::frame_bytes);
+  EXPECT_EQ(edge_value{large_payload<test_bulk_payload>()}.storage_bytes(),
+            sizeof(test_bulk_payload) + snapshot_relay_probe::frame_bytes);
+  EXPECT_EQ(
+      edge_value{test_dummy_value{std::vector<float>(100)}}.storage_bytes(),
+      sizeof(test_dummy_value));
+} // end - TEST(EdgeValueReportsItsPayloadStorage)
+
 // Storage a node's input reach reserves, before it is allocated, is checked
 // against one budget: join-table entries for the instances its inputs lead
-// by, payloads included, and, in a feedback cycle, drop storage in every
-// record context. Past it the build names the node and its reach; a modest
-// reach still builds. An offset past any shot is refused first, before any
-// arithmetic on it.
+// by, with the payloads of any registered type, an interval for each of them
+// in every staged output the node feeds, and, in a feedback cycle, drop
+// storage in every record context. Past it the build names the node and its
+// reach; a modest reach still builds. An offset past any shot is refused
+// first, before any arithmetic on it.
 TEST(DecodingTaskGraph, InputReachPastTheStorageBudgetIsRefused) {
   ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
   // T feeds J's required input at `offset`, and J's own output feeds `b` one
@@ -18880,6 +18945,22 @@ TEST(DecodingTaskGraph, InputReachPastTheStorageBudgetIsRefused) {
          {"A", "output", "output", "input"}},
         {.async_streaming = true, .async_queue_capacity = 16});
   };
+  // J reads one-byte values of T `reach` instances back and stages 64 KiB
+  // corrections into the output.
+  const auto staged = [](std::int64_t reach) {
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(index_node("T", "tag"));
+    nodes.push_back(kind_node("J", "test_wide_staged_join"));
+    return decoding_task_graph::from_topology(
+        std::move(nodes),
+        {{"measurements", "output", "A", "input"},
+         {"A", "output", "T", "input"},
+         {"T", "output", "J", "a", -reach},
+         {"T", "output", "J", "b"},
+         {"J", "output", "output", "input"}},
+        {.async_streaming = true, .async_queue_capacity = 16});
+  };
   const auto refused = [](const auto &build, const std::string &text) {
     try {
       build();
@@ -18890,24 +18971,34 @@ TEST(DecodingTaskGraph, InputReachPastTheStorageBudgetIsRefused) {
     }
   };
   const std::vector<std::string> senders{
-      "test_large_send_join", "test_window_send_join", "test_window_rows_join"};
+      "test_large_send_join", "test_window_send_join", "test_window_rows_join",
+      "test_bulk_send_join"};
   EXPECT_NO_THROW(join(-1024, /*feedback=*/true));
   EXPECT_NO_THROW(join(-1024, /*feedback=*/false));
   for (const auto &sender : senders)
     EXPECT_NO_THROW(payloads(sender, 16)) << sender;
+  {
+    const auto graph = staged(16);
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+  }
   // Drop storage: 2^20 instances of absences in 16 record contexts.
   refused([&] { join(-(std::int64_t{1} << 20), /*feedback=*/true); },
           "node 'J' reaches 1048576 instances back through its inputs");
   // Join entries alone, without feedback: 2^30 of them.
   refused([&] { join(-(std::int64_t{1} << 30), /*feedback=*/false); },
           "node 'J' reaches 1073741824 instances back through its inputs");
-  // Payloads: 2^15 entries of a 64 KiB measurement frame, window send or
-  // window's rows take 2 GiB.
+  // Payloads: 2^15 entries of a 64 KiB measurement frame, window send,
+  // window's rows or registered payload take 2 GiB.
   for (const auto &sender : senders) {
     SCOPED_TRACE(sender);
     refused([&] { payloads(sender, std::int64_t{1} << 15); },
             "node 'K' reaches 32768 instances back through its inputs");
   }
+  // Staged intervals: 2^15 entries of narrow inputs, each with a 64 KiB
+  // interval in the output's stager, take 2 GiB.
+  refused([&] { staged(std::int64_t{1} << 15); },
+          "node 'J' reaches 32768 instances back through its inputs");
   // Past any shot: refused while the edges are compiled.
   for (const auto offset :
        {-(std::int64_t{1} << 31) - 1, std::numeric_limits<std::int64_t>::min()})

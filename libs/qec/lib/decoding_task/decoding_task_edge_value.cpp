@@ -16,14 +16,16 @@ namespace cudaq::qec {
 
 namespace {
 /// Assign into a payload that already holds the registered type, so an edge
-/// value can be refilled in place instead of reallocated.
+/// value can be refilled in place instead of reallocated, and size a copy of
+/// one (edge_value_storage).
 struct edge_value_ops {
   void (*copy_assign)(std::any &, const std::any &);
   void (*move_assign)(std::any &, std::any &);
+  std::size_t (*storage_bytes)(const std::any &);
 };
 } // namespace
 
-/// Assignment hooks for one registered C++ type; names live in the alias map.
+/// Hooks for one registered C++ type; names live in the alias map.
 struct edge_value_descriptor {
   edge_value_type type;
   edge_value_ops ops;
@@ -118,9 +120,11 @@ edge_value_type::edge_value_type(std::string_view name) {
 detail::edge_value_registration::edge_value_registration(
     std::string name, edge_value_type type,
     void (*copy_assign)(std::any &, const std::any &),
-    void (*move_assign)(std::any &, std::any &))
+    void (*move_assign)(std::any &, std::any &),
+    std::size_t (*storage_bytes)(const std::any &))
     : name_(name) {
-  add_registration(std::move(name), type, {copy_assign, move_assign});
+  add_registration(std::move(name), type,
+                   {copy_assign, move_assign, storage_bytes});
 }
 
 detail::edge_value_registration::~edge_value_registration() {
@@ -172,6 +176,10 @@ edge_value &edge_value::operator=(edge_value &&other) {
 
 std::optional<edge_value_type> edge_value::type() const {
   return desc_ ? std::optional<edge_value_type>(desc_->type) : std::nullopt;
+}
+
+std::size_t edge_value::storage_bytes() const {
+  return desc_ ? desc_->ops.storage_bytes(value_) : 0;
 }
 
 void edge_value::throw_type_mismatch() const {

@@ -124,6 +124,35 @@ inline constexpr edge_value_type logical_outcome_type =
 inline constexpr edge_value_type completion_type =
     edge_value_type::of<completion>();
 
+/// The bytes a copy of an edge-value payload of type `T` takes, itself and
+/// what it owns. A graph counts it for the copies it reserves before a shot.
+/// Specialize it, before registering `T`, for a type that owns heap storage;
+/// otherwise a copy counts as sizeof(T).
+template <typename T>
+struct edge_value_storage {
+  static std::size_t bytes(const T &) { return sizeof(T); }
+};
+
+/// The built-in payloads own their bits.
+template <>
+struct edge_value_storage<measurement_results> {
+  static std::size_t bytes(const measurement_results &value) {
+    return sizeof(value) + value.bits.size();
+  }
+};
+template <>
+struct edge_value_storage<detection_events> {
+  static std::size_t bytes(const detection_events &value) {
+    return sizeof(value) + value.bits.size() * sizeof(float_t);
+  }
+};
+template <>
+struct edge_value_storage<logical_outcome> {
+  static std::size_t bytes(const logical_outcome &value) {
+    return sizeof(value) + value.bits.size();
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Primitive task functions
 // ---------------------------------------------------------------------------

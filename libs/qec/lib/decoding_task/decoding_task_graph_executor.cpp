@@ -10,7 +10,6 @@
 /// and every value the record moves between nodes. The scheduler lets several
 /// streaming records execute at once while each node still sees them in order.
 
-#include "decoding_task_decode_window_core.h"
 #include "decoding_task_graph_impl.h"
 #include "../hardware_guards.h"
 #include "cudaq/qec/logger.h"
@@ -2400,27 +2399,27 @@ private:
   // thousands.
   static constexpr std::size_t reach_storage_budget = std::size_t{1} << 30;
 
-  // One join-table entry's storage for node @p si: the entry and its input
-  // copies, with the payloads of the built-in and window edge-value types,
-  // its places in join_live and join_scan, two dropped-ring slots and, in a
-  // feedback cycle, a flush-heap element.
+  // The storage one join-table entry of node @p si reserves: the entry and
+  // its input copies with their payloads, its places in join_live and
+  // join_scan, two dropped-ring slots, an interval in each staged output the
+  // node feeds (see the stager sizing in the constructor) and, in a feedback
+  // cycle, a flush-heap element.
   std::size_t join_entry_bytes(std::size_t si) const {
     std::size_t bytes =
         sizeof(join_entry) + 2 * sizeof(std::size_t) + 2 * sizeof(std::int64_t);
     if (owner.feedback_anchor[si] != no_event)
       bytes += sizeof(feedback_join);
-    for (const auto &input : join_input_buffers[si]) {
-      bytes += sizeof(edge_value) + 1; // the copy and its state
-      if (const auto *m = input.get_if<measurement_results>())
-        bytes += m->bits.size();
-      else if (const auto *d = input.get_if<detection_events>())
-        bytes += d->bits.size() * sizeof(float_t);
-      else if (const auto *l = input.get_if<logical_outcome>())
-        bytes += l->bits.size();
-      else if (const auto *rows = input.get_if<window_rows>())
-        bytes += rows->detectors.size();
-      else if (const auto *send = input.get_if<window_send_payload>())
-        bytes += send->values.size();
+    // The copy, its state, and its payload's own storage.
+    for (const auto &input : join_input_buffers[si])
+      bytes += sizeof(edge_value) + 1 + input.storage_bytes();
+    // An output-wide interval, and its places in `pending` and `spare`.
+    for (std::size_t k = 0; k < owner.output_stagers.size(); ++k) {
+      const auto &stager = owner.output_stagers[k];
+      const auto &contributors = owner.output_streaming_nodes[k];
+      if (stager.enabled && std::find(contributors.begin(), contributors.end(),
+                                      si) != contributors.end())
+        bytes += sizeof(impl::output_stager::interval) + stager.bits.size() +
+                 2 * sizeof(std::size_t);
     }
     return bytes;
   } // end - join_entry_bytes()
