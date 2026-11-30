@@ -113,6 +113,9 @@ set(_cudaq_core_libs
 # may not define this library (and don't need it).
 find_library(_nvqpp_capi_lib libcudaq-nvqpp-capi.a
   HINTS "${CUDAQ_INSTALL_DIR}/lib" NO_DEFAULT_PATH)
+# CUDAQ-COMPAT(cuda-quantum#5964): nvqpp_capi_lib was introduced in #5964. Fold
+# this `if` into the `_cudaq_core_libs` definition once all supported CUDA-Q
+# versions ship it.
 if(_nvqpp_capi_lib)
   list(PREPEND _cudaq_core_libs "${_nvqpp_capi_lib}")
 endif()
