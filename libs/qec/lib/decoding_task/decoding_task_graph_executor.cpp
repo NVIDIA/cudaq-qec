@@ -1890,12 +1890,17 @@ struct decoding_task_graph::impl::record_scheduler {
     // not count toward the window, and if the node has other inputs, what it
     // makes the node publish sends no completion: the node's own `done`
     // follows those inputs. A node fed only by such completions keeps its
-    // `done` on its own publications.
+    // `done` on its own publications. Otherwise `done` is sent once per
+    // window, with what the last delivery publishes, however many earlier
+    // deliveries published.
     const auto source = owner.streaming_by_node[event.wire.from_node];
     const bool unordered =
         event.wire.id < 0 && indexed(static_cast<std::size_t>(source));
+    auto &seen =
+        pool ? c.deliveries_seen[consumer] : node_deliveries_seen[consumer];
     const bool completes =
-        !unordered || owner.streaming_wires_to_count[consumer] == 0;
+        unordered ? owner.streaming_wires_to_count[consumer] == 0
+                  : seen + 1 == owner.streaming_wires_to_count[consumer];
     const auto *value = delivered_value(event, c.slots[id].buffer);
     const bool fired =
         value && consumer_node->enqueue_edge_value(*value, event.wire.to_slot);
@@ -1907,8 +1912,6 @@ struct decoding_task_graph::impl::record_scheduler {
     // An edge-fed node completes the window after its last delivery. A
     // pooled node counts per record; a record-ordered one counts across
     // records, as its producers may fire in different ones.
-    auto &seen =
-        pool ? c.deliveries_seen[consumer] : node_deliveries_seen[consumer];
     if (++seen == owner.streaming_wires_to_count[consumer]) {
       seen = 0;
       if (pool)

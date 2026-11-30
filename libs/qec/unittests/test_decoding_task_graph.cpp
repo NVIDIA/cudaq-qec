@@ -17757,6 +17757,42 @@ TEST(DecodingTaskGraph, DeclaredCompletionsDoNotCountTowardTheWindow) {
   } // end - for(async)
 } // end - TEST(DecodingTaskGraph, DeclaredCompletionsDoNotCountTowardTheWindow)
 
+// A node's done follows its record-ordered inputs, one per record, even when
+// the node publishes on each of two ordered inputs.
+TEST(DecodingTaskGraph, ADoneIsSentOncePerRecordWhenEachInputPublishes) {
+  ASSERT_TRUE(pipeline_probe_registered);
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async ? "async" : "sync");
+    auto probe = std::make_shared<pipeline_probe>();
+    active_pipeline_probe = probe;
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(pipeline_node("R", "relay_done"));
+    nodes.push_back(pipeline_node("X", "after"));
+    auto graph = decoding_task_graph::from_topology(
+        std::move(nodes),
+        {{"measurements", "output", "A", "input"},
+         {"A", "done", "R", "a"},
+         {"A", "done", "R", "b"},
+         {"R", "done", "X", "input"},
+         {"A", "output", "output", "input"}},
+        {.async_streaming = async,
+         .async_queue_capacity = 16,
+         .async_num_workers = 2});
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    const auto records = pipeline_records(1);
+    graph->enqueue_syndrome(&records[0], 1, round_type::FINAL);
+    EXPECT_EQ(graph->streaming_result().status,
+              task_graph_streaming_status::complete)
+        << graph->streaming_result().error;
+    // R publishes on both inputs, but its done is one per record.
+    EXPECT_EQ(probe->records("R").size(), 2u);
+    EXPECT_EQ(probe->records("X").size(), 1u);
+  } // end - for(async)
+} // end - TEST(DecodingTaskGraph,
+  // ADoneIsSentOncePerRecordWhenEachInputPublishes)
+
 // A fire pool leases a copy for each record's window, which an unordered
 // completion does not belong to. Only an asynchronous graph builds the pool.
 TEST(DecodingTaskGraph, StreamingRejectsUnorderedCompletionsIntoAFirePool) {
