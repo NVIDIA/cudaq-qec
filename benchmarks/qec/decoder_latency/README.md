@@ -131,7 +131,7 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--commit_rounds N` (default: the distance)
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
-- `--max_in_flight N`: copies of each window layer that may decode at once (default 4). A synchronous row decodes one window at a time whatever its value.
+- `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async parallel-window rows use it: a synchronous row decodes one window at a time whatever its value, and sliding-window rows always build one copy.
 
 For example, to compare windowed decoding with monolithic pymatching on long shots:
 
@@ -148,7 +148,7 @@ A window decodes to error mechanisms, so pymatching in a window needs a merge st
 
 ## Sliding-window rows
 
-`sliding-window` and `sliding-window-async` decode each shot through a sequential sliding window over the same per-round chunks, written out as an `ingest` node and one `decode_window` node: each window commits `--commit_rounds` rounds (default: the distance), buffers `--buffer_rounds` after them (default: the distance), and receives the previous window's committed flips on its first rounds. The windows therefore decode one after another: to keep up, each must finish within `--commit_rounds` round intervals, which `--round_interval_us` paces. `--gap_rounds` does not apply, and extra `--max_in_flight` copies cannot run two windows of a shot at once. Compare them with the parallel-window rows at the same layout:
+`sliding-window` and `sliding-window-async` decode each shot through a sequential sliding window over the same per-round chunks, written out as an `ingest` node and one `decode_window` node: each window commits `--commit_rounds` rounds (default: the distance), buffers `--buffer_rounds` after them (default: the distance), and receives the previous window's committed flips on its first rounds. The windows therefore decode one after another: to keep up, each must finish within `--commit_rounds` round intervals, which `--round_interval_us` paces. `--gap_rounds` and `--max_in_flight` do not apply: the window decoder has one copy, since a second could never run. Compare them with the parallel-window rows at the same layout:
 
 ```bash
 ./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
@@ -331,8 +331,8 @@ CSV columns are:
 
 ```text
 csv,mode,execution,round_interval_us,async_queue_capacity,coordinator_affinity,
-async_spin_pause_iters,id,decoder,d,rounds,det_rounds,instances,shots,
-total_shots,noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,
+async_spin_pause_iters,async_workers,id,decoder,d,rounds,det_rounds,instances,
+shots,total_shots,noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,
 tail_p99,tail_max,final_enqueue_min,final_enqueue_p50,final_enqueue_p99,
 final_enqueue_max,correction_readout_min,correction_readout_p50,
 correction_readout_p99,correction_readout_max,rounds_s,ler
@@ -340,6 +340,9 @@ correction_readout_p99,correction_readout_max,rounds_s,ler
 
 `async_queue_capacity` is the queue the row's graph used, as it sized it when
 `--async_queue_capacity` is not given; 0 for a row without an async graph.
+`async_workers` is likewise the pool threads that ran the graph's fires,
+without its coordinator, as it sized the pool when `--async_num_workers` is
+not given; 0 for a row without an async graph.
 
 Minimum and maximum samples are labeled ``min`` and ``max`` rather than p0 and
 p100. This distinguishes observed extrema from percentile estimates and makes
