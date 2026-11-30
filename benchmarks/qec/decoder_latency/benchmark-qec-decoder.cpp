@@ -88,7 +88,9 @@ enum class execution_kind {
   task_graph,
   task_graph_async,
   parallel_window,
-  parallel_window_async
+  parallel_window_async,
+  sliding_window,
+  sliding_window_async
 };
 
 // Render one execution selector in row names and configuration output.
@@ -104,6 +106,10 @@ std::string execution_name(execution_kind kind) {
     return "parallel-window";
   case execution_kind::parallel_window_async:
     return "parallel-window-async";
+  case execution_kind::sliding_window:
+    return "sliding-window";
+  case execution_kind::sliding_window_async:
+    return "sliding-window-async";
   }
   return "unknown";
 }
@@ -111,13 +117,20 @@ std::string execution_name(execution_kind kind) {
 // Whether @p kind runs its graph on the asynchronous executor.
 bool is_async(execution_kind kind) {
   return kind == execution_kind::task_graph_async ||
-         kind == execution_kind::parallel_window_async;
+         kind == execution_kind::parallel_window_async ||
+         kind == execution_kind::sliding_window_async;
 }
 
-// Whether @p kind decodes through a parallel_window node.
+// Whether @p kind decodes through a sequential sliding window.
+bool is_sliding(execution_kind kind) {
+  return kind == execution_kind::sliding_window ||
+         kind == execution_kind::sliding_window_async;
+}
+
+// Whether @p kind decodes in windows over per-round chunks.
 bool is_windowed(execution_kind kind) {
   return kind == execution_kind::parallel_window ||
-         kind == execution_kind::parallel_window_async;
+         kind == execution_kind::parallel_window_async || is_sliding(kind);
 }
 
 // ── Options
@@ -149,17 +162,22 @@ struct options {
   bool run_batch = true;
   bool run_stream = true;
   std::vector<execution_kind> executions = {execution_kind::decoder};
-  // Zero selects one complete shot's detector-round count per sweep point.
-  std::size_t async_queue_capacity = 32;
+  // Zero selects one complete shot's detector-round count per sweep point;
+  // unset lets the graph size its queue.
+  std::optional<std::size_t> async_queue_capacity;
   bool dedicate_async_coordinator = false;
   std::size_t async_spin_pause_iters = 0;
-  // parallel_window layout. 0 = unset: d committed and d buffer rounds per
-  // window, in gaps of 3d rounds, as the realtime app examples use.
+  // Pool threads running an async graph's fires. 0 lets the graph size its
+  // pool (task_graph_options::async_num_workers unset).
+  std::size_t async_num_workers = 0;
+  // Window layout. 0 = unset: d committed and d buffer rounds per window,
+  // and parallel-window gaps of 3d rounds, as the realtime app examples use.
   std::size_t commit_rounds = 0;
   std::size_t buffer_rounds = 0;
   std::size_t gap_rounds = 0;
   // Copies of each window layer that may decode at once. 4, as the
-  // pattern's accuracy test streams with; only async rows use more than 1.
+  // pattern's accuracy test streams with; only async parallel-window rows
+  // use more than 1.
   std::size_t max_in_flight = 4;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
@@ -224,18 +242,23 @@ void print_usage(const char *argv0) {
       << "  --mode M                   batch, stream, or both (default both)\n"
       << "  --executions E[,...]       decoder, task-graph, "
          "task-graph-async,\n"
-      << "                             parallel-window, or\n"
-      << "                             parallel-window-async (default "
+      << "                             parallel-window,\n"
+      << "                             parallel-window-async, sliding-window,\n"
+      << "                             or sliding-window-async (default "
          "decoder)\n"
       << "  --async_queue_capacity N   rounds an async graph's producer may "
          "queue ahead\n"
-      << "                             (default: 32; 0 reserves one shot)\n"
+      << "                             (default: the graph sizes it; 0\n"
+      << "                             reserves one shot)\n"
       << "  --dedicate_async_coordinator\n"
       << "                             reserve the last CPU in each pinned "
          "instance block\n"
       << "  --async_spin_pause_iters N active coordinator pauses before "
          "parking "
          "(default 0)\n"
+      << "  --async_num_workers N      pool threads running an async graph's\n"
+      << "                             fires (default 0: the graph sizes "
+         "its pool)\n"
       << "  --output F                 observables or errors (default\n"
       << "                             observables). errors times decode()\n"
       << "                             returning H columns, scored by O*e;\n"
@@ -245,14 +268,17 @@ void print_usage(const char *argv0) {
       << "                             per-round DEM chunks of the same "
          "model,\n"
       << "                             padded to one detector width per round\n"
-      << "  --commit_rounds N          parallel-window rounds each window\n"
-      << "                             commits (default: distance)\n"
-      << "  --buffer_rounds N          parallel-window buffer rounds on each\n"
-      << "                             side (default: distance)\n"
+      << "  --commit_rounds N          rounds each window commits, and a\n"
+      << "                             sliding window's step (default:\n"
+      << "                             distance)\n"
+      << "  --buffer_rounds N          window buffer rounds: on each side of\n"
+      << "                             a parallel window, after a sliding\n"
+      << "                             one (default: distance)\n"
       << "  --gap_rounds N             parallel-window rounds between A\n"
       << "                             windows (default: 3 * distance)\n"
       << "  --max_in_flight N          parallel-window copies of each layer\n"
-      << "                             (default 4; async rows only)\n"
+      << "                             (default 4; async parallel-window\n"
+      << "                             rows only)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -306,10 +332,15 @@ std::vector<execution_kind> parse_executions(const std::string &text) {
       out.push_back(execution_kind::parallel_window);
     else if (value == "parallel-window-async")
       out.push_back(execution_kind::parallel_window_async);
+    else if (value == "sliding-window")
+      out.push_back(execution_kind::sliding_window);
+    else if (value == "sliding-window-async")
+      out.push_back(execution_kind::sliding_window_async);
     else
       throw std::invalid_argument(
           "--executions entries must be decoder, task-graph, "
-          "task-graph-async, parallel-window, or parallel-window-async");
+          "task-graph-async, parallel-window, parallel-window-async, "
+          "sliding-window, or sliding-window-async");
   }
   return out;
 }
@@ -413,6 +444,8 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
       opts.async_queue_capacity = std::stoull(val);
     } else if (arg == "--async_spin_pause_iters") {
       opts.async_spin_pause_iters = std::stoull(val);
+    } else if (arg == "--async_num_workers") {
+      opts.async_num_workers = std::stoull(val);
     } else if (arg == "--commit_rounds") {
       opts.commit_rounds = std::stoull(val);
     } else if (arg == "--buffer_rounds") {
@@ -502,7 +535,7 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
   if (opts.source == cudaq::qec::decoder_model_source::dem_chunks &&
       std::any_of(opts.executions.begin(), opts.executions.end(),
                   is_windowed)) {
-    std::cerr << "error: --source chunks does not apply to parallel-window "
+    std::cerr << "error: --source chunks does not apply to windowed "
                  "executions, which build their windows from their own "
                  "per-round chunks\n";
     exit_code = 1;
@@ -1343,6 +1376,12 @@ struct measurement {
   // its own timed window, summed.
   double throughput = 0.0;
   std::size_t logical_errors = 0;
+  // Rounds an async graph's producer may queue ahead, as the graph sized
+  // it; 0 for a row without an async graph.
+  std::size_t queue_capacity = 0;
+  // Pool threads running an async graph's fires, as the graph sized the
+  // pool; 0 for a row without an async graph.
+  std::size_t async_workers = 0;
 };
 
 uint64_t mask_from_result(const cudaq::qec::decoder_result &r) {
@@ -1428,6 +1467,18 @@ public:
     graph_->enqueue_syndrome(syndrome, size,
                              final ? cudaq::qec::round_type::FINAL
                                    : cudaq::qec::round_type::BULK);
+  }
+
+  // The async queue's capacity as the graph sized it; 0 without one.
+  std::size_t queue_capacity() const {
+    return graph_ ? graph_->async_queue_capacity() : 0;
+  }
+
+  // The async pool's workers as the graph sized it, without the
+  // coordinator; 0 without one.
+  std::size_t async_workers() const {
+    const std::size_t threads = graph_ ? graph_->async_thread_count() : 0;
+    return threads == 0 ? 0 : threads - 1;
   }
 
   // Pack the target's current observable corrections for comparison.
@@ -1651,18 +1702,60 @@ graph_options_for(const options &opts, const sweep_point &point,
                   int coordinator_cpu) {
   cudaq::qec::task_graph_options graph_options;
   graph_options.async_streaming = is_async(point.execution);
-  graph_options.async_queue_capacity = opts.async_queue_capacity == 0
-                                           ? round_widths.size()
-                                           : opts.async_queue_capacity;
+  if (opts.async_queue_capacity)
+    graph_options.async_queue_capacity = *opts.async_queue_capacity == 0
+                                             ? round_widths.size()
+                                             : *opts.async_queue_capacity;
   graph_options.async_coordinator_cpu = coordinator_cpu;
   graph_options.async_spin_pause_iters = opts.async_spin_pause_iters;
+  if (opts.async_num_workers != 0)
+    graph_options.async_num_workers = opts.async_num_workers;
   return graph_options;
 }
 
-// One parallel_window node over the per-round chunks, decoding each window
-// with the point's decoder and reporting observable corrections. An unset
-// layout takes the app examples' d committed rounds, d buffer rounds, and
-// gaps of 3d.
+// A sequential sliding window over the per-round chunks, written out: ingest
+// cuts windows that commit c rounds and buffer b after them, one every c
+// rounds, and window k receives window k - 1's committed flips on its
+// first rounds, so the windows decode one after another. One copy of the
+// decoder serves them; more would sit unused and slow the graph.
+std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
+    const dem_matrices &matrices, const std::string &decoder_type,
+    const cudaqx::heterogeneous_map &params, std::size_t c, std::size_t b,
+    const cudaq::qec::task_graph_options &graph_options) {
+  namespace exp = cudaq::qec::experimental;
+  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
+  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
+  exp::window_request request;
+  request.period = rounds(c);
+  request.commit = exp::round_range{0, rounds(c)};
+  request.buffers = {{rounds(c), rounds(c + b)}};
+  request.input = {exp::port_disposition::closed, std::nullopt};
+  request.output = {exp::port_disposition::open, std::nullopt};
+  request.sends = {{"forward", std::nullopt, {}}};
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].dem = *matrices.window_chunks;
+  nodes[0].windows = {{"W", request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = decoder_type;
+  nodes[1].params = params;
+  nodes[1].node_params.insert("num_receives", std::size_t{1});
+  nodes[1].max_in_flight = 1;
+  return cudaq::qec::decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "ingest", "input"},
+       {"ingest", "W", "W", "input"},
+       {"W", "forward", "W", "receive_0", -1},
+       {"W", "output", "output", "input"}},
+      graph_options);
+} // end - make_sliding_graph()
+
+// One parallel_window node over the per-round chunks, or a sequential
+// sliding window for sliding-window rows, decoding each window with the
+// point's decoder and reporting observable corrections. An unset layout
+// takes the app examples' d committed rounds, d buffer rounds, and gaps of
+// 3d.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
@@ -1687,6 +1780,10 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
     node.params.insert("merge_strategy", std::string("smallest_weight"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
   node.max_in_flight = is_async(point.execution) ? opts.max_in_flight : 1;
+  if (is_sliding(point.execution))
+    return make_sliding_graph(matrices, node.decoder_type, node.params,
+                              or_default(opts.commit_rounds, d),
+                              or_default(opts.buffer_rounds, d), graph_options);
   node.node_params = cudaqx::heterogeneous_map{
       {"commit_rounds", or_default(opts.commit_rounds, d)},
       {"buffer_rounds", or_default(opts.buffer_rounds, d)},
@@ -1831,7 +1928,13 @@ measurement run_point(const options &opts, const benchmark_data &data,
   const std::string failure = first_instance_error(pool.instances);
   if (!failure.empty())
     throw std::runtime_error(failure);
-  return pool_measurement(pool, opts, point, round_widths.size());
+  measurement row = pool_measurement(pool, opts, point, round_widths.size());
+  // Every instance's graph is built alike, so the first one's queue and
+  // pool are theirs.
+  const bool built = !targets.empty() && targets[0];
+  row.queue_capacity = built ? targets[0]->queue_capacity() : 0;
+  row.async_workers = built ? targets[0]->async_workers() : 0;
+  return row;
 } // end - run_point()
 
 // ── Output
@@ -1979,33 +2082,29 @@ void print_tail_decomposition(const std::vector<measurement> &rows,
 
 void print_csv_row(const options &opts, const std::string &mode,
                    const measurement &row) {
-  const auto queue_capacity = is_async(row.execution)
-                                  ? opts.async_queue_capacity == 0
-                                        ? row.rounds_per_shot
-                                        : opts.async_queue_capacity
-                                  : 0;
   const double round_interval_us =
       static_cast<double>(opts.round_interval.count()) / 1e3;
   const bool asynchronous = is_async(row.execution);
   std::cout << "csv," << mode << "," << execution_name(row.execution) << ","
-            << round_interval_us << "," << queue_capacity << ","
+            << round_interval_us << "," << row.queue_capacity << ","
             << (asynchronous ? opts.dedicate_async_coordinator ? "dedicated"
                                                                : "inherited"
                              : "none")
             << "," << (asynchronous ? opts.async_spin_pause_iters : 0) << ","
-            << row.decoder_id << "," << row.name << "," << row.distance << ","
-            << row.rounds << "," << row.rounds_per_shot << "," << row.instances
-            << "," << row.shots << "," << row.total_shots << ","
-            << std::scientific << std::setprecision(2) << row.noise << ","
-            << std::fixed << std::setprecision(3) << row.latency.min << ","
-            << row.latency.p50 << "," << row.latency.p90 << ","
-            << row.latency.p99 << "," << row.latency.max << "," << row.tail.min
-            << "," << row.tail.p50 << "," << row.tail.p99 << "," << row.tail.max
-            << "," << row.final_enqueue.min << "," << row.final_enqueue.p50
-            << "," << row.final_enqueue.p99 << "," << row.final_enqueue.max
-            << "," << row.correction_readout.min << ","
-            << row.correction_readout.p50 << "," << row.correction_readout.p99
-            << "," << row.correction_readout.max << "," << std::setprecision(1)
+            << row.async_workers << "," << row.decoder_id << "," << row.name
+            << "," << row.distance << "," << row.rounds << ","
+            << row.rounds_per_shot << "," << row.instances << "," << row.shots
+            << "," << row.total_shots << "," << std::scientific
+            << std::setprecision(2) << row.noise << "," << std::fixed
+            << std::setprecision(3) << row.latency.min << "," << row.latency.p50
+            << "," << row.latency.p90 << "," << row.latency.p99 << ","
+            << row.latency.max << "," << row.tail.min << "," << row.tail.p50
+            << "," << row.tail.p99 << "," << row.tail.max << ","
+            << row.final_enqueue.min << "," << row.final_enqueue.p50 << ","
+            << row.final_enqueue.p99 << "," << row.final_enqueue.max << ","
+            << row.correction_readout.min << "," << row.correction_readout.p50
+            << "," << row.correction_readout.p99 << ","
+            << row.correction_readout.max << "," << std::setprecision(1)
             << row.throughput << "," << std::setprecision(4)
             << logical_error_rate(row) << "\n";
 }
@@ -2029,40 +2128,43 @@ int main(int argc, char **argv) {
   std::cout << "\nexecutions:";
   for (const auto execution : opts.executions)
     std::cout << " " << execution_name(execution);
-  std::cout << "\nasync queue="
-            << (opts.async_queue_capacity == 0
-                    ? std::string("one shot")
-                    : std::to_string(opts.async_queue_capacity) + " records")
-            << "  coordinator="
-            << (opts.dedicate_async_coordinator ? "dedicated CPU" : "inherited")
-            << "  coordinator spin=" << opts.async_spin_pause_iters << " pauses"
-            << "\n"
-            << "round pacing="
-            << (opts.round_interval.count() > 0
-                    ? std::to_string(
-                          static_cast<double>(opts.round_interval.count()) /
-                          1e3) +
-                          " us per round"
-                    : std::string("none"))
-            << "  output="
-            << (opts.output == cudaq::qec::decode_result_type::errors
-                    ? "errors"
-                    : "observables")
-            << "  source="
-            << (opts.source == cudaq::qec::decoder_model_source::dem_chunks
-                    ? "chunks"
-                    : "matrices")
-            << "\n";
+  std::cout
+      << "\nasync queue="
+      << (!opts.async_queue_capacity ? std::string("graph default")
+          : *opts.async_queue_capacity == 0
+              ? std::string("one shot")
+              : std::to_string(*opts.async_queue_capacity) + " records")
+      << "  coordinator="
+      << (opts.dedicate_async_coordinator ? "dedicated CPU" : "inherited")
+      << "  coordinator spin=" << opts.async_spin_pause_iters << " pauses"
+      << "  workers="
+      << (opts.async_num_workers == 0 ? std::string("graph default")
+                                      : std::to_string(opts.async_num_workers))
+      << "\n"
+      << "round pacing="
+      << (opts.round_interval.count() > 0
+              ? std::to_string(
+                    static_cast<double>(opts.round_interval.count()) / 1e3) +
+                    " us per round"
+              : std::string("none"))
+      << "  output="
+      << (opts.output == cudaq::qec::decode_result_type::errors ? "errors"
+                                                                : "observables")
+      << "  source="
+      << (opts.source == cudaq::qec::decoder_model_source::dem_chunks
+              ? "chunks"
+              : "matrices")
+      << "\n";
   if (std::any_of(opts.executions.begin(), opts.executions.end(),
                   is_windowed)) {
     const auto rounds_or_d = [](std::size_t value, const char *fallback) {
       return value != 0 ? std::to_string(value) : std::string(fallback);
     };
-    std::cout << "parallel window: commit="
-              << rounds_or_d(opts.commit_rounds, "d")
+    std::cout << "windows: commit=" << rounds_or_d(opts.commit_rounds, "d")
               << "  buffer=" << rounds_or_d(opts.buffer_rounds, "d")
               << "  gap=" << rounds_or_d(opts.gap_rounds, "3d")
-              << "  max_in_flight=" << opts.max_in_flight << " (async)\n";
+              << " (parallel)  max_in_flight=" << opts.max_in_flight
+              << " (async parallel)\n";
   }
   std::cout << "instances: ";
   for (std::size_t i = 0; i < opts.instances_list.size(); ++i)
@@ -2252,9 +2354,9 @@ int main(int argc, char **argv) {
   // CSV output (interleaved batch then stream to keep mode grouping).
   if (opts.emit_csv) {
     std::cout << "csv,mode,execution,round_interval_us,async_queue_capacity,"
-                 "coordinator_affinity,async_spin_pause_iters,id,decoder,d,"
-                 "rounds,det_rounds,instances,shots,total_shots,noise,"
-                 "latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,"
+                 "coordinator_affinity,async_spin_pause_iters,async_workers,id,"
+                 "decoder,d,rounds,det_rounds,instances,shots,total_shots,"
+                 "noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,"
                  "tail_p99,tail_max,final_enqueue_min,final_enqueue_p50,"
                  "final_enqueue_p99,final_enqueue_max,correction_readout_min,"
                  "correction_readout_p50,correction_readout_p99,"
