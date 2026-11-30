@@ -68,9 +68,8 @@ _CHILD = textwrap.dedent(f"""
 """)
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="uses /proc/self/maps and ELF scope semantics"
-)
+@pytest.mark.skipif(sys.platform != "linux",
+                    reason="uses /proc/self/maps and ELF scope semantics")
 def test_import_does_not_expose_llvm_globally():
     result = subprocess.run(
         [sys.executable, "-c", _CHILD],
