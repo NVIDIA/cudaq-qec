@@ -241,6 +241,7 @@ if(TARGET ${LIBRARY_NAME})
     PRIVATE
       cudaq::cudaq-common
       cudaq::cudaq-em-default
+      cudaq::nvqpp
   )
 
   target_link_libraries(${LIBRARY_NAME} PRIVATE
