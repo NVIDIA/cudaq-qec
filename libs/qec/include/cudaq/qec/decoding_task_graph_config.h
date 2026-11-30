@@ -35,6 +35,11 @@ struct task_graph_edge {
   bool operator==(const task_graph_edge &) const = default;
 };
 
+/// Most pool threads an asynchronous graph may ask for: Linux's CPU_SETSIZE,
+/// past any machine its workers can be pinned to. More would only exhaust
+/// thread creation, and adding the coordinator thread must not wrap.
+constexpr std::size_t max_async_num_workers = 1024;
+
 /// Construction-time execution policy for a decoding task graph.
 struct task_graph_options {
   /// Process streaming records on the graph's persistent coordinator thread.

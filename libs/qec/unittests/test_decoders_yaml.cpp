@@ -4961,6 +4961,13 @@ TEST(TaskGraphPoolOptions, AreChecked) {
   expect_parse_error(
       pattern_yaml_with("async_num_workers: 4", "async_num_workers: 0"),
       "task_graph.async_num_workers must be at least 1");
+  expect_parse_error(
+      pattern_yaml_with("async_num_workers: 4", "async_num_workers: 1025"),
+      "task_graph.async_num_workers must be at most 1024");
+  EXPECT_NO_THROW(
+      (void)cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          pattern_yaml_with("async_num_workers: 4",
+                            "async_num_workers: 1024")));
   expect_parse_error(pattern_yaml_with("[4, 5, 6, 7]", "[4, -5]"),
                      "task_graph.async_worker_cpus has negative CPU -5");
   // Two workers on one CPU only warn.

@@ -376,6 +376,13 @@ static void validate_task_graph(const decoder_config &config) {
   if (tg.options.async_num_workers == std::size_t{0})
     throw std::runtime_error(
         who + ": task_graph.async_num_workers must be at least 1");
+  // Checked here too: the graph's own check runs after a reload has already
+  // replaced the active decoders.
+  if (tg.options.async_num_workers &&
+      *tg.options.async_num_workers > cudaq::qec::max_async_num_workers)
+    throw std::runtime_error(who +
+                             ": task_graph.async_num_workers must be at most " +
+                             std::to_string(cudaq::qec::max_async_num_workers));
   for (std::size_t i = 0; i < tg.options.async_worker_cpus.size(); ++i) {
     const int cpu = tg.options.async_worker_cpus[i];
     const auto &cpus = tg.options.async_worker_cpus;
