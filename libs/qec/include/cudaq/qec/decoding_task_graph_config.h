@@ -35,6 +35,11 @@ struct task_graph_edge {
   bool operator==(const task_graph_edge &) const = default;
 };
 
+/// Most pool threads an asynchronous graph may ask for: Linux's CPU_SETSIZE,
+/// past any machine its workers can be pinned to. More would only exhaust
+/// thread creation, and adding the coordinator thread must not wrap.
+constexpr std::size_t max_async_num_workers = 1024;
+
 /// Construction-time execution policy for a decoding task graph.
 struct task_graph_options {
   /// Process streaming records on the graph's persistent coordinator thread.
@@ -43,12 +48,14 @@ struct task_graph_options {
   /// smaller.
   bool async_streaming = false;
   /// Maximum public enqueue operations queued or executing: how far the
-  /// producer may run ahead of the graph. Must be nonzero when asynchronous.
+  /// producer may run ahead of the graph.
   /// A windowed graph admits queued rounds together, so a deeper queue lets
   /// it catch up in larger batches, but a graph that falls behind returns
-  /// FINAL's result only after draining it. 32 keeps that backlog to tens of
-  /// microseconds while still batching; each slot holds one enqueue.
-  std::size_t async_queue_capacity = 32;
+  /// FINAL's result only after draining it; each slot holds one enqueue.
+  /// 0, the default, sizes it from the graph: max_in_flight + 1 window
+  /// periods of a windowed graph's widest layer, so that many of its windows
+  /// decode at once, else 32.
+  std::size_t async_queue_capacity = 0;
   /// CPU reserved for the asynchronous coordinator, or -1 to inherit the
   /// constructing thread's affinity. This pins only the coordinator; decoder
   /// pool workers retain their separately configured affinity.
@@ -61,7 +68,7 @@ struct task_graph_options {
   /// width, including every fire pool's copies, or, with an indexed node,
   /// every copy that may fire at once (an indexed node's single copy too)
   /// plus the worker its fires leave free, capped by hardware
-  /// concurrency. Must be at least one when set. Synchronous graphs ignore
+  /// concurrency. Must be from 1 to 1024 when set. Synchronous graphs ignore
   /// it.
   std::optional<std::size_t> async_num_workers;
   /// CPUs those threads are pinned to, round-robin (Linux only). Empty
