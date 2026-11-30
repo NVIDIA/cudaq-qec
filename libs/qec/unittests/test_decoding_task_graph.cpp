@@ -19526,6 +19526,135 @@ TEST(DecodingTaskGraph, StagedRecordOrderedNodePublishesDeltas) {
   EXPECT_EQ(result.values[0], 1); // the parity of the records
 }
 
+// A staged record-ordered node that commits ahead of a gap: its first record
+// commits rounds 1 to `ahead`, one interval each, and its second commits
+// round 0, which the others wait for. Every interval flips the observable.
+class gap_commit_node : public index_probe_node {
+public:
+  // Many times the intervals a stager preallocates for one record-ordered
+  // contributor.
+  static constexpr std::uint64_t ahead = 64;
+
+  explicit gap_commit_node(const std::string &id)
+      : index_probe_node(id, "running", 1 << 30, 0, -1, /*staged=*/true,
+                         active_pipeline_probe) {}
+
+  // Start the record's run: [1, ahead + 1) first, then [0, 1).
+  bool enqueue_edge_value(const edge_value &, std::size_t) override {
+    if (records_ > 1)
+      return false;
+    next_ = records_ == 0 ? 1 : 0;
+    end_ = records_ == 0 ? ahead + 1 : 1;
+    ++records_;
+    flip_ = 1;
+    return true;
+  }
+  // Size delivery storage for the first record's run.
+  std::size_t max_publications_per_delivery() const override { return ahead; }
+  // Commit the next round until the run ends.
+  bool publish_next() override {
+    if (next_ + 1 >= end_)
+      return false;
+    ++next_;
+    flip_ = 1;
+    return true;
+  }
+  // One round per publication.
+  std::optional<committed_coverage> streaming_coverage() const override {
+    return committed_coverage{next_, next_ + 1};
+  }
+  // The publication's flip, which the graph clears after taking it.
+  const uint8_t *corrections() const override { return &flip_; }
+  void clear_corrections() override { flip_ = 0; }
+  // Publish on `output` whenever a run is current.
+  const edge_value *streaming_output(std::size_t slot) const override {
+    return slot == 0 && records_ != 0 ? &value_ : nullptr;
+  }
+  // Each shot starts over.
+  bool flush() override {
+    records_ = 0;
+    return false;
+  }
+  void reset_streaming_state() override {
+    index_probe_node::reset_streaming_state();
+    records_ = next_ = end_ = 0;
+    flip_ = 0;
+  }
+
+private:
+  std::uint64_t records_ = 0;
+  std::uint64_t next_ = 0;
+  std::uint64_t end_ = 0;
+  uint8_t flip_ = 0;
+  edge_value value_{logical_outcome{{1}, true}};
+};
+
+static const bool gap_commit_registered = [] {
+  task_graph_node_kind_spec kind;
+  kind.name = "test_gap_commit";
+  kind.requires_decoder = false;
+  kind.requires_dem = false;
+  register_node_kind(std::move(kind), {}, [](node_build_context &ctx) {
+    return std::make_unique<gap_commit_node>(ctx.id);
+  });
+  return true;
+}();
+
+// G's first record commits rounds past a gap, more intervals than the stager
+// preallocated. The stager grows rather than fail the shot, folds every
+// round once the second record fills the gap, and says so once per graph,
+// whether records retire on the caller's thread or the dispatcher's.
+TEST(DecodingTaskGraph, StagerGrowsAndSaysSoOnce) {
+  namespace logging = cudaq::qec::detail;
+  ASSERT_TRUE(index_probe_registered && gap_commit_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::mutex mutex;
+  std::vector<std::string> warnings;
+  logging::forwarder_config config;
+  config.callback = [&](logging::forwarded_log_record &&record) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (record.level == logging::log_level::warn &&
+        record.message.find("stager") != std::string::npos)
+      warnings.push_back(record.message);
+  };
+  logging::set_forwarder(std::move(config));
+  const uint8_t bit = 0;
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async ? "async" : "sync");
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(kind_node("G", "test_gap_commit"));
+    auto graph = decoding_task_graph::from_topology(
+        std::move(nodes),
+        {{"measurements", "output", "A", "input"},
+         {"A", "output", "G", "input"},
+         {"G", "output", "output", "input"}},
+        {.async_streaming = async});
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    for (int shot = 0; shot < 2; ++shot) {
+      SCOPED_TRACE(shot);
+      graph->reset_decoder();
+      graph->enqueue_syndrome(&bit, 1, round_type::BULK);
+      // Every committed round waits for round 0.
+      EXPECT_EQ(graph->streaming_result().outputs[0].coverage_end_round, 0u);
+      graph->enqueue_syndrome(&bit, 1, round_type::FINAL);
+      const auto result = graph->streaming_result();
+      EXPECT_EQ(result.status, task_graph_streaming_status::complete)
+          << result.error;
+      EXPECT_EQ(result.outputs[0].coverage_end_round,
+                gap_commit_node::ahead + 1);
+      EXPECT_EQ(result.values[0], (gap_commit_node::ahead + 1) % 2);
+    } // end - for(shot)
+  } // end - for(async)
+  logging::flush_logs();
+  logging::clear_forwarder();
+  ASSERT_EQ(warnings.size(), 2u);
+  for (const auto &warning : warnings)
+    EXPECT_NE(warning.find("grew past"), std::string::npos) << warning;
+} // end - TEST(StagerGrowsAndSaysSoOnce)
+
 TEST(DecodingTaskGraph, StagedOutputRejectsMixedContributors) {
   ASSERT_TRUE(index_probe_registered);
   auto probe = std::make_shared<pipeline_probe>();

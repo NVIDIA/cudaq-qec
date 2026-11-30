@@ -221,7 +221,8 @@ struct decoding_task_graph::impl {
   // waits in `pending` until the frontier reaches its first round. The
   // contributors' deltas never go through latest_node_corrections. Its
   // intervals are preallocated, and `pending` and `spare` index them, so
-  // staging allocates nothing.
+  // staging allocates nothing unless every interval waits; then
+  // stage_delta() adds one rather than fail.
   struct output_stager {
     struct interval {
       std::uint64_t begin = 0;
@@ -235,10 +236,11 @@ struct decoding_task_graph::impl {
     std::vector<uint8_t> bits;  ///< the frame at the frontier
     std::vector<uint8_t> whole; ///< whole-shot deltas held until FINAL
     bool has_whole = false;
-    std::vector<interval> intervals;  ///< capacity of them, bits sized
+    std::vector<interval> intervals;  ///< capacity or more, bits sized
     std::vector<std::size_t> pending; ///< waiting, sorted by begin round
     std::vector<std::size_t> spare;   ///< free intervals
-    std::size_t capacity = 0;         ///< fixed at build; overflow is a bug
+    std::size_t capacity = 0;         ///< preallocated at build
+    bool grew = false; ///< whether intervals outgrew capacity, said once
     /// Return every waiting interval to the spares.
     void clear_pending() {
       spare.insert(spare.end(), pending.begin(), pending.end());

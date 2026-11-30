@@ -702,7 +702,8 @@ struct decoding_task_graph::impl::record_scheduler {
       if (!stager.enabled)
         continue;
       // Every pending interval is a published delta of a record that has
-      // not retired, or of an entry its join table held for one.
+      // not retired, or of an entry its join table held for one. Past that,
+      // as when a join table grows, stage_delta() grows the stager.
       std::size_t capacity = 1;
       for (const auto si : owner.output_streaming_nodes[k])
         capacity += context_count + (this->indexed(si) ? joins[si].size() : 0) +
