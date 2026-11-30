@@ -12,20 +12,29 @@ that would result from those errors.
 For examples that construct, sample, and decode with detector error models (DEMs),
 see :doc:`Working with Detector Error Models <detector_error_models>`.
 
+Choose a Starting Point
++++++++++++++++++++++++
+
+* **First decoding experiment:** the :doc:`Quick Start </quickstart/quick_start>`
+  runs a small built-in look-up table decoder on a CPU and checks the result.
+* **Matching on a CPU:** the :ref:`PyMatching example <pymatching_decoder_example>`
+  below decodes a small parity-check matrix.
+* **NVIDIA QLDPC on a GPU:** the next example compares configurations and
+  decodes a batch of test data, using either QEC or the standalone package.
+
+For other decoder choices and supported interfaces, see the
+:doc:`decoder catalog </components/qec/qec_library_decoders>`.
+
 .. _qldpc_decoder_example:
 
 Getting Started with the NVIDIA QLDPC Decoder
 +++++++++++++++++++++++++++++++++++++++++++++
 
-The following sections describe built-in decoders that consume parity check matrices and detector error models. Each is selected by name through :func:`cudaq_qec.get_decoder` and targets a different regime, trading off speed, accuracy, and the class of codes it supports. We begin with the most general.
-
-Starting with CUDA-Q QEC v0.2, a GPU-accelerated decoder is included with the
-CUDA-Q QEC library. The library follows the CUDA-Q decoder Python and C++ interfaces
-(namely :class:`cudaq_qec.Decoder` for Python and
-:cpp:class:`cudaq::qec::decoder` for C++), but as documented in the API sections
-(:ref:`nv_qldpc_decoder_api_python` for Python and
-:ref:`nv_qldpc_decoder_api_cpp` for C++), there are many configuration options
-that can be passed to the constructor.
+The NVIDIA QLDPC decoder runs belief-propagation methods on an NVIDIA GPU.
+It is available through QEC or as a standalone Python package. In QEC, it
+implements the :class:`cudaq_qec.Decoder` and :cpp:class:`cudaq::qec::decoder`
+interfaces. See the :ref:`package comparison <nv_qldpc_package_comparison>`
+for the standalone interface and its differences.
 
 Belief Propagation Methods
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -48,6 +57,19 @@ The example demonstrates:
 
 Choose a package once when running the script; the decoder configurations
 and the array-based result handling are shared.
+
+Before running it, you need:
+
+* A compatible NVIDIA GPU and driver.
+* Either QEC with the nv-qldpc plugin, or the
+  :ref:`standalone package <nv_qldpc_standalone>`. The plugin is not included
+  in public GitHub builds of QEC.
+* SciPy and Requests in the selected Python environment, in addition to the
+  package's dependencies.
+* Network access for the first run, unless you already have
+  ``osd_1008_8785_0.001.json`` in the working directory. The script downloads
+  and decompresses that test data there if it is absent.
+
 :download:`Download the example script <../../examples/qec/python/nv-qldpc-decoder.py>`:
 
 .. tab:: Python — CUDA-Q QEC
@@ -62,10 +84,10 @@ and the array-based result handling are shared.
 
         python nv-qldpc-decoder.py --package standalone
 
-Install the selected package first, plus SciPy and Requests for this example.
-The script downloads its test data if it is not present. See
-:ref:`nv_qldpc_standalone` for the standalone installation instructions and
-:ref:`nv_qldpc_package_comparison` for constructor and result differences.
+The script first reports which decoder configurations it created, then runs
+batched decoding and prints convergence, logical-error, and timing statistics.
+If QEC lacks the nv-qldpc plugin, it prints a skip message and exits without
+decoding; that is not a successful GPU installation check.
 The :doc:`standalone Python API </api/decoders/nv_qldpc>` documents its
 factories, methods, and result classes.
 
@@ -333,7 +355,13 @@ columns each have one or two set entries:
       dec = qec.get_decoder("pymatching", H,
                             error_rate_vec=[0.1, 0.1, 0.1],
                             merge_strategy="smallest_weight")
+      syndrome = np.array([1, 0], dtype=np.uint8)
       result = dec.decode(syndrome)
+      print(np.asarray(result.result, dtype=np.uint8))
+
+Run this in your QEC Python environment; it uses a CPU. The expected output is
+``[1 0 0]``: a predicted error on the first bit, whose two parity checks give
+the input syndrome ``[1, 0]``.
 
 Per-error priors are supplied via ``error_rate_vec`` (values in ``(0, 0.5]``),
 and parallel edges are combined according to ``merge_strategy``. See the
@@ -350,6 +378,10 @@ Matching applies to surface-code-like codes; color codes call for a decoder buil
 the matrix-based decoders, Chromobius is *detector-error-model native*: it is
 constructed from Stim detector-error-model (DEM) text rather than a
 parity-check matrix, and predicts logical observable flips directly.
+
+This snippet assumes you have a Stim DEM file named ``color_code.dem`` and
+a ``syndrome`` array containing one detector-outcome bit for each detector in that
+model. Both must describe the same circuit.
 
 .. tab:: Python
 

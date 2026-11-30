@@ -1,11 +1,28 @@
 CUDA-Q QEC - The CUDA-Q Quantum Error Correction Library
 =========================================================
 
-CUDA-Q QEC is a library that builds upon the CUDA-Q programming model
-to enable the rapid development of hybrid quantum-classical application code leveraging
-state-of-the-art CPUs, GPUs, and QPUs. It provides a C++ library and Python
-package that enable research, development, and application creation for use
-cases in quantum error correction.
+CUDA-Q QEC provides Python and C++ tools for quantum error correction: construct
+codes, simulate noisy experiments, and decode syndromes to predict corrections.
+You can start with a small CPU experiment, then use GPU decoders or realtime
+integration as your workload requires.
+
+Start Here
+----------
+
+* **Run your first decoding experiment:** follow the
+  :doc:`Installation Guide <quickstart/installation>` and
+  :doc:`Quick Start <quickstart/quick_start>`. The quick start checks four known
+  error cases on a CPU. It needs no GPU, QPU, or FPGA.
+* **Decode existing data on an NVIDIA GPU:** choose between the
+  :doc:`QEC library decoders <components/qec/qec_library_decoders>` and
+  :doc:`standalone NVIDIA QLDPC package <components/qec/standalone_decoders>`.
+  The standalone package accepts prepared matrices and syndromes without a
+  CUDA-Q or QEC installation.
+* **Find an example for your task:** the
+  :doc:`examples guide <examples_rst/qec/examples>` lists starting points and
+  their requirements.
+* **Learn the concepts:** see :ref:`CUDA-Q Academic learning resources <qec_learning_resources>`
+  for notebooks on quantum computing and error correction.
 
 .. note::
 

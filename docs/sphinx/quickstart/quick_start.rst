@@ -61,6 +61,15 @@ decoders and realtime integration have their own requirements.
 Next Steps
 ----------
 
-See :doc:`QEC Decoders </components/qec/decoders>` to choose a decoder for your
-workload. For experiments with sampled noise, continue with
-:doc:`Experiments and Noise Modeling </examples_rst/qec/modeling_noise>`.
+* **Try sampled errors:** continue with
+  :ref:`Code-Capacity Noise Modeling <code_capacity_noise_example>` to count
+  logical errors in a small CPU experiment.
+* **Decode your own data:** use the
+  :doc:`decoder catalog </components/qec/qec_library_decoders>` to choose a
+  decoder, or the :doc:`standalone package </components/qec/standalone_decoders>`
+  for NVIDIA QLDPC decoding without the QEC library.
+* **Choose another workflow:** the :doc:`examples guide </examples_rst/qec/examples>`
+  lists examples by task and requirements, including a software-only realtime
+  playback example.
+* **Build your QEC background:** see :ref:`qec_learning_resources` for guided
+  notebooks from CUDA-Q Academic.

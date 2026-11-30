@@ -1,9 +1,15 @@
 Installation Guide
 ==================
 
-Install the Python package with pip, use a Docker container with dependencies
-included, or build CUDA-Q QEC from source. Some features also require PyTorch,
-as described below.
+For a first decoding experiment, install the Python package with pip or use
+the Docker container below, then run the :doc:`Quick Start <quick_start>`.
+That experiment uses a CPU; no GPU, QPU, FPGA, or PyTorch installation is
+required.
+
+If you only need NVIDIA QLDPC decoding on prepared matrices and syndromes,
+see the :ref:`standalone package installation <nv_qldpc_standalone>` instead.
+It requires a compatible NVIDIA GPU, but does not require CUDA-Q or the QEC
+library. Choose one package for that workflow; installing both is unnecessary.
 
 pip install
 -----------
@@ -13,8 +19,13 @@ option is to use the Docker container as described below.)
 
 .. code-block:: bash
 
-    # Install QEC library
-    pip install cudaq-qec
+    python3 -m pip install cudaq-qec
+
+Continue with the :doc:`Quick Start <quick_start>` in the same Python
+environment to check that the installation works.
+
+Optional Decoder Packages
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 CUDA-Q QEC provides optional pip-installable components. For the Tensor
 Network Decoder on CUDA 12, first read the
@@ -59,16 +70,20 @@ CUDA-Q QEC is available as a Docker container with all dependencies pre-installe
 
     docker pull ghcr.io/nvidia/cudaq-qec
 
-2. Run the container:
+2. Run the container for CPU examples, including the quick start:
+
+.. code-block:: bash
+
+    docker run -it ghcr.io/nvidia/cudaq-qec
+
+For GPU examples, use a host with an NVIDIA GPU and Docker GPU support, and
+add ``--gpus all``:
 
 .. code-block:: bash
 
     docker run --gpus all -it ghcr.io/nvidia/cudaq-qec
 
-.. note::
-
-    If your system does not have local GPUs (eg. a MacBook), omit the `--gpus all`
-    argument.
+Run the :doc:`Quick Start <quick_start>` commands inside the container shell.
 
 The container includes:
     * CUDA-Q compiler and runtime
