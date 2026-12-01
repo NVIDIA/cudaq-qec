@@ -13983,6 +13983,8 @@ public:
     }
   }
   void pool_exit() { pool_in_flight_.fetch_sub(1); }
+  /// Delaying nodes inside their callback now.
+  std::size_t pool_in_flight() const { return pool_in_flight_.load(); }
   std::size_t pool_high_water() const { return pool_high_water_.load(); }
   std::vector<std::pair<uint8_t, uint8_t>> pairs() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -14889,6 +14891,62 @@ TEST(DecodingTaskGraph, SkippedRecordDoesNotHandNodeOnEarly) {
   for (std::size_t i = 0; i < seen.size(); ++i)
     EXPECT_EQ(seen[i], i) << "X ran records out of order";
 }
+
+// measurements -> A -> T -> J.a and A -> H -> S -> J.b, J a pool of two. S
+// skips record 0, so J keeps that record's copy, with one input, until the
+// record completes, and the worker that completes it resets the copy while
+// holding no event. When that reset throws, the worker must not take
+// another's place among the running ones: the session's failure surfaces
+// only once T, inside record 1, has returned. H holds record 0 open until T
+// is there.
+TEST(DecodingTaskGraph, AFailureOutsideAnEventWaitsForRunningCallbacks) {
+  if (std::thread::hardware_concurrency() < 3)
+    GTEST_SKIP() << "pipelining needs at least three CPU threads";
+  ASSERT_TRUE(pipeline_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  // T sleeps on the record carrying 1, long enough to outlast the failure.
+  nodes.push_back(pipeline_node("T", "pass", /*hold_ms=*/300, /*hold_bit=*/1));
+  nodes.push_back(pipeline_node("H", "pass"));
+  nodes.push_back(pipeline_node("S", "skip"));
+  nodes.push_back(pipeline_node("J", "join", 0, -1, /*max_in_flight=*/2));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"A", "output", "H", "input"},
+       {"H", "output", "S", "input"},
+       {"T", "output", "J", "a"},
+       {"S", "output", "J", "b"},
+       {"J", "output", "output", "input"}},
+      {.async_streaming = true,
+       .async_queue_capacity = 8,
+       .async_num_workers = 3});
+  const std::vector<uint8_t> records = {0, 1};
+  probe->block_on("H", 0);
+  graph->enqueue_syndrome(&records[0], 1);
+  graph->enqueue_syndrome(&records[1], 1);
+  const bool held = probe->wait_until_blocking();
+  for (int i = 0; i < 2000 && probe->pool_in_flight() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const bool sleeping = probe->pool_in_flight() == 1;
+  probe->fail_reset("J");
+  probe->release();
+  const auto result = graph->streaming_result();
+  const auto in_callback = probe->pool_in_flight();
+  probe->fail_reset("");
+  graph->reset_decoder();
+
+  EXPECT_TRUE(held) << "H never took record 0";
+  EXPECT_TRUE(sleeping) << "T never took record 1";
+  EXPECT_EQ(result.status, task_graph_streaming_status::failed);
+  EXPECT_NE(result.error.find("probe node J failed to reset"),
+            std::string::npos)
+      << result.error;
+  EXPECT_EQ(in_callback, 0u) << "the session ended under a running callback";
+} // end - AFailureOutsideAnEventWaitsForRunningCallbacks
 
 TEST(DecodingTaskGraph, ConcurrentRecordsBufferEdgeValuesPerRecord) {
   if (std::thread::hardware_concurrency() < 3)

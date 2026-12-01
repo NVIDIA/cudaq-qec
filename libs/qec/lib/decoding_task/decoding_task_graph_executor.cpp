@@ -2289,8 +2289,12 @@ struct decoding_task_graph::impl::record_scheduler {
         {
           auto lock = carried.owns_lock() ? std::move(carried) : lock_runtime();
           if (done_context) {
-            finish_locked(*done_context, done_id);
-            done_context = nullptr;
+            // Its event leaves the running count first, so a failure while
+            // finishing it is not counted again.
+            context &finished = *std::exchange(done_context, nullptr);
+            if (running != 0)
+              --running;
+            finish_locked(finished, done_id);
           }
           while (id == no_event) {
             if (searching && (stop || until())) {
@@ -2338,6 +2342,8 @@ struct decoding_task_graph::impl::record_scheduler {
           selected.running = true;
           selected.queued = false;
           ++running;
+          active_context = c;
+          active_id = id;
           claim_locked(*c, selected);
           event = selected.event;
           // Spinners skip changes a search covered, and a parked worker wakes
@@ -2350,8 +2356,6 @@ struct decoding_task_graph::impl::record_scheduler {
             send_change_locked();
         }
 
-        active_context = c;
-        active_id = id;
         {
           NVTX_RANGE_INDEXED(event_label(event), event.index);
           carried = execute(*c, id, event);
@@ -2362,7 +2366,11 @@ struct decoding_task_graph::impl::record_scheduler {
         active_id = no_event;
       }
     } catch (...) {
-      fail(active_context, active_id, std::current_exception());
+      // The event this worker holds: running, or run and not yet finished.
+      if (active_context)
+        fail(active_context, active_id, std::current_exception());
+      else
+        fail(done_context, done_id, std::current_exception());
     }
     return false;
   } // end - execute_loop()
@@ -2958,7 +2966,8 @@ private:
   }
 
   // Finish event @p id, which ran to completion, freeing a fire's join
-  // entry. Called under the lock its worker takes to select the next event.
+  // entry. Called under the lock its worker takes to select the next event,
+  // once the event has left the running count.
   void finish_locked(context &c, std::size_t id) {
     if (id < c.slots.size() && c.slots[id].running &&
         c.slots[id].event.kind == graph_event_kind::streaming_indexed_fire) {
@@ -2970,8 +2979,6 @@ private:
         c.slots[id].running = false;
         unclaim_locked(c, c.slots[id]);
       }
-      if (running != 0)
-        --running;
       notify_workers();
       return;
     }
@@ -2979,8 +2986,6 @@ private:
     unclaim_locked(c, completed);
     completed.running = false;
     completed.self_done = true;
-    if (running != 0)
-      --running;
     if (completed.event.next_skipped == no_index &&
         (!completed.has_continuation || completed.replaying_delivery)) {
       const auto target = release_target(completed.event);
@@ -3117,7 +3122,9 @@ private:
       failed.running = false;
       unclaim_locked(*c, failed);
     }
-    if (running != 0)
+    // Only a worker holding an event is in the running count: one that
+    // failed without, as when binding its device, must not take another's.
+    if (c && running != 0)
       --running;
     notify_workers();
     // Wake a parked coordinator to end the session, whether or not the
