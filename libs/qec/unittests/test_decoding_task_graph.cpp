@@ -11715,6 +11715,35 @@ TEST(DecodingTaskGraph, AsyncStreamingMatchesSynchronousGraphKinds) {
               {.async_streaming = true, .async_queue_capacity = 2}));
 } // end - AsyncStreamingMatchesSynchronousGraphKinds
 
+// An asynchronous graph's coordinator keeps the pool, its workers parked,
+// between sessions. run_async() runs on the pool itself, so it takes the
+// pool back first, and the next session takes it again.
+TEST(DecodingTaskGraph, AsyncGraphHandsThePoolToRunAsyncBetweenShots) {
+  auto left = decoding_task_graph::from_spec(rep5_spec(5), "single_error_lut");
+  auto right = decoding_task_graph::from_spec(rep5_spec(5), "single_error_lut");
+  auto graph = decoding_task_graph::combine(
+      std::move(left), std::move(right),
+      {.async_streaming = true, .async_queue_capacity = 2});
+  measurement_results shot;
+  shot.bits.assign(graph->get_num_msyn_per_decode(), 0);
+  for (std::size_t i = 0; i < shot.bits.size(); ++i)
+    shot.bits[i] = static_cast<uint8_t>(i % 2);
+  const auto expected = graph->run(shot);
+
+  for (int pass = 0; pass < 20; ++pass) {
+    EXPECT_NO_THROW((void)graph->enqueue_syndrome(
+        shot.bits.data(), shot.bits.size(), round_type::FINAL));
+    const std::vector<uint8_t> streamed(graph->get_obs_corrections(),
+                                        graph->get_obs_corrections() +
+                                            graph->get_num_observables());
+    graph->reset_decoder();
+    const auto one_shot = graph->run_async(shot).get();
+
+    EXPECT_EQ(streamed, expected.bits) << "pass " << pass;
+    EXPECT_EQ(one_shot.bits, expected.bits) << "pass " << pass;
+  }
+} // end - AsyncGraphHandsThePoolToRunAsyncBetweenShots
+
 TEST(DecodingTaskGraph, StreamingExecutesIndependentBranchesConcurrently) {
   if (std::thread::hardware_concurrency() < 2)
     GTEST_SKIP() << "parallel graph execution needs at least two CPU threads";
