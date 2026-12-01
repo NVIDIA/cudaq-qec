@@ -2105,8 +2105,11 @@ void print_csv_row(const options &opts, const std::string &mode,
   const double round_interval_us =
       static_cast<double>(opts.round_interval.count()) / 1e3;
   const bool asynchronous = is_async(row.execution);
+  // The interval is whole nanoseconds: three decimals of a microsecond, set
+  // here so the column does not take the format the last output left.
   std::cout << "csv," << mode << "," << execution_name(row.execution) << ","
-            << round_interval_us << "," << row.queue_capacity << ","
+            << std::fixed << std::setprecision(3) << round_interval_us << ","
+            << row.queue_capacity << ","
             << (asynchronous ? opts.dedicate_async_coordinator ? "dedicated"
                                                                : "inherited"
                              : "none")
