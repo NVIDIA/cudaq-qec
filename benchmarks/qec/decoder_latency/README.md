@@ -145,7 +145,7 @@ For example, to compare windowed decoding with monolithic pymatching on long sho
   --shots 1000 --csv
 ```
 
-A window decodes to error mechanisms, so pymatching in a window needs a merge strategy for parallel edges; windowed rows default it to `smallest_weight`, as the app examples do, unless `--param merge_strategy=...` is given. A window's decoder is built from that window's model alone. It is given no `detector_round`, and `--source chunks` is refused for windowed rows, since they always build from their own chunks. As with the other graph rows, `--output errors` is refused. The logical error rate should stay close to the monolithic row's at the same point; windows that commit too few rounds or buffer too few lose accuracy at their seams.
+A window decodes to error mechanisms, so pymatching in a window needs a merge strategy for parallel edges; windowed rows default it to `independent`, the strategy the monolithic row's observable output uses, unless `--param merge_strategy=...` is given, so the rows' logical error rates compare like for like. A window's decoder is built from that window's model alone. It is given no `detector_round`, and `--source chunks` is refused for windowed rows, since they always build from their own chunks. As with the other graph rows, `--output errors` is refused. The logical error rate should stay close to the monolithic row's at the same point; windows that commit too few rounds or buffer too few lose accuracy at their seams.
 
 ## Sliding-window rows
 

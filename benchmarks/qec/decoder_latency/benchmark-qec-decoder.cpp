@@ -1830,11 +1830,12 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
   node.decoder_type = point.decoder_name;
   node.params = dec_params;
   // A window decodes to errors, whose columns pymatching's default
-  // `disallow` strategy rejects when two share a detector pair; the app
-  // examples keep the lighter of such edges.
+  // `disallow` strategy rejects when two share a detector pair. Merge them
+  // as `independent`, the monolithic row's default for observable output,
+  // so the rows' logical error rates compare like for like.
   if (point.decoder_name == "pymatching" &&
       !node.params.contains("merge_strategy"))
-    node.params.insert("merge_strategy", std::string("smallest_weight"));
+    node.params.insert("merge_strategy", std::string("independent"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
   node.max_in_flight = is_async(point.execution) ? opts.max_in_flight : 1;
   if (is_sliding(point.execution))
