@@ -1372,6 +1372,8 @@ struct measurement {
   latency_stats tail;
   latency_stats final_enqueue;
   latency_stats correction_readout;
+  // reset_decoder() before each shot, outside the shot's latency.
+  latency_stats reset;
   // Detector rounds per second: the rate each instance of the point held over
   // its own timed window, summed.
   double throughput = 0.0;
@@ -1552,15 +1554,21 @@ uint64_t stream_shot(benchmark_target &target, const benchmark_data &data,
                      const std::vector<std::size_t> &round_widths,
                      std::size_t shot, double *shot_us, double *tail_us,
                      double *final_enqueue_us = nullptr,
-                     double *correction_readout_us = nullptr) {
+                     double *correction_readout_us = nullptr,
+                     double *reset_us = nullptr) {
   const std::vector<uint8_t> &syn = data.hard_measurements[shot];
   const bool scheduled_tail =
       opts.tail_from_schedule && opts.round_interval.count() > 0;
   double work = 0.0;
   std::size_t offset = 0;
 
+  // The reset stays outside the shot's latency, and is reported on its own:
+  // an asynchronous graph waits here for the last shot's session to end.
+  const auto reset_start = clock_type::now();
   target.reset();
   const auto shot_start = clock_type::now();
+  if (reset_us)
+    *reset_us = elapsed_us(reset_start, shot_start);
   const auto final_due =
       shot_start +
       static_cast<int64_t>(round_widths.size() - 1) * opts.round_interval;
@@ -1617,21 +1625,24 @@ void run_stream_instance(benchmark_target &target, const benchmark_data &data,
   double tail_us = 0.0;
   double final_enqueue_us = 0.0;
   double correction_readout_us = 0.0;
+  double reset_us = 0.0;
 
   out.shots = opts.shots;
   out.shot_us.reserve(opts.shots);
   out.tail_us.reserve(opts.shots);
   out.final_enqueue_us.reserve(opts.shots);
   out.correction_readout_us.reserve(opts.shots);
+  out.reset_us.reserve(opts.shots);
   for (std::size_t i = 0; i < opts.shots; ++i) {
     const std::size_t shot = timed_shot(opts, offset, i);
     const uint64_t predicted =
         stream_shot(target, data, opts, round_widths, shot, &shot_us, &tail_us,
-                    &final_enqueue_us, &correction_readout_us);
+                    &final_enqueue_us, &correction_readout_us, &reset_us);
     out.shot_us.push_back(shot_us);
     out.tail_us.push_back(tail_us);
     out.final_enqueue_us.push_back(final_enqueue_us);
     out.correction_readout_us.push_back(correction_readout_us);
+    out.reset_us.push_back(reset_us);
     if (predicted != data.observable_masks[shot])
       ++out.logical_errors;
   }
@@ -1653,6 +1664,8 @@ measurement pool_measurement(const instance_pool_result &pool,
       pool.instances, instance_sample_kind::final_enqueue);
   auto correction_readout_us = concat_instance_samples(
       pool.instances, instance_sample_kind::correction_readout);
+  auto reset_us =
+      concat_instance_samples(pool.instances, instance_sample_kind::reset);
 
   result.decoder_id = point.decoder_id;
   result.name = point.name;
@@ -1676,6 +1689,8 @@ measurement pool_measurement(const instance_pool_result &pool,
   result.correction_readout = correction_readout_us.empty()
                                   ? latency_stats{}
                                   : summarize(std::move(correction_readout_us));
+  result.reset =
+      reset_us.empty() ? latency_stats{} : summarize(std::move(reset_us));
   // Rounds retired per second, each instance rated over its own timed window
   // and the rates then summed.  Rating them separately is what keeps an
   // instance that finishes early from being charged for the time it spent
@@ -2058,7 +2073,7 @@ void print_table_row(const measurement &row, bool use_tail, int decoder_width) {
 void print_tail_decomposition(const std::vector<measurement> &rows,
                               int decoder_width) {
   constexpr int component_width = 18;
-  const int width = col_w_id + decoder_width + 2 + 4 * component_width;
+  const int width = col_w_id + decoder_width + 2 + 7 * component_width;
   std::cout << "\nstreaming tail decomposition -- microseconds, pooled over "
                "instances\n"
             << std::right << std::setw(col_w_id) << "id" << std::left
@@ -2067,6 +2082,9 @@ void print_tail_decomposition(const std::vector<measurement> &rows,
             << std::setw(component_width) << "FINAL enqueue p99"
             << std::setw(component_width) << "readout p50"
             << std::setw(component_width) << "readout p99"
+            << std::setw(component_width) << "reset p50"
+            << std::setw(component_width) << "reset p99"
+            << std::setw(component_width) << "reset max"
             << "\n"
             << std::string(width, '-') << "\n";
   for (const auto &row : rows)
@@ -2077,7 +2095,9 @@ void print_tail_decomposition(const std::vector<measurement> &rows,
               << std::setw(component_width) << row.final_enqueue.p99
               << std::setw(component_width) << row.correction_readout.p50
               << std::setw(component_width) << row.correction_readout.p99
-              << "\n";
+              << std::setw(component_width) << row.reset.p50
+              << std::setw(component_width) << row.reset.p99
+              << std::setw(component_width) << row.reset.max << "\n";
 }
 
 void print_csv_row(const options &opts, const std::string &mode,
@@ -2106,7 +2126,9 @@ void print_csv_row(const options &opts, const std::string &mode,
             << "," << row.correction_readout.p99 << ","
             << row.correction_readout.max << "," << std::setprecision(1)
             << row.throughput << "," << std::setprecision(4)
-            << logical_error_rate(row) << "\n";
+            << logical_error_rate(row) << "," << std::setprecision(3)
+            << row.reset.p50 << "," << row.reset.p99 << "," << row.reset.max
+            << "\n";
 }
 
 } // namespace
@@ -2360,7 +2382,8 @@ int main(int argc, char **argv) {
                  "tail_p99,tail_max,final_enqueue_min,final_enqueue_p50,"
                  "final_enqueue_p99,final_enqueue_max,correction_readout_min,"
                  "correction_readout_p50,correction_readout_p99,"
-                 "correction_readout_max,rounds_s,ler\n";
+                 "correction_readout_max,rounds_s,ler,reset_p50,reset_p99,"
+                 "reset_max\n";
     for (const auto &row : batch_rows)
       print_csv_row(opts, "batch", row);
     for (const auto &row : stream_rows)
