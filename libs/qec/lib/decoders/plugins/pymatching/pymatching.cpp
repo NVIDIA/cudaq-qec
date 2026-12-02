@@ -473,6 +473,15 @@ public:
         throw std::invalid_argument(
             "pymatching: enable_correlations requires merge_strategy "
             "\"independent\"");
+      // A split is trusted only once it reproduces the column's observables.
+      // Without any, the most probable split by detectors alone can be
+      // logically wrong and decode worse than uncorrelated matching. A
+      // zero-row O, as a windowed decoder passes, names none either.
+      if (get_inputs().num_observables() == 0)
+        throw std::invalid_argument(
+            "pymatching: enable_correlations requires an observable model "
+            "(O) with at least one observable, also for error output; a "
+            "hyperedge split is checked against the observables");
       merge_strategy_enum = pm::MERGE_STRATEGY::INDEPENDENT;
     }
 
@@ -506,18 +515,18 @@ public:
     // observables whatever the output basis, so they are read here even when
     // the graph itself carries none.
     std::map<edge_key, known_edge> known_edges;
-    std::vector<std::vector<std::size_t>> column_observables(block_size);
+    std::vector<std::vector<std::size_t>> column_observables;
     std::map<std::pair<size_t, size_t>,
              std::map<std::pair<size_t, size_t>, double>>
         joint_probabilities;
     std::vector<std::size_t> parts;
     if (enable_correlations_) {
       known_edges = index_graphlike_columns(H_e2d);
-      if (decode_to_observables)
-        column_observables = errs2observables;
-      else if (get_inputs().has_observable_model())
-        column_observables = observables_by_column(
-            get_inputs().observable_flips_matrix(), block_size);
+      column_observables =
+          decode_to_observables
+              ? errs2observables
+              : observables_by_column(get_inputs().observable_flips_matrix(),
+                                      block_size);
     }
 
     for (std::size_t col = 0; col < block_size; col++) {

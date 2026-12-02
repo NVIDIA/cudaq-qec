@@ -937,7 +937,9 @@ TEST(PyMatchingDecoder, CorrelationsRejectInvalidModels) {
                                            1, 1,
                                            0, 1};
   // clang-format on
-  EXPECT_NE(correlated_rejection(make_inputs(3, 0, no_split_H, {}, {0.1, 0.1}))
+  const std::vector<uint8_t> no_split_O = {0, 0};
+  EXPECT_NE(correlated_rejection(
+                make_inputs(3, 1, no_split_H, no_split_O, {0.1, 0.1}))
                 .find("cannot be split"),
             std::string::npos);
 
@@ -956,7 +958,41 @@ TEST(PyMatchingDecoder, CorrelationsRejectInvalidModels) {
 
   // One detector more than the split search can track.
   const std::vector<uint8_t> wide_H(65, 1);
-  EXPECT_NE(correlated_rejection(make_inputs(65, 0, wide_H, {}, {0.1}))
+  const std::vector<uint8_t> wide_O = {0};
+  EXPECT_NE(correlated_rejection(make_inputs(65, 1, wide_H, wide_O, {0.1}))
                 .find("at most 64"),
             std::string::npos);
+}
+
+// A split is only trusted once it reproduces the column's observables, so a
+// model that names none is refused: absent, or present with no rows, which is
+// what a windowed decoder hands its inner decoders.
+TEST(PyMatchingDecoder, CorrelationsRequireObservables) {
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 1, 0, 0, 1,
+                                      1, 0, 1, 0, 1,
+                                      0, 0, 0, 1, 1,
+                                      0, 0, 0, 1, 1};
+  // clang-format on
+  const std::vector<double> rates = {0.001, 0.3, 0.3, 0.15, 0.1};
+  cudaqx::tensor<uint8_t> H;
+  H.copy(H_vec.data(), {4, 5});
+
+  EXPECT_NE(correlated_rejection(make_inputs(4, 0, H_vec, {}, rates))
+                .find("observable"),
+            std::string::npos);
+
+  auto no_rows = cudaq::qec::sparse_binary_matrix::from_csr(
+      0, 5, std::vector<std::uint32_t>{0}, {});
+  EXPECT_NE(correlated_rejection(
+                cudaq::qec::decoder_init(cudaq::qec::sparse_binary_matrix(H),
+                                         std::move(no_rows), rates))
+                .find("observable"),
+            std::string::npos);
+
+  // Uncorrelated decoding of a graphlike model still needs no observables.
+  const std::vector<uint8_t> graphlike_H = {1, 1, 0, 1, 0, 1};
+  EXPECT_NO_THROW(
+      (void)get_pymatching(make_inputs(2, 0, graphlike_H, {}, {0.1, 0.1, 0.1}),
+                           cudaq::qec::decode_result_type::errors, false));
 }
