@@ -13,9 +13,20 @@
 
 #include "cudaq/qis/qubit_qis.h"
 
+#include <stdexcept>
+#include <string>
+
 namespace nb = nanobind;
 
 namespace cudaq::qec::decoding {
+
+// A call inside a kernel compiles to the device kernel registered in
+// `load_device_kernels` and never runs these Python functions. A call from
+// plain Python would reach no decoder, so it raises.
+[[noreturn]] static void throwOutsideKernel(const char *name) {
+  throw std::runtime_error(std::string("cudaq_qec.qec.") + name +
+                           " can only be called inside a @cudaq.kernel");
+}
 
 void bindDecoding(nb::module_ &mod) {
   auto qecmod = nb::hasattr(mod, "qecrt")
@@ -40,11 +51,14 @@ void bindDecoding(nb::module_ &mod) {
       nb::cast<std::string>(qecSubMod.attr("__name__"));
   // Define these kernels as part of the qec submodule
   qecSubMod.def(
-      "reset_decoder", [](std::uint64_t) {},
+      "reset_decoder",
+      [](std::uint64_t) { throwOutsideKernel("reset_decoder"); },
       R"pbdoc(Reset the decoder with the given ID.)pbdoc");
   qecSubMod.def(
       "enqueue_syndromes",
-      [](std::uint64_t, std::vector<bool>, std::uint64_t) {},
+      [](std::uint64_t, std::vector<bool>, std::uint64_t) {
+        throwOutsideKernel("enqueue_syndromes");
+      },
       R"pbdoc(Enqueue a vector of syndrome bit for realtime decoding.
                 Parameters
                 - decoder_id: The ID of the decoder.
@@ -53,7 +67,9 @@ void bindDecoding(nb::module_ &mod) {
                         )pbdoc");
   qecSubMod.def(
       "enqueue_syndromes_mapped",
-      [](std::uint64_t, std::vector<bool>, std::uint64_t, std::uint64_t) {},
+      [](std::uint64_t, std::vector<bool>, std::uint64_t, std::uint64_t) {
+        throwOutsideKernel("enqueue_syndromes_mapped");
+      },
       R"pbdoc(Enqueue syndromes, naming the syndrome_mapping row this round
               belongs to.  A separate kernel from `enqueue_syndromes` because a
               device kernel carries one argument count per name.
@@ -73,12 +89,17 @@ void bindDecoding(nb::module_ &mod) {
   // `enqueue_syndromes(vector<measure_result>)` shape is the wrong fit.
   qecSubMod.def(
       "enqueue_syndromes_test",
-      [](std::uint64_t, std::vector<bool>, std::uint64_t) {},
+      [](std::uint64_t, std::vector<bool>, std::uint64_t) {
+        throwOutsideKernel("enqueue_syndromes_test");
+      },
       R"pbdoc(Test-only entry point for enqueueing pre-discriminated syndrome
               bits. Production code should use `enqueue_syndromes` instead.
                         )pbdoc");
   qecSubMod.def(
-      "get_corrections", [](std::uint64_t, std::uint64_t, bool) {},
+      "get_corrections",
+      [](std::uint64_t, std::uint64_t, bool) {
+        throwOutsideKernel("get_corrections");
+      },
       R"pbdoc(Get the corrections from the decoder.
                 Parameters
                 - decoder_id: The ID of the decoder.
@@ -87,7 +108,9 @@ void bindDecoding(nb::module_ &mod) {
                         )pbdoc");
   qecSubMod.def(
       "get_logical_measurements",
-      [](std::uint64_t, std::uint64_t, std::uint64_t, bool) {},
+      [](std::uint64_t, std::uint64_t, std::uint64_t, bool) {
+        throwOutsideKernel("get_logical_measurements");
+      },
       R"pbdoc(Get the logical measurements from the decoder: the raw logical
               readout with its corrections applied.
                 Parameters

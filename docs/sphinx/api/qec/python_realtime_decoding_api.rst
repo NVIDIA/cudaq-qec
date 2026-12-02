@@ -8,6 +8,7 @@ Core Decoding Functions
 ------------------------
 
 These functions can be called from within CUDA-Q quantum kernels (``@cudaq.kernel`` decorated functions) to interact with realtime decoders.
+Called from plain Python, outside a kernel, they raise ``RuntimeError``.
 
 .. py:function:: cudaq_qec.qec.enqueue_syndromes(decoder_id, syndromes, tag)
 
