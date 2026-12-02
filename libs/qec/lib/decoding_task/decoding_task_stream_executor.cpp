@@ -16,6 +16,7 @@
 #include <cstring>
 #include <future>
 #include <stdexcept>
+#include <thread>
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -32,6 +33,11 @@ constexpr int kAsyncFinishSpinPauseIters = 4096;
 // left after FINAL take a few hundred microseconds at d = 11 and a wake adds
 // tens more, while 2 ms bounds the CPU a long decode makes it burn.
 constexpr std::chrono::microseconds async_final_spin_budget{2000};
+
+// The plain-spin part of that budget; past it the caller yields between
+// checks, freeing a shared CPU for the workers. Kept short: a caller that
+// spins longer on contended CPUs delays the decodes it is waiting for.
+constexpr std::chrono::microseconds async_final_pure_spin{50};
 
 // Release the single-producer publication guard and wake a lifecycle operation
 // that is waiting for an in-progress enqueue to finish.
@@ -716,14 +722,17 @@ void decoding_task_graph::impl::finish_async_streaming() {
     };
     // Spin first, since a park adds a wake to the tail; check the clock only
     // every few pauses.
-    const auto spin_deadline =
-        std::chrono::steady_clock::now() + async_final_spin_budget;
+    const auto spin_start = std::chrono::steady_clock::now();
+    const auto yield_from = spin_start + async_final_pure_spin;
+    const auto spin_deadline = spin_start + async_final_spin_budget;
     for (int spin = 0; waiting(); ++spin) {
-      if ((spin & 255) == 0 &&
-          std::chrono::steady_clock::now() >= spin_deadline)
+      if ((spin & 255) == 0 && std::chrono::steady_clock::now() >= yield_from)
         break;
       CUDAQ_REALTIME_CPU_RELAX();
     }
+    // Then yield between checks, until the budget runs out.
+    while (waiting() && std::chrono::steady_clock::now() < spin_deadline)
+      std::this_thread::yield();
     // Park on the value just checked: a fresh read could see the result
     // arrive, then wait for a change that never comes.
     for (auto completed = state.completed.load(std::memory_order_acquire);
