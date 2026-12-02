@@ -931,15 +931,18 @@ TEST(PyMatchingDecoder, CorrelationsRejectInvalidModels) {
                                        cudaq::qec::decode_result_type::errors,
                                        true, independent));
 
-  // D2 has neither a boundary edge nor an edge to D0 or D1.
+  // Beside D0-D1 the wide column leaves three detectors, one more than an
+  // edge of its own could hold.
   // clang-format off
   const std::vector<uint8_t> no_split_H = {1, 1,
                                            1, 1,
+                                           0, 1,
+                                           0, 1,
                                            0, 1};
   // clang-format on
   const std::vector<uint8_t> no_split_O = {0, 0};
   EXPECT_NE(correlated_rejection(
-                make_inputs(3, 1, no_split_H, no_split_O, {0.1, 0.1}))
+                make_inputs(5, 1, no_split_H, no_split_O, {0.1, 0.1}))
                 .find("cannot be split"),
             std::string::npos);
 
@@ -995,6 +998,99 @@ TEST(PyMatchingDecoder, CorrelationsRequireObservables) {
   EXPECT_NO_THROW(
       (void)get_pymatching(make_inputs(2, 0, graphlike_H, {}, {0.1, 0.1, 0.1}),
                            cudaq::qec::decode_result_type::errors, false));
+}
+
+// A wide column that cannot be split into existing edges may leave at most
+// two detectors as an edge of its own, a remnant edge, which then exists only
+// as a part of that column.
+//
+//   c0  D0-D1     p = 0.01
+//   c1  D0 D1 D2  p = 0.1    flips L0
+//
+// No column provides an edge at D2, so c1 splits into D0-D1 and a new D2
+// boundary edge, which takes what is left of c1's observables: L0. In an error
+// frame the new edge is c1 without its other part, that is c1 and c0 together.
+TEST(PyMatchingDecoder, CorrelatedSplitAddsARemnantEdge) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 1,
+                                      1, 1,
+                                      0, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 1};
+  const auto inputs = make_inputs(3, 1, H_vec, O_vec, {0.01, 0.1});
+  auto errors = get_pymatching(inputs, decode_result_type::errors, true);
+  auto observables =
+      get_pymatching(inputs, decode_result_type::observables, true);
+
+  // D2 alone: the remnant edge. c0 and c1 together fire exactly D2.
+  EXPECT_EQ(errors->decode({0.0, 0.0, 1.0}).result, (float_vec{1.0, 1.0}));
+  EXPECT_EQ(observables->decode({0.0, 0.0, 1.0}).result, (float_vec{1.0}));
+
+  // All three: D0-D1 and the remnant edge, which together are c1. c0 is
+  // named once by its own edge and once by the remnant, so it cancels.
+  EXPECT_EQ(errors->decode({1.0, 1.0, 1.0}).result, (float_vec{0.0, 1.0}));
+  EXPECT_EQ(observables->decode({1.0, 1.0, 1.0}).result, (float_vec{1.0}));
+
+  // D0 and D1: c0 as before.
+  EXPECT_EQ(errors->decode({1.0, 1.0, 0.0}).result, (float_vec{1.0, 0.0}));
+  EXPECT_EQ(observables->decode({1.0, 1.0, 0.0}).result, (float_vec{0.0}));
+}
+
+// Two wide columns may leave the same detectors. They share one remnant edge,
+// which an error frame reports through the first of them.
+//
+//   c0  D0-D1     p = 0.01
+//   c1  D2-D3     p = 0.01
+//   c2  D0 D1 D4  p = 0.1
+//   c3  D2 D3 D4  p = 0.1
+TEST(PyMatchingDecoder, CorrelatedRemnantEdgeIsSharedAndReportedByTheFirst) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1, 0,
+                                      1, 0, 1, 0,
+                                      0, 1, 0, 1,
+                                      0, 1, 0, 1,
+                                      0, 0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 0, 0};
+  const auto inputs = make_inputs(5, 1, H_vec, O_vec, {0.01, 0.01, 0.1, 0.1});
+  auto decoder = get_pymatching(inputs, decode_result_type::errors, true);
+
+  EXPECT_EQ(decoder->decode({0.0, 0.0, 0.0, 0.0, 1.0}).result,
+            (float_vec{1.0, 0.0, 1.0, 0.0}));
+  // With D2 and D3 as well, D2-D3 is matched beside the remnant edge.
+  EXPECT_EQ(decoder->decode({0.0, 0.0, 1.0, 1.0, 1.0}).result,
+            (float_vec{1.0, 1.0, 1.0, 0.0}));
+}
+
+// A remnant edge is a last resort: with a split into existing edges the
+// column takes that, and a detector that some column already has an edge on
+// is never given a second, new one.
+TEST(PyMatchingDecoder, CorrelatedRemnantEdgeNeedsDetectorsNoColumnProvides) {
+  using cudaq::qec::decode_result_type;
+
+  // c2 flips L0, which D0-D1 and the D2 boundary edge of c1 do not. The edge
+  // at D2 exists, so it cannot be had again with other observables.
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1,
+                                      1, 0, 1,
+                                      0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 1};
+  EXPECT_NE(
+      correlated_rejection(make_inputs(3, 1, H_vec, O_vec, {0.01, 0.15, 0.1}))
+          .find("cannot be split"),
+      std::string::npos);
+
+  // correlated_model() has a full split, D0-D1 and D2-D3, and keeps it: the
+  // error frame names those two columns and no remnant.
+  auto decoder =
+      get_pymatching(correlated_model(), decode_result_type::errors, true);
+  EXPECT_EQ(decoder->decode({1.0, 1.0, 1.0, 1.0}).result,
+            (float_vec{1.0, 0.0, 0.0, 1.0, 0.0}));
 }
 
 // -----------------------------------------------------------------------------

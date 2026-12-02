@@ -818,14 +818,17 @@ def test_parallel_window_surface_code_paths_agree():
     assert ones > 0, "every shot corrected nothing"
 
 
-def _both_basis_surface_memory(distance, p):
+def _both_basis_surface_memory(distance, p, y_crosses_round=False):
     """Phenomenological memory over both check types of the distance-d
     surface code, with a Y fault on each data qubit beside its X and its Z
-    fault. A Y fault flips the qubit's Z checks and its X checks at once, so
-    its column touches up to four detectors. Faults are X, Z, Y, then one
-    measurement fault per check; checks are the Z checks, then the X checks;
-    the observables are logical Z, then logical X. Returns the spec, the
-    checks and the two logicals, as rows of qubits."""
+    fault. A Y fault flips the qubit's Z checks and its X checks, so its
+    column touches up to four detectors. With y_crosses_round a Y fault of a
+    round before the readout strikes between the two kinds of check: the X
+    checks see it a round late, so its column crosses a round. Faults are X,
+    Z, Y, then one measurement fault per check; checks are the Z checks,
+    then the X checks; the observables are logical Z, then logical X.
+    Returns the spec, the checks, the number of Z checks and the two
+    logicals, as rows of qubits."""
     css = qec.css_matrices_from_code(
         qec.get_code("surface_code", distance=distance))
     n = css.hz.shape[1]
@@ -837,10 +840,12 @@ def _both_basis_surface_memory(distance, p):
     bulk_rows, next_rows, readout_rows, observables = [], [], [], []
     for i, qubits in enumerate(checks):
         first = 0 if i < len(z_checks) else n
-        faults = [first + q for q in qubits] + [2 * n + q for q in qubits]
-        bulk_rows += faults + [3 * n + i, -1]
-        next_rows += [3 * n + i, -1]
-        readout_rows += faults + [-1]
+        single = [first + q for q in qubits]
+        y = [2 * n + q for q in qubits]
+        late = y_crosses_round and i >= len(z_checks)
+        bulk_rows += single + ([] if late else y) + [3 * n + i, -1]
+        next_rows += (y if late else []) + [3 * n + i, -1]
+        readout_rows += single + y + [-1]
     for first, qubits in zip((0, n), logicals):
         observables += [first + q for q in qubits]
         observables += [2 * n + q for q in qubits] + [-1]
@@ -873,7 +878,7 @@ def _both_basis_surface_memory(distance, p):
         _make_connection("bulk", "final"),
     ]
     spec.seam = seam
-    return spec, checks, logicals
+    return spec, checks, len(z_checks), logicals
 
 
 def _correlated_pattern(spec,
@@ -899,16 +904,34 @@ def _correlated_pattern(spec,
     return qec.DecodingTaskGraph.from_topology([node], options=options)
 
 
-def test_parallel_window_decodes_correlated_faults_with_correlated_matching():
+def _y_fault_measurements(checks, num_z, rounds, r, q, y_crosses_round):
+    """One measurement per check per round for a Y fault on qubit q in round
+    r: its Z checks read 1 from round r on, and its X checks from round r,
+    or with y_crosses_round and r before the readout, from round r + 1."""
+    late = y_crosses_round and r < rounds - 1
+    out = []
+    for t in range(rounds):
+        for i, qubits in enumerate(checks):
+            first = r + 1 if late and i >= num_z else r
+            out.append(int(q in qubits and t >= first))
+    return out
+
+
+@pytest.mark.parametrize("y_crosses_round", [False, True])
+def test_parallel_window_decodes_correlated_faults_with_correlated_matching(
+        y_crosses_round):
     """A model whose Y faults are single columns over up to four detectors
     is only accepted with correlated matching, to which each window names
     its cut and its virtual columns. Every Y fault, at the shot's start,
     middle and end, then decodes exactly, synchronously and asynchronously
     with four copies of each layer: it corrects each logical that holds its
-    qubit."""
+    qubit. That holds when the Y faults cross a round too, where a window
+    that imports the next round's rows holds only half of what explains
+    such a fault."""
     distance = 3
     rounds = 8 * distance + 1
-    spec, checks, logicals = _both_basis_surface_memory(distance, 0.01)
+    spec, checks, num_z, logicals = _both_basis_surface_memory(
+        distance, 0.01, y_crosses_round)
     num_qubits = max(max(qubits) for qubits in checks) + 1
 
     with pytest.raises(RuntimeError, match="Invalid column in H"):
@@ -917,11 +940,13 @@ def test_parallel_window_decodes_correlated_faults_with_correlated_matching():
     params = {"enable_correlations": True}
     for graph in (_correlated_pattern(spec, distance, params),
                   _correlated_pattern(spec, distance, params, 4, True)):
-        for r in (0, rounds // 2, rounds - 1):
+        for r in (0, rounds // 2, rounds - 2, rounds - 1):
             for q in range(num_qubits):
                 want = [int(q in qubits) for qubits in logicals]
-                got = _stream_shot(graph,
-                                   _measurements(checks, rounds, data=(r, q)))
+                got = _stream_shot(
+                    graph,
+                    _y_fault_measurements(checks, num_z, rounds, r, q,
+                                          y_crosses_round))
                 assert got == want, f"Y fault on qubit {q} in round {r}"
 
 

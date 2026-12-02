@@ -8713,14 +8713,18 @@ std::vector<std::size_t> column_range_of(std::size_t begin, std::size_t end) {
 // checks. Observable 0 is logical Z, flipped by X and Y faults on its
 // support, and observable 1 logical X, flipped by Z and Y faults.
 //
-// Without @p y_faults the Y columns are left out and their rate is folded
-// into the X and Z faults: the same detection statistics per check type, as
-// uncorrelated matching models them.
-//
 // With @p y_crosses_round a bulk Y fault strikes between the two kinds of
 // check: the Z checks see it in its own round and the X checks in the next,
-// so its column crosses a round and a window that ends between the two cuts
-// it. The readout round reads the data, so its Y faults are seen at once.
+// so its column crosses a round. A window that ends between the two cuts
+// it, and one that imports the next round's rows holds only half of what
+// explains it. The readout round reads the data, so its Y faults are seen at
+// once.
+//
+// Without @p y_faults the Y columns are left out and their rate is folded
+// into the X and Z faults of the same round, which is what uncorrelated
+// matching can take. The windows cannot take the late half of a crossing Y
+// as a column of its own: it is parallel to the next round's Z fault, in
+// another zone, which commitment validation rejects.
 dem_chunks_spec both_basis_surface_spec(std::size_t distance, double p,
                                         bool y_faults,
                                         bool y_crosses_round = false) {
@@ -8917,34 +8921,31 @@ TEST(DecodingWindow, MakeWindowDecoderLeavesOtherDecodersAsTheyWere) {
 }
 
 // With correlated mechanisms that cross a round, the windows of the
-// parallel_window pattern differ in what correlated matching can do.
+// parallel_window pattern exercise every rule of correlated matching on a
+// window, and each one builds.
 //
 // A window with open ports cuts the columns that cross its last round and
-// adds virtual-outcome columns at its first, and names both to the decoder,
-// which then builds: this is where the cut and the virtual columns are
-// exercised on wide columns.
+// adds virtual-outcome columns at its first, and names both to the decoder.
 //
 // A window with a closed output imports the rows past its last round but not
 // the faults of those rounds. A wide column of its last round reaches into
 // the imported rows, and the part of it that lies there is an edge that no
-// column of the window provides, so it has no split and the decoder is
-// rejected. Lifting this needs the decoder to add such an edge itself.
-TEST(DecodingWindow, CorrelatedMatchingSplitsCutColumnsButNotIntoImports) {
+// column of the window provides: the decoder adds it as a remnant edge.
+TEST(DecodingWindow, CorrelatedMatchingBuildsForEveryWindowOfACrossingModel) {
   constexpr std::size_t d = 3;
   const auto spec = both_basis_surface_spec(d, 0.006, true, true);
   const auto tmpl = std::make_shared<const experiment_template>(spec);
   const std::size_t R = 8 * d + 1;
   const auto graph = lowered_graph(spec, surface_params(d));
-  std::size_t built = 0;
-  std::size_t built_with_cut_wide = 0;
-  std::size_t built_with_virtual = 0;
-  std::size_t rejected = 0;
+  const auto whole = pw_reference::whole_shot(spec, R);
+  std::size_t with_cut_wide = 0;
+  std::size_t with_virtual = 0;
+  std::size_t with_wide_into_imports = 0;
   for (const auto &layer : graph.layers) {
     const auto instances = window_instances(layer.request, R);
     for (auto k = instances.begin; k < instances.end; ++k) {
       const auto w = window_from_dem_chunks(tmpl, layer.request, k, R);
       const auto columns = w.model.h.to_nested_csc();
-      const auto whole = pw_reference::whole_shot(spec, R);
       bool wide_into_imports = false;
       bool cut_wide = false;
       SCOPED_TRACE(layer.node + " k=" + std::to_string(k));
@@ -8953,40 +8954,32 @@ TEST(DecodingWindow, CorrelatedMatchingSplitsCutColumnsButNotIntoImports) {
             columns[c].size() > 2 && columns[c].back() >= w.num_own_rows;
       for (const auto c : w.truncated_fault_columns)
         cut_wide |= whole.h[whole.column[w.rounds.begin] + c].size() > 2;
-      if (!wide_into_imports) {
-        EXPECT_NE(make_window_decoder(w, "pymatching", correlated_matching),
-                  nullptr);
-        ++built;
-        built_with_cut_wide += cut_wide;
-        built_with_virtual += w.num_virtual_outcome_columns > 0;
-        continue;
-      }
-      expect_error(
-          [&] { make_window_decoder(w, "pymatching", correlated_matching); },
-          "cannot be split into existing edges");
-      ++rejected;
+      EXPECT_NE(make_window_decoder(w, "pymatching", correlated_matching),
+                nullptr);
+      with_cut_wide += cut_wide;
+      with_virtual += w.num_virtual_outcome_columns > 0;
+      with_wide_into_imports += wide_into_imports;
     } // end - for(k)
   }
-  EXPECT_GT(built, 0u);
-  EXPECT_GT(built_with_cut_wide, 0u);
-  EXPECT_GT(built_with_virtual, 0u);
-  EXPECT_GT(rejected, 0u);
-} // end - TEST(CorrelatedMatchingSplitsCutColumnsButNotIntoImports)
+  EXPECT_GT(with_cut_wide, 0u);
+  EXPECT_GT(with_virtual, 0u);
+  EXPECT_GT(with_wide_into_imports, 0u);
+} // end - TEST(CorrelatedMatchingBuildsForEveryWindowOfACrossingModel)
 
 // The parallel_window pattern decodes a model with correlated mechanisms
-// when its decoder is correlated matching and no mechanism crosses a round. On
-// the distance-5 surface code with Y faults seen within their round, streamed
-// asynchronously with four copies of each layer: it is right on the empty shot
-// and on every single fault, wide ones included; its logical error rate over
-// sampled shots is within 0.03 of correlated matching over the whole shot; and
-// it is well below that of the same pattern with uncorrelated matching, which
-// cannot use the Y faults.
+// when its decoder is correlated matching. On the distance-5 surface code
+// with Y faults that cross a round, streamed asynchronously with four copies
+// of each layer: it is right on the empty shot and on every single fault,
+// wide ones included; its logical error rate over sampled shots is within
+// 0.03 of correlated matching over the whole shot; and it is well below that
+// of the same pattern with uncorrelated matching, which is given each Y
+// folded into the X and Z faults of its round (see both_basis_surface_spec).
 TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults) {
   constexpr std::size_t d = 5;
-  constexpr std::size_t shots = 3000; // about 170 correlated failures
+  constexpr std::size_t shots = 3000; // about 190 correlated failures
   constexpr double tolerance = 0.03;  // as SurfaceCodeTracksMonolithicMatching
   constexpr double p = 0.006;         // enough failures to compare rates
-  const auto spec = both_basis_surface_spec(d, p, true);
+  const auto spec = both_basis_surface_spec(d, p, true, true);
   const auto graphlike = both_basis_surface_spec(d, p, false);
   const auto params = surface_params(d);
   const experiment_template tmpl(spec);

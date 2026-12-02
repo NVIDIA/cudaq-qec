@@ -131,13 +131,20 @@
         wrong split can decode worse than uncorrelated matching.
       - Every part of a split must be an edge that some column of ``H`` with
         one or two set entries already provides, and the parts' observables
-        must combine to the column's own. A column that cannot be split this
-        way, or that has more than 64 set entries, is rejected at construction
-        with ``std::invalid_argument`` (``ValueError`` in Python), as are
-        missing ``error_rate_vec`` or ``O`` and any other ``merge_strategy``.
+        must combine to the column's own. Where no such split exists, one
+        part may instead be one or two detectors that no column of ``H`` has
+        an edge on: the decoder adds that edge itself, with what the other
+        parts leave of the column's observables. A column with neither kind
+        of split, or with more than 64 set entries, is rejected at
+        construction with ``std::invalid_argument`` (``ValueError`` in
+        Python), as are missing ``error_rate_vec`` or ``O`` and any other
+        ``merge_strategy``.
       - When several columns provide the same edge, the first one in ``H``
         supplies its observables.
-      - An error-frame result names columns with one or two set entries only.
+      - An error-frame result names columns with one or two set entries,
+        with one exception. An edge that the decoder added for a column is
+        named as that column together with the columns of its other parts,
+        which fire exactly the edge's detectors.
       - Each decode runs two matching passes, and the first also traces the
         matched edges, so a decode takes more than twice as long.
       - As the inner decoder of ``sliding_window`` the option is supported
@@ -146,12 +153,9 @@
       - In a decoding task graph the option is supported by a
         ``single_window`` node and by the ``parallel_window`` pattern, whose
         windows pass their observables, ``truncated_columns`` and
-        ``virtual_columns``. One case is rejected at construction: a column
-        with more than two set entries that reaches into the rows a window
-        imports past its last round, because the window holds no column for
-        the part of it that lies there. A ``sliding_window`` node with guard
-        rounds or ``arbitrary_length`` builds its decoders without
-        observables, so it rejects the option.
+        ``virtual_columns``. A ``sliding_window`` node with guard rounds or
+        ``arbitrary_length`` builds its decoders without observables, so it
+        rejects the option.
 
       When a column has more than one valid split, the one whose edges are
       most probable on their own is taken: each edge has the combined
@@ -165,7 +169,8 @@
       The result can differ from the decomposition Stim writes for the same
       circuit. Stim decomposes each error within its own noise channel, which a
       matrix cannot express, and it also splits some two-detector errors into
-      two boundary edges, which this decoder keeps as one edge.
+      two boundary edges, which this decoder keeps as one edge. Stim adds an
+      edge of its own in more cases than this decoder does.
 
       A decoder that works on a slice of the model, such as one window of a
       longer experiment, names the columns of its ``H`` that are not whole
