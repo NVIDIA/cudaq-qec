@@ -20540,4 +20540,197 @@ TEST(PatternKind, RegistrationReplacesTheOtherForm) {
   EXPECT_EQ(find_task_graph_node_kind(name), nullptr);
 } // end - TEST(PatternKind, RegistrationReplacesTheOtherForm)
 
+// ---------------------------------------------------------------------------
+// What a guarded or arbitrary-length sliding window tells a decoder that asks
+//
+// These windows commit fault columns themselves, so they request an error
+// frame and withhold the observables. A decoder that asks (see
+// decoder_takes_window_columns) is given them, and an arbitrary-length
+// window also names the columns it cut.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What a sliding window's decoder was made with.
+struct sliding_window_description {
+  bool has_observable_model = false;
+  std::size_t num_columns = 0;
+  std::size_t num_observables = 0;
+  decode_result_type output = decode_result_type::errors;
+  bool has_truncated_columns = false;
+  std::vector<std::size_t> truncated_columns;
+  /// Detectors of each column.
+  std::vector<std::size_t> column_weights;
+};
+
+// One description per decoder made, in order; cleared by each test.
+std::vector<sliding_window_description> sliding_window_descriptions;
+
+void record_sliding_window_description(
+    const decoder_init &inputs, decoder_output_request output,
+    const cudaqx::heterogeneous_map &params) {
+  sliding_window_description d;
+  d.has_observable_model = inputs.has_observable_model();
+  d.num_columns = inputs.num_error_mechanisms();
+  d.num_observables = inputs.num_observables();
+  d.output = output.primary;
+  d.has_truncated_columns = params.contains("truncated_columns");
+  if (d.has_truncated_columns)
+    d.truncated_columns =
+        params.get<std::vector<std::size_t>>("truncated_columns");
+  for (const auto &column : inputs.detector_error_matrix().to_nested_csc())
+    d.column_weights.push_back(column.size());
+  sliding_window_descriptions.push_back(std::move(d));
+} // end - record_sliding_window_description()
+
+// Records what it is made with, and asks about its window in its schema.
+class sliding_asking_probe final : public decoder {
+public:
+  sliding_asking_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_asking_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_asking_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_asking_probe)
+
+struct sliding_asking_probe_schema_registrar {
+  sliding_asking_probe_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"sliding_asking_probe", {{"truncated_columns", k::f64_vec}}});
+  }
+};
+sliding_asking_probe_schema_registrar register_sliding_asking_probe_schema;
+
+// Records what it is made with, and has no schema, so asks nothing.
+class sliding_silent_probe final : public decoder {
+public:
+  sliding_silent_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_silent_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_silent_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_silent_probe)
+
+// A guarded sliding window over the rep-5 memory, decoding with @p decoder.
+// The rep-5 phases give one H for both seams, so every fault of a round also
+// flips its checks in the next: every column crosses a round.
+std::unique_ptr<decoding_task_graph>
+guarded_probe_graph(const std::string &decoder, bool arbitrary_length) {
+  std::vector<task_graph_node_config> nodes;
+  task_graph_node_config node;
+  node.id = "w";
+  node.kind = "sliding_window";
+  node.dem = rep5_spec(5);
+  node.decoder_type = decoder;
+  node.node_params.insert("window_size", std::size_t{5});
+  node.node_params.insert("step_size", std::size_t{3});
+  node.node_params.insert("start_guard", std::size_t{1});
+  node.node_params.insert("end_guard", std::size_t{1});
+  if (arbitrary_length)
+    node.node_params.insert("arbitrary_length", true);
+  nodes.push_back(std::move(node));
+  return decoding_task_graph::from_topology(std::move(nodes));
+}
+
+} // namespace
+
+// A guarded window's model is a whole shot, so nothing is cut: an asking
+// decoder is given the observables and still returns an error frame.
+TEST(DecodingTaskGraph, GuardedWindowGivesAnAskingDecoderItsObservables) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", false);
+  ASSERT_EQ(sliding_window_descriptions.size(), 1u);
+  const auto &d = sliding_window_descriptions.front();
+  EXPECT_TRUE(d.has_observable_model);
+  EXPECT_EQ(d.num_observables, graph->get_num_observables());
+  EXPECT_EQ(d.output, decode_result_type::errors);
+  EXPECT_FALSE(d.has_truncated_columns);
+}
+
+// An arbitrary-length window prepares one decoder per window layout, beside
+// the whole closed window's decoder that every sliding window node has. Each
+// gets the observables. A layout that ends before the shot does names its
+// last round's faults as cut; one that holds the readout round cuts nothing.
+TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAskingDecoder) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", true);
+  ASSERT_FALSE(sliding_window_descriptions.empty());
+  std::size_t closed_window = 0;
+  std::size_t cutting = 0;
+  std::size_t whole = 0;
+  for (const auto &d : sliding_window_descriptions) {
+    EXPECT_TRUE(d.has_observable_model);
+    EXPECT_EQ(d.num_observables, graph->get_num_observables());
+    EXPECT_EQ(d.output, decode_result_type::errors);
+    if (!d.has_truncated_columns) {
+      ++closed_window;
+      continue;
+    }
+    if (d.truncated_columns.empty()) {
+      ++whole;
+      continue;
+    }
+    ++cutting;
+    // The last nine columns, each with half the detectors the same fault
+    // has a round earlier, where it is whole.
+    ASSERT_EQ(d.truncated_columns.size(), 9u);
+    for (std::size_t i = 0; i < 9; ++i) {
+      const auto column = d.num_columns - 9 + i;
+      EXPECT_EQ(d.truncated_columns[i], column);
+      EXPECT_EQ(2 * d.column_weights[column], d.column_weights[column - 9]);
+    }
+  } // end - for(d)
+  EXPECT_EQ(closed_window, 1u);
+  EXPECT_GT(cutting, 0u);
+  EXPECT_GT(whole, 0u);
+} // end - TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAsking...)
+
+// A decoder that does not ask is made as before by both kinds of window: no
+// observable model and no parameter it might reject.
+TEST(DecodingTaskGraph, GuardedWindowsLeaveOtherDecodersAsTheyWere) {
+  for (const bool arbitrary_length : {false, true}) {
+    sliding_window_descriptions.clear();
+    auto graph = guarded_probe_graph("sliding_silent_probe", arbitrary_length);
+    ASSERT_FALSE(sliding_window_descriptions.empty());
+    for (const auto &d : sliding_window_descriptions) {
+      EXPECT_FALSE(d.has_observable_model);
+      EXPECT_FALSE(d.has_truncated_columns);
+      EXPECT_EQ(d.output, decode_result_type::errors);
+    }
+  }
+}
+
 } // namespace cudaq::qec

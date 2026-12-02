@@ -150,12 +150,13 @@
       - As the inner decoder of ``sliding_window`` the option is supported
         when the sliding window itself is given ``O``: it passes each window
         its observables and ``truncated_columns``, described below.
-      - In a decoding task graph the option is supported by a
-        ``single_window`` node and by the ``parallel_window`` pattern, whose
-        windows pass their observables, ``truncated_columns`` and
-        ``virtual_columns``. A ``sliding_window`` node with guard rounds or
-        ``arbitrary_length`` builds its decoders without observables, so it
-        rejects the option.
+      - In a decoding task graph the option is supported by every window
+        node. A ``single_window`` node and a ``sliding_window`` node give
+        their decoder the whole model of a window with its observables; with
+        guard rounds they still ask it for an error frame. An
+        ``arbitrary_length`` ``sliding_window`` node and the
+        ``parallel_window`` pattern decode slices of the model, and also pass
+        ``truncated_columns`` and, for the pattern, ``virtual_columns``.
 
       When a column has more than one valid split, the one whose edges are
       most probable on their own is taken: each edge has the combined
