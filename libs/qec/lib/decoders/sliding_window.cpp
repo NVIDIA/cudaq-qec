@@ -7,8 +7,10 @@
 #include "cudaq/qec/decoder_config_schema.h"
 #include "cudaq/qec/logger.h"
 #include "cudaq/qec/pcm_utils.h"
+#include <algorithm>
 #include <cassert>
 #include <fmt/core.h>
+#include <string>
 #include <vector>
 
 namespace cudaq::qec {
@@ -21,6 +23,21 @@ decoder_init canonicalize_sliding_window_inputs(decoder_init inputs) {
   // basis-preserving and retains the authoritative source, so no source kind
   // needs special-casing here.
   return inputs.canonicalize_H();
+}
+
+// Whether inner decoder `decoder_name` asks to be told about the window it
+// decodes: the columns the window has cut, and each column's observables. A
+// decoder asks by listing truncated_columns in its parameter schema. Every
+// other decoder is given neither, since it may reject a key it does not know
+// and may behave differently once its model names observables.
+bool takes_window_columns(const std::string &decoder_name) {
+  const auto *schema = decoding::config::find_decoder_schema(decoder_name);
+
+  if (schema == nullptr)
+    return false;
+  return std::any_of(
+      schema->params.begin(), schema->params.end(),
+      [](const auto &spec) { return spec.key == "truncated_columns"; });
 }
 
 } // namespace
@@ -194,6 +211,18 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
   // boundary-aware round layout is handled by get_pcm_for_rounds.
   // this->H is canonical CSC (ctor init list), so skip the per-call
   // canonicalize in get_pcm_for_rounds.
+  //
+  // An inner decoder that asks (see takes_window_columns) is also told which
+  // of its columns the window cut and which observables each column flips.
+  const bool describe_windows = takes_window_columns(inner_decoder_name);
+  std::vector<std::vector<sparse_binary_matrix::index_type>> full_columns;
+  std::vector<std::vector<sparse_binary_matrix::index_type>> observable_columns;
+  if (describe_windows) {
+    full_columns = this->H.to_nested_csc();
+    if (get_inputs().has_observable_model())
+      observable_columns =
+          get_inputs().observable_flips_matrix().to_nested_csc();
+  }
   for (std::size_t w = 0; w < num_windows; ++w) {
     std::size_t start_round = w * step_size;
     std::size_t end_round = start_round + window_size - 1;
@@ -221,6 +250,27 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
 
     auto inner_O = sparse_binary_matrix::from_csr(
         0, H_round.shape()[1], std::vector<std::uint32_t>{0}, {});
+    auto window_params = inner_decoder_params;
+    if (describe_windows) {
+      // A column that kept fewer detectors than it has in the full model
+      // crosses the window's edge. It still carries the observables of the
+      // whole mechanism, which is why the decoder needs to know it was cut.
+      std::vector<std::size_t> truncated_columns;
+      for (std::size_t col = 0; col < H_round.shape()[1]; ++col) {
+        std::size_t kept = 0;
+        for (std::size_t row = 0; row < H_round.shape()[0]; ++row)
+          kept += H_round.at({row, col});
+        if (kept != full_columns[first_column + col].size())
+          truncated_columns.push_back(col);
+      }
+      window_params.insert("truncated_columns", truncated_columns);
+      if (!observable_columns.empty())
+        inner_O = sparse_binary_matrix::from_nested_csc(
+            get_inputs().observable_flips_matrix().num_rows(),
+            H_round.shape()[1],
+            {observable_columns.begin() + first_column,
+             observable_columns.begin() + last_column + 1});
+    } // end - if(describe_windows)
     std::optional<std::vector<std::size_t>> inner_error_ids;
     if (const auto &ids = get_inputs().error_ids())
       inner_error_ids = std::vector<std::size_t>(
@@ -234,7 +284,7 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
                               std::move(inner_error_ids));
     auto inner_decoder =
         decoder::get(inner_decoder_name, std::move(inner_inputs),
-                     decode_result_type::errors, inner_decoder_params);
+                     decode_result_type::errors, window_params);
     inner_decoders.push_back(std::move(inner_decoder));
   }
 }

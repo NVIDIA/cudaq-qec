@@ -140,9 +140,11 @@
       - An error-frame result names columns with one or two set entries only.
       - Each decode runs two matching passes, and the first also traces the
         matched edges, so a decode takes more than twice as long.
-      - The inner decoder of ``sliding_window`` and the window decoders of a
-        decoding task graph are built without ``O`` and without the two lists
-        described below, so the option is rejected at construction there.
+      - As the inner decoder of ``sliding_window`` the option is supported
+        when the sliding window itself is given ``O``: it passes each window
+        its observables and ``truncated_columns``, described below. The
+        window decoders of a decoding task graph are built without them, so
+        the option is rejected at construction there.
 
       When a column has more than one valid split, the one whose edges are
       most probable on their own is taken: each edge has the combined
@@ -164,7 +166,8 @@
       ``enable_correlations``, and require an error-frame result.
 
       - ``truncated_columns``: columns that the slice has cut, so that some
-        of their detectors are missing. Such a column still carries the
+        of their detectors are missing. The ``sliding_window`` decoder
+        supplies this list for each of its windows. Such a column still carries the
         observables of the whole mechanism, which the detectors that are left
         cannot reproduce, so its split is not checked against the observables.
         An edge that only truncated columns provide can be part of a truncated

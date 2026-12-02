@@ -5,6 +5,7 @@
 
 #include "stim.h"
 #include "cudaq/qec/decoder.h"
+#include "cudaq/qec/decoder_config_schema.h"
 #include "cudaq/qec/decoder_init.h"
 #include "cudaq/qec/dem_chunks_memory.h"
 #include "cudaq/qec/detector_error_model.h"
@@ -2809,4 +2810,174 @@ TEST(EnqueueSyndrome, DecodeToErrsLogsSetErrorIndex) {
   EXPECT_NE(log.find("ResultType:errs"), std::string::npos);
   EXPECT_NE(log.find("ObservableCorrectionsThisCall:1"), std::string::npos);
   EXPECT_EQ(dec->get_obs_corrections()[0], 1u);
+}
+
+// -----------------------------------------------------------------------------
+// What a sliding window tells its inner decoders about their window
+//
+// A window is a slice of the model: columns that cross its last round keep
+// only the detectors inside it. An inner decoder that relates columns to each
+// other, as correlated matching does, has to know which columns were cut and
+// which observables each column flips. A decoder asks for this by listing
+// truncated_columns in its parameter schema; any other decoder is handed
+// exactly what it was before.
+// -----------------------------------------------------------------------------
+namespace {
+
+/// What one window_columns_probe was constructed with.
+struct window_columns_record {
+  std::size_t num_columns = 0;
+  std::size_t num_observables = 0;
+  /// Columns that flip an observable.
+  std::vector<std::size_t> observable_columns;
+  bool has_truncated_columns = false;
+  std::vector<std::size_t> truncated_columns;
+};
+
+/// One record per window, in window order; cleared by each test.
+std::vector<window_columns_record> window_columns_records;
+
+/// An inner decoder that records the model and parameters of its window.
+class window_columns_probe final : public cudaq::qec::decoder {
+public:
+  window_columns_probe(cudaq::qec::decoder_init inputs,
+                       cudaq::qec::decoder_output_request request,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), request) {
+    window_columns_record record;
+    record.num_columns = block_size;
+    record.num_observables = get_inputs().num_observables();
+    const auto columns = get_inputs().observable_flips_matrix().to_nested_csc();
+    for (std::size_t col = 0; col < columns.size(); ++col)
+      if (!columns[col].empty())
+        record.observable_columns.push_back(col);
+    record.has_truncated_columns = params.contains("truncated_columns");
+    if (record.has_truncated_columns)
+      record.truncated_columns =
+          params.get<std::vector<std::size_t>>("truncated_columns");
+    window_columns_records.push_back(std::move(record));
+  } // end - window_columns_probe()
+
+  cudaq::qec::decoder_result
+  decode(const std::vector<cudaq::qec::float_t> &) override {
+    return {true, std::vector<cudaq::qec::float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      window_columns_probe,
+      static std::unique_ptr<cudaq::qec::decoder> create(
+          cudaq::qec::decoder_init inputs,
+          std::optional<cudaq::qec::decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        const auto request = output.value_or(cudaq::qec::decoder_output_request{
+            cudaq::qec::decode_result_type::errors});
+        return std::make_unique<window_columns_probe>(std::move(inputs),
+                                                      request, params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(window_columns_probe)
+
+struct window_columns_probe_schema_registrar {
+  window_columns_probe_schema_registrar() {
+    using k = cudaq::qec::decoding::config::param_kind;
+    cudaq::qec::decoding::config::register_decoder_schema(
+        {"window_columns_probe", {{"truncated_columns", k::f64_vec}}});
+  }
+};
+window_columns_probe_schema_registrar register_window_columns_probe_schema;
+
+// Four rounds of one detector each. Every round has a fault that flips its
+// own detector and one that also flips the next round's, so the second kind
+// crosses a window boundary.
+//
+//   column     e0   e1    e2   e3    e4   e5    e6
+//   detectors  D0   D0D1  D1   D1D2  D2   D2D3  D3
+//
+// e1 and e5 flip the observable. With two-round windows stepping by one
+// round, each window takes the columns up to the one that crosses its last
+// round, which it cuts to a single detector.
+cudaq::qec::decoder_init crossing_window_model(bool with_observables) {
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 1, 0, 0, 0, 0, 0,
+                                      0, 1, 1, 1, 0, 0, 0,
+                                      0, 0, 0, 1, 1, 1, 0,
+                                      0, 0, 0, 0, 0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 1, 0, 0, 0, 1, 0};
+  cudaqx::tensor<uint8_t> H;
+  cudaqx::tensor<uint8_t> O;
+
+  H.copy(H_vec.data(), {4, 7});
+  if (!with_observables)
+    return cudaq::qec::decoder_init(cudaq::qec::sparse_binary_matrix(H),
+                                    std::nullopt, std::vector<double>(7, 0.1));
+  O.copy(O_vec.data(), {1, 7});
+  return cudaq::qec::decoder_init(cudaq::qec::sparse_binary_matrix(H),
+                                  cudaq::qec::sparse_binary_matrix(O),
+                                  std::vector<double>(7, 0.1));
+}
+
+cudaqx::heterogeneous_map
+crossing_window_params(const std::string &inner_decoder) {
+  cudaqx::heterogeneous_map params;
+  params.insert("window_size", std::size_t{2});
+  params.insert("step_size", std::size_t{1});
+  params.insert("num_syndromes_per_round", std::size_t{1});
+  params.insert("inner_decoder_name", inner_decoder);
+  params.insert("inner_decoder_params", cudaqx::heterogeneous_map{});
+  return params;
+}
+
+} // namespace
+
+TEST(SlidingWindowDecoder, TellsAskingInnerDecoderItsColumnsAndObservables) {
+  window_columns_records.clear();
+  auto decoder =
+      cudaq::qec::decoder::get("sliding_window", crossing_window_model(true),
+                               crossing_window_params("window_columns_probe"));
+  ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(window_columns_records.size(), 3u);
+
+  // Rounds 0-1: e0 e1 e2 and e3 cut to D1. e1 flips the observable.
+  const auto &first = window_columns_records[0];
+  EXPECT_EQ(first.num_columns, 4u);
+  EXPECT_EQ(first.num_observables, 1u);
+  EXPECT_EQ(first.observable_columns, (std::vector<std::size_t>{1}));
+  EXPECT_EQ(first.truncated_columns, (std::vector<std::size_t>{3}));
+
+  // Rounds 1-2: e2 e3 e4 and e5 cut to D2. e5 flips the observable; its
+  // observables come with it even though it is cut.
+  const auto &second = window_columns_records[1];
+  EXPECT_EQ(second.num_columns, 4u);
+  EXPECT_EQ(second.observable_columns, (std::vector<std::size_t>{3}));
+  EXPECT_EQ(second.truncated_columns, (std::vector<std::size_t>{3}));
+
+  // Rounds 2-3: e4 e5 e6, all whole. The list is passed even when empty.
+  const auto &last = window_columns_records[2];
+  EXPECT_EQ(last.num_columns, 3u);
+  EXPECT_EQ(last.observable_columns, (std::vector<std::size_t>{1}));
+  EXPECT_TRUE(last.has_truncated_columns);
+  EXPECT_TRUE(last.truncated_columns.empty());
+}
+
+TEST(SlidingWindowDecoder, TellsAskingInnerDecoderOnlyWhatTheModelHas) {
+  // Without observables on the outer model there are none to pass on, but
+  // the cut columns are still named.
+  window_columns_records.clear();
+  auto decoder =
+      cudaq::qec::decoder::get("sliding_window", crossing_window_model(false),
+                               crossing_window_params("window_columns_probe"));
+  ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(window_columns_records.size(), 3u);
+  EXPECT_EQ(window_columns_records[0].num_observables, 0u);
+  EXPECT_EQ(window_columns_records[0].truncated_columns,
+            (std::vector<std::size_t>{3}));
+}
+
+TEST(SlidingWindowDecoder, LeavesOtherInnerDecodersUnchanged) {
+  // strict_keys_decoder lists nothing in a schema and rejects any key it
+  // does not know, so it must not be handed truncated_columns.
+  EXPECT_NO_THROW((void)cudaq::qec::decoder::get(
+      "sliding_window", crossing_window_model(true),
+      crossing_window_params("strict_keys_decoder")));
 }

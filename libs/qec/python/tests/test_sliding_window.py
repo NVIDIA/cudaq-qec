@@ -155,34 +155,107 @@ def test_sliding_window_boundary_layout(code_name, num_windows):
     assert num_mismatches == 0
 
 
-def test_sliding_window_rejects_correlated_pymatching_inner():
-    # A window's inner decoder is built without the observables, so correlated
-    # matching cannot check how it splits a wide column and refuses to
-    # construct. Before that check it constructed and decoded this model worse
-    # than uncorrelated matching.
+def _both_basis_surface_code_dem(num_rounds):
+    """A distance-3 surface-code model with both detector bases, so that it has
+    columns wider than two detectors, and its sliding-window layout."""
     cudaq.set_random_seed(13)
     code = qec.get_code('surface_code', distance=3)
     numX = code.get_num_x_stabilizers()
     numZ = code.get_num_z_stabilizers()
     noise = cudaq.NoiseModel()
     noise.add_all_qubit_channel("x", cudaq.Depolarization2(0.001), 1)
-    dem = qec.dem_from_memory_circuit(code, qec.operation.prep0, 6, noise)
+    dem = qec.dem_from_memory_circuit(code, qec.operation.prep0, num_rounds,
+                                      noise)
     H = np.asarray(dem.detector_error_matrix)
     assert H.sum(axis=0).max() > 2
+    layout = dict(num_syndromes_per_round=numX + numZ,
+                  num_boundary_syndromes=numZ,
+                  straddle_start_round=False,
+                  straddle_end_round=True,
+                  error_rate_vec=np.array(dem.error_rates),
+                  inner_decoder_name="pymatching",
+                  inner_decoder_params={'enable_correlations': True})
+    num_layers = (H.shape[0] + 2 * numX) // (numX + numZ)
+    return dem, layout, num_layers
 
+
+def test_sliding_window_correlated_pymatching_needs_outer_observables():
+    # Correlated matching checks how it splits a wide column against the
+    # observables. A window can only pass on observables that the sliding
+    # window itself was given.
+    dem, layout, _ = _both_basis_surface_code_dem(6)
     with pytest.raises(ValueError, match="observable"):
         qec.get_decoder("sliding_window",
                         dem.detector_error_matrix,
-                        O=dem.observables_flips_matrix,
                         window_size=4,
                         step_size=1,
-                        num_syndromes_per_round=numX + numZ,
-                        num_boundary_syndromes=numZ,
-                        straddle_start_round=False,
-                        straddle_end_round=True,
-                        error_rate_vec=np.array(dem.error_rates),
-                        inner_decoder_name="pymatching",
-                        inner_decoder_params={'enable_correlations': True})
+                        **layout)
+
+
+@pytest.mark.parametrize("num_windows", [1, 2, 3, 4])
+def test_sliding_window_correlated_pymatching_matches_full_decoder(num_windows):
+    # Each window's inner decoder is told which columns the window cut and
+    # which observables its columns flip, so correlated matching can decode a
+    # window. Inject every fault of the model on its own: the windows must
+    # explain each syndrome exactly and predict the same observable flips as
+    # one correlated decoder over the whole model.
+    dem, layout, num_layers = _both_basis_surface_code_dem(6)
+    H = np.asarray(dem.detector_error_matrix)
+    O = np.asarray(dem.observables_flips_matrix)
+
+    full_decoder = qec.get_decoder('pymatching',
+                                   H,
+                                   O=O,
+                                   error_rate_vec=layout["error_rate_vec"],
+                                   enable_correlations=True)
+    sw = qec.get_decoder("sliding_window",
+                         H,
+                         O=O,
+                         window_size=num_layers - num_windows + 1,
+                         step_size=1,
+                         **layout)
+
+    syndromes = H.T.astype(np.uint8)
+    full_errors = np.round(full_decoder.decode_batch(syndromes).result).astype(
+        np.uint8)
+    sw_errors = np.round(sw.decode_batch(syndromes).result).astype(np.uint8)
+
+    np.testing.assert_array_equal((sw_errors @ H.T) % 2, syndromes)
+    np.testing.assert_array_equal((sw_errors @ O.T) % 2,
+                                  (full_errors @ O.T) % 2)
+
+
+def test_sliding_window_correlated_pymatching_streams_rounds():
+    # Fed one detector layer at a time, the sliding window decodes each window
+    # as its rounds complete and returns its result with the last layer. That
+    # result must equal the one for the same shot given whole.
+    dem, layout, num_layers = _both_basis_surface_code_dem(6)
+    H = np.asarray(dem.detector_error_matrix)
+    O = np.asarray(dem.observables_flips_matrix)
+    interior = layout["num_syndromes_per_round"]
+    boundary = layout["num_boundary_syndromes"]
+    widths = [boundary] + [interior] * (num_layers - 2) + [boundary]
+    assert sum(widths) == H.shape[0]
+
+    def make():
+        return qec.get_decoder("sliding_window",
+                               H,
+                               O=O,
+                               window_size=4,
+                               step_size=1,
+                               **layout)
+
+    whole_decoder, streaming_decoder = make(), make()
+    syndromes, _ = qec.dem_sampling(H, 20, np.full(H.shape[1], 0.02), seed=5)
+    for syndrome in np.asarray(syndromes, dtype=np.uint8):
+        expected = whole_decoder.decode(syndrome).result
+        offset = 0
+        for layer, width in enumerate(widths):
+            result = streaming_decoder.decode(syndrome[offset:offset + width])
+            offset += width
+            if layer < num_layers - 1:
+                assert len(result.result) == 0
+        np.testing.assert_array_equal(result.result, expected)
 
 
 def test_pymatching_parallel_edges_use_observable_faults():

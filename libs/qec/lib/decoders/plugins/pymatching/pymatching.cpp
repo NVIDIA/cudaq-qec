@@ -835,6 +835,9 @@ struct pymatching_schema_registrar {
          {
              {"merge_strategy", k::string},
              {"enable_correlations", k::boolean},
+             // Column indices; the schema has no integer list.
+             {"truncated_columns", k::f64_vec},
+             {"virtual_columns", k::f64_vec},
          }});
   }
 };
