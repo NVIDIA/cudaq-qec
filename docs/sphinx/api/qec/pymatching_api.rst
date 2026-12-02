@@ -120,21 +120,27 @@
       detector error model without decomposing it, since columns that have
       already been split no longer say which edges fire together.
 
-      - ``error_rate_vec`` is required, and ``merge_strategy`` must be
-        ``"independent"`` (the default when the option is set).
+      - ``error_rate_vec`` and ``O`` are required, and ``merge_strategy`` must
+        be ``"independent"`` (the default when the option is set). ``O`` is
+        needed even for an error-frame result: a split is only trusted once
+        it reproduces the column's observables, and without them a logically
+        wrong split can decode worse than uncorrelated matching.
       - Every part of a split must be an edge that some column of ``H`` with
         one or two set entries already provides, and the parts' observables
         must combine to the column's own. A column that cannot be split this
         way, or that has more than 64 set entries, is rejected at construction
-        with ``std::invalid_argument`` (``ValueError`` in Python).
+        with ``std::invalid_argument`` (``ValueError`` in Python), as are
+        missing ``error_rate_vec`` or ``O`` and any other ``merge_strategy``.
       - When several columns provide the same edge, the first one in ``H``
         supplies its observables.
       - An error-frame result names columns with one or two set entries only.
       - Each decode runs two matching passes, and the first also traces the
         matched edges, so a decode takes more than twice as long.
-      - The option is not supported for a decoder built from a sliced model,
-        such as the inner decoder of ``sliding_window``: a window boundary can
-        cut a correlated column so that it can no longer be split.
+      - The option is not supported for the inner decoder of
+        ``sliding_window`` or for the window decoders of a decoding task
+        graph. Those decoders are built without ``O``, so they are rejected at
+        construction, and a window boundary can cut a correlated column so
+        that it can no longer be split.
 
       When a column has more than one valid split, the one whose edges are
       most probable on their own is taken: each edge has the combined

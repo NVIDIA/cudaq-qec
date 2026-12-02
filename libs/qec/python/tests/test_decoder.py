@@ -1301,6 +1301,12 @@ def test_pymatching_correlations_reject_invalid_input():
                         O=_CORRELATED_O,
                         output="observables",
                         enable_correlations=True)
+    # A split is checked against the observables, also for an error frame.
+    with pytest.raises(ValueError, match="observable"):
+        qec.get_decoder("pymatching",
+                        _CORRELATED_H,
+                        error_rate_vec=_CORRELATED_RATES,
+                        enable_correlations=True)
 
 
 if __name__ == "__main__":

@@ -155,6 +155,36 @@ def test_sliding_window_boundary_layout(code_name, num_windows):
     assert num_mismatches == 0
 
 
+def test_sliding_window_rejects_correlated_pymatching_inner():
+    # A window's inner decoder is built without the observables, so correlated
+    # matching cannot check how it splits a wide column and refuses to
+    # construct. Before that check it constructed and decoded this model worse
+    # than uncorrelated matching.
+    cudaq.set_random_seed(13)
+    code = qec.get_code('surface_code', distance=3)
+    numX = code.get_num_x_stabilizers()
+    numZ = code.get_num_z_stabilizers()
+    noise = cudaq.NoiseModel()
+    noise.add_all_qubit_channel("x", cudaq.Depolarization2(0.001), 1)
+    dem = qec.dem_from_memory_circuit(code, qec.operation.prep0, 6, noise)
+    H = np.asarray(dem.detector_error_matrix)
+    assert H.sum(axis=0).max() > 2
+
+    with pytest.raises(ValueError, match="observable"):
+        qec.get_decoder("sliding_window",
+                        dem.detector_error_matrix,
+                        O=dem.observables_flips_matrix,
+                        window_size=4,
+                        step_size=1,
+                        num_syndromes_per_round=numX + numZ,
+                        num_boundary_syndromes=numZ,
+                        straddle_start_round=False,
+                        straddle_end_round=True,
+                        error_rate_vec=np.array(dem.error_rates),
+                        inner_decoder_name="pymatching",
+                        inner_decoder_params={'enable_correlations': True})
+
+
 def test_pymatching_parallel_edges_use_observable_faults():
     # Same detector syndrome with different observable flips are distinct
     # logical fault mechanisms. After #610 these stay as separate DEM columns,
