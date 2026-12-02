@@ -142,6 +142,10 @@ struct decoding_window {
   /// against comes first: the most likely, and under most_likely the most
   /// likely of the effect whose columns together are most likely.
   std::vector<std::vector<std::size_t>> fault_column_sources;
+  /// The fault columns that touch a row outside the window, ascending. Such a
+  /// column keeps its mechanism's observables but not all of its detectors;
+  /// every crossing column is cut in the same way.
+  std::vector<std::size_t> truncated_fault_columns;
   /// (v_in, m) -> (own rows, then the virtual outcomes on the commit zone's
   /// outgoing wire and on the output port's wire, where those are ports).
   affine_map m2d;

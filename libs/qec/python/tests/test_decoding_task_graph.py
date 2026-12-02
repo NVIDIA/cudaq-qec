@@ -818,6 +818,113 @@ def test_parallel_window_surface_code_paths_agree():
     assert ones > 0, "every shot corrected nothing"
 
 
+def _both_basis_surface_memory(distance, p):
+    """Phenomenological memory over both check types of the distance-d
+    surface code, with a Y fault on each data qubit beside its X and its Z
+    fault. A Y fault flips the qubit's Z checks and its X checks at once, so
+    its column touches up to four detectors. Faults are X, Z, Y, then one
+    measurement fault per check; checks are the Z checks, then the X checks;
+    the observables are logical Z, then logical X. Returns the spec, the
+    checks and the two logicals, as rows of qubits."""
+    css = qec.css_matrices_from_code(
+        qec.get_code("surface_code", distance=distance))
+    n = css.hz.shape[1]
+    z_checks = [[int(q) for q in np.nonzero(row)[0]] for row in css.hz]
+    x_checks = [[int(q) for q in np.nonzero(row)[0]] for row in css.hx]
+    checks = z_checks + x_checks
+    logicals = [[int(q) for q in np.nonzero(css.lz[0])[0]],
+                [int(q) for q in np.nonzero(css.lx[0])[0]]]
+    bulk_rows, next_rows, readout_rows, observables = [], [], [], []
+    for i, qubits in enumerate(checks):
+        first = 0 if i < len(z_checks) else n
+        faults = [first + q for q in qubits] + [2 * n + q for q in qubits]
+        bulk_rows += faults + [3 * n + i, -1]
+        next_rows += [3 * n + i, -1]
+        readout_rows += faults + [-1]
+    for first, qubits in zip((0, n), logicals):
+        observables += [first + q for q in qubits]
+        observables += [2 * n + q for q in qubits] + [-1]
+    bulk = qec.DemChunkSpec()
+    bulk.num_faults = 3 * n + len(checks)
+    bulk.error_rates = [p] * bulk.num_faults
+    bulk.O_sparse = observables
+    bulk.seam_specs = [
+        _seam_entry(qec.seam_name.prev_round, bulk_rows),
+        _seam_entry(qec.seam_name.next_round, next_rows),
+    ]
+    readout = qec.DemChunkSpec()
+    readout.num_faults = 3 * n
+    readout.error_rates = [p] * readout.num_faults
+    readout.O_sparse = observables
+    readout.seam_specs = [_seam_entry(qec.seam_name.prev_round, readout_rows)]
+    seam = qec.SeamConnection()
+    seam.from_seam = qec.seam_name.next_round
+    seam.to_seam = qec.seam_name.prev_round
+    bulk_entry = qec.PhaseSpecEntry()
+    bulk_entry.id = qec.SeamId("bulk")
+    bulk_entry.spec = bulk
+    readout_entry = qec.PhaseSpecEntry()
+    readout_entry.id = qec.SeamId("final")
+    readout_entry.spec = readout
+    spec = qec.DemChunksSpec()
+    spec.phases = [bulk_entry, readout_entry]
+    spec.connections = [
+        _make_connection("bulk", "bulk"),
+        _make_connection("bulk", "final"),
+    ]
+    spec.seam = seam
+    return spec, checks, logicals
+
+
+def _correlated_pattern(spec,
+                        distance,
+                        params,
+                        copies=1,
+                        async_streaming=False):
+    node = qec.TaskGraphNodeConfig()
+    node.id = "pw"
+    node.kind = "parallel_window"
+    node.dem = spec
+    node.decoder_type = "pymatching"
+    node.params = params
+    node.node_params = {
+        "commit_rounds": distance,
+        "buffer_rounds": distance,
+        "gap_rounds": 3 * distance,
+        "output": "corrections",
+    }
+    node.max_in_flight = copies
+    options = qec.TaskGraphOptions()
+    options.async_streaming = async_streaming
+    return qec.DecodingTaskGraph.from_topology([node], options=options)
+
+
+def test_parallel_window_decodes_correlated_faults_with_correlated_matching():
+    """A model whose Y faults are single columns over up to four detectors
+    is only accepted with correlated matching, to which each window names
+    its cut and its virtual columns. Every Y fault, at the shot's start,
+    middle and end, then decodes exactly, synchronously and asynchronously
+    with four copies of each layer: it corrects each logical that holds its
+    qubit."""
+    distance = 3
+    rounds = 8 * distance + 1
+    spec, checks, logicals = _both_basis_surface_memory(distance, 0.01)
+    num_qubits = max(max(qubits) for qubits in checks) + 1
+
+    with pytest.raises(RuntimeError, match="Invalid column in H"):
+        _correlated_pattern(spec, distance, {"merge_strategy": "independent"})
+
+    params = {"enable_correlations": True}
+    for graph in (_correlated_pattern(spec, distance, params),
+                  _correlated_pattern(spec, distance, params, 4, True)):
+        for r in (0, rounds // 2, rounds - 1):
+            for q in range(num_qubits):
+                want = [int(q in qubits) for qubits in logicals]
+                got = _stream_shot(graph,
+                                   _measurements(checks, rounds, data=(r, q)))
+                assert got == want, f"Y fault on qubit {q} in round {r}"
+
+
 def _with_readout(spec, rows):
     """spec with rows as its readout phase's m2o_sparse."""
     phases = spec.phases

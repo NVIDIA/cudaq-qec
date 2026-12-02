@@ -25,21 +25,6 @@ decoder_init canonicalize_sliding_window_inputs(decoder_init inputs) {
   return inputs.canonicalize_H();
 }
 
-// Whether inner decoder `decoder_name` asks to be told about the window it
-// decodes: the columns the window has cut, and each column's observables. A
-// decoder asks by listing truncated_columns in its parameter schema. Every
-// other decoder is given neither, since it may reject a key it does not know
-// and may behave differently once its model names observables.
-bool takes_window_columns(const std::string &decoder_name) {
-  const auto *schema = decoding::config::find_decoder_schema(decoder_name);
-
-  if (schema == nullptr)
-    return false;
-  return std::any_of(
-      schema->params.begin(), schema->params.end(),
-      [](const auto &spec) { return spec.key == "truncated_columns"; });
-}
-
 } // namespace
 
 void sliding_window::validate_inputs() {
@@ -212,9 +197,10 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
   // this->H is canonical CSC (ctor init list), so skip the per-call
   // canonicalize in get_pcm_for_rounds.
   //
-  // An inner decoder that asks (see takes_window_columns) is also told which
-  // of its columns the window cut and which observables each column flips.
-  const bool describe_windows = takes_window_columns(inner_decoder_name);
+  // An inner decoder that asks (see decoder_takes_window_columns) is also told
+  // which of its columns the window cut and which observables each flips.
+  const bool describe_windows =
+      decoder_takes_window_columns(inner_decoder_name);
   std::vector<std::vector<sparse_binary_matrix::index_type>> full_columns;
   std::vector<std::vector<sparse_binary_matrix::index_type>> observable_columns;
   if (describe_windows) {

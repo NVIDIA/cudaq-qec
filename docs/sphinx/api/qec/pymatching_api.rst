@@ -142,9 +142,16 @@
         matched edges, so a decode takes more than twice as long.
       - As the inner decoder of ``sliding_window`` the option is supported
         when the sliding window itself is given ``O``: it passes each window
-        its observables and ``truncated_columns``, described below. The
-        window decoders of a decoding task graph are built without them, so
-        the option is rejected at construction there.
+        its observables and ``truncated_columns``, described below.
+      - In a decoding task graph the option is supported by a
+        ``single_window`` node and by the ``parallel_window`` pattern, whose
+        windows pass their observables, ``truncated_columns`` and
+        ``virtual_columns``. One case is rejected at construction: a column
+        with more than two set entries that reaches into the rows a window
+        imports past its last round, because the window holds no column for
+        the part of it that lies there. A ``sliding_window`` node with guard
+        rounds or ``arbitrary_length`` builds its decoders without
+        observables, so it rejects the option.
 
       When a column has more than one valid split, the one whose edges are
       most probable on their own is taken: each edge has the combined
@@ -171,9 +178,11 @@
         observables of the whole mechanism, which the detectors that are left
         cannot reproduce, so its split is not checked against the observables.
         An edge that only truncated columns provide can be part of a truncated
-        column's split, but not of a whole column's.
+        column's split, but not of a whole column's. A window of a decoding
+        task graph also lists its crossing columns here.
       - ``virtual_columns``: columns with one or two set entries that do not
-        stand for an error, such as the unknown state a window starts from.
+        stand for an error, such as the unknown state a window starts from
+        (the virtual-outcome columns of a decoding task graph window).
         They remain edges of the matching graph, but no split uses them and
         they add nothing to an edge's probability.
 

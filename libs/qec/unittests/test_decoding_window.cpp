@@ -48,6 +48,7 @@
 #include "../lib/decoding_task/decoding_task_logical_readout_node.h"
 #include "../lib/decoding_task/decoding_task_parallel_window_pattern.h"
 #include "cudaq/qec/code.h"
+#include "cudaq/qec/decoder_config_schema.h"
 #include "cudaq/qec/decoding_task_graph.h"
 #include "cudaq/qec/dem_chunks_memory.h"
 #include "cudaq/qec/dem_construction_code.h"
@@ -8595,5 +8596,464 @@ TEST(WindowedGraph, SurfaceCodePathsAgree) {
   }
   EXPECT_GT(ones, 0u) << "every frame was 0";
 } // end - TEST(WindowedGraph, SurfaceCodePathsAgree)
+
+// ---------------------------------------------------------------------------
+// What a window tells a decoder that asks about its columns
+//
+// A decoder that relates columns to each other, as correlated matching does,
+// asks by listing truncated_columns in its parameter schema (see
+// decoder_takes_window_columns). It is then given the observables of its
+// columns and told which the window cut and which are not faults.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What a window decoder was made with.
+struct window_description {
+  bool has_observable_model = false;
+  std::size_t num_columns = 0;
+  std::size_t num_observables = 0;
+  std::vector<std::vector<sparse_binary_matrix::index_type>> observables;
+  bool has_truncated_columns = false;
+  bool has_virtual_columns = false;
+  std::vector<std::size_t> truncated_columns;
+  std::vector<std::size_t> virtual_columns;
+};
+
+// The description of the probe made last.
+window_description last_window_description;
+
+void record_window_description(const decoder_init &inputs,
+                               const cudaqx::heterogeneous_map &params) {
+  window_description d;
+  d.has_observable_model = inputs.has_observable_model();
+  d.num_columns = inputs.num_error_mechanisms();
+  d.num_observables = inputs.num_observables();
+  if (d.has_observable_model)
+    d.observables = inputs.observable_flips_matrix().to_nested_csc();
+  d.has_truncated_columns = params.contains("truncated_columns");
+  d.has_virtual_columns = params.contains("virtual_columns");
+  if (d.has_truncated_columns)
+    d.truncated_columns =
+        params.get<std::vector<std::size_t>>("truncated_columns");
+  if (d.has_virtual_columns)
+    d.virtual_columns = params.get<std::vector<std::size_t>>("virtual_columns");
+  last_window_description = std::move(d);
+} // end - record_window_description()
+
+// Records what it is made with, and asks about its window in its schema.
+class window_asking_probe final : public decoder {
+public:
+  window_asking_probe(decoder_init inputs,
+                      const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs),
+                decoder_output_request{decode_result_type::errors}) {
+    record_window_description(get_inputs(), params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      window_asking_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request>,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<window_asking_probe>(std::move(inputs), params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(window_asking_probe)
+
+struct window_asking_probe_schema_registrar {
+  window_asking_probe_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"window_asking_probe", {{"truncated_columns", k::f64_vec}}});
+  }
+};
+window_asking_probe_schema_registrar register_window_asking_probe_schema;
+
+// Records what it is made with, and has no schema, so asks nothing.
+class window_silent_probe final : public decoder {
+public:
+  window_silent_probe(decoder_init inputs,
+                      const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs),
+                decoder_output_request{decode_result_type::errors}) {
+    record_window_description(get_inputs(), params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      window_silent_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request>,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<window_silent_probe>(std::move(inputs), params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(window_silent_probe)
+
+// The integers [begin, end).
+std::vector<std::size_t> column_range_of(std::size_t begin, std::size_t end) {
+  std::vector<std::size_t> out(end - begin);
+  std::iota(out.begin(), out.end(), begin);
+  return out;
+}
+
+// Phenomenological memory over both check types of the distance-d surface
+// code, with a Y fault on each data qubit beside its X and its Z fault. A Y
+// fault flips the qubit's Z checks and its X checks, so its column touches
+// up to four detectors: a correlated mechanism. Faults are ordered X, Z, Y,
+// then one measurement fault per check; checks are the Z checks, then the X
+// checks. Observable 0 is logical Z, flipped by X and Y faults on its
+// support, and observable 1 logical X, flipped by Z and Y faults.
+//
+// Without @p y_faults the Y columns are left out and their rate is folded
+// into the X and Z faults: the same detection statistics per check type, as
+// uncorrelated matching models them.
+//
+// With @p y_crosses_round a bulk Y fault strikes between the two kinds of
+// check: the Z checks see it in its own round and the X checks in the next,
+// so its column crosses a round and a window that ends between the two cuts
+// it. The readout round reads the data, so its Y faults are seen at once.
+dem_chunks_spec both_basis_surface_spec(std::size_t distance, double p,
+                                        bool y_faults,
+                                        bool y_crosses_round = false) {
+  cudaqx::heterogeneous_map options;
+  options.insert("distance", distance);
+  const auto matrices =
+      css_matrices_from_code(*code::get("surface_code", options));
+  const auto z_checks = matrices.hz.to_nested_csr();
+  const auto x_checks = matrices.hx.to_nested_csr();
+  const auto logical_z = matrices.lz.to_nested_csr();
+  const auto logical_x = matrices.lx.to_nested_csr();
+  const auto n = static_cast<std::int64_t>(matrices.hz.num_cols());
+  const auto num_z = static_cast<std::int64_t>(z_checks.size());
+  const auto m = num_z + static_cast<std::int64_t>(x_checks.size());
+  const auto num_data = (y_faults ? 3 : 2) * n;
+  const double folded = p + p - 2 * p * p;
+  dem_chunks_spec spec;
+  dem_chunk_spec bulk;
+  dem_chunk_spec readout;
+  std::vector<std::int64_t> bulk_rows;
+  std::vector<std::int64_t> next_rows;
+  std::vector<std::int64_t> readout_rows;
+  std::vector<std::int64_t> observables;
+  // The data faults that flip check i in their own round: X faults for a Z
+  // check, Z faults for an X check, and with @p y the Y fault of each of its
+  // qubits.
+  const auto data_faults = [&](std::int64_t i, bool y) {
+    const auto &qubits = i < num_z ? z_checks[i] : x_checks[i - num_z];
+    std::vector<std::int64_t> faults;
+    for (const auto q : qubits)
+      faults.push_back((i < num_z ? 0 : n) + q);
+    if (y)
+      for (const auto q : qubits)
+        faults.push_back(2 * n + q);
+    return faults;
+  };
+  // The data faults that flip a logical supported on @p qubits, whose
+  // single-type faults start at column @p first.
+  const auto logical_faults = [&](const auto &qubits, std::int64_t first) {
+    for (const auto q : qubits)
+      observables.push_back(first + q);
+    if (y_faults)
+      for (const auto q : qubits)
+        observables.push_back(2 * n + q);
+    observables.push_back(-1);
+  };
+  for (std::int64_t i = 0; i < m; ++i) {
+    // A bulk X check sees a crossing Y fault a round late.
+    const bool late = y_faults && y_crosses_round && i >= num_z;
+    const auto at_once = data_faults(i, y_faults);
+    const auto own_round = data_faults(i, y_faults && !late);
+    readout_rows.insert(readout_rows.end(), at_once.begin(), at_once.end());
+    readout_rows.push_back(-1);
+    bulk_rows.insert(bulk_rows.end(), own_round.begin(), own_round.end());
+    bulk_rows.insert(bulk_rows.end(), {num_data + i, -1});
+    if (late)
+      for (const auto q : x_checks[i - num_z])
+        next_rows.push_back(2 * n + q);
+    next_rows.insert(next_rows.end(), {num_data + i, -1});
+  }
+  logical_faults(logical_z[0], 0);
+  logical_faults(logical_x[0], n);
+  bulk.num_faults = num_data + m;
+  bulk.error_rates.assign(2 * n, y_faults ? p : folded);
+  bulk.error_rates.resize(num_data + m, p);
+  bulk.O_sparse = observables;
+  bulk.seam_specs = {{seam_name::prev_round, {bulk_rows, {}}},
+                     {seam_name::next_round, {next_rows, {}}}};
+  readout.num_faults = num_data;
+  readout.error_rates.assign(2 * n, y_faults ? p : folded);
+  readout.error_rates.resize(num_data, p);
+  readout.O_sparse = observables;
+  readout.seam_specs = {{seam_name::prev_round, {readout_rows, {}}}};
+  spec.seam = {seam_name::next_round, seam_name::prev_round};
+  spec.phases = {{phase_name::dem_bulk, bulk},
+                 {phase_name::dem_final, readout}};
+  spec.connections = {{phase_name::dem_bulk, phase_name::dem_bulk},
+                      {phase_name::dem_bulk, phase_name::dem_final}};
+  return spec;
+} // end - both_basis_surface_spec()
+
+const cudaqx::heterogeneous_map correlated_matching{
+    {"enable_correlations", true}};
+
+// Independent merging, which correlated matching uses, so that the two
+// decoders of a comparison differ in the correlations alone.
+const cudaqx::heterogeneous_map independent_matching{
+    {"merge_strategy", std::string{"independent"}}};
+
+} // namespace
+
+// A window records the fault columns that reach past its rows. Checked
+// against the whole shot: a column is cut exactly when it has fewer rows in
+// the window than in the shot.
+TEST(DecodingWindow, RecordsTheFaultColumnsItCuts) {
+  const auto spec = arbitrary_memory_spec(5);
+  const auto tmpl = std::make_shared<const experiment_template>(spec);
+  const std::size_t R = 15;
+  const auto shot = make_whole_shot(spec, R);
+  const auto &whole = shot.model.detector_error_matrix;
+  std::size_t cut = 0;
+  std::size_t windows_cut = 0;
+  std::size_t windows_whole = 0;
+  for (const auto &request : sweep_requests()) {
+    const auto instances = window_instances(request, R);
+    for (auto k = instances.begin; k < instances.end; ++k) {
+      const auto w = window_from_dem_chunks(tmpl, request, k, R);
+      const auto model = dense(w);
+      std::vector<std::size_t> expected;
+      SCOPED_TRACE("k=" + std::to_string(k));
+      for (std::size_t g = 0; g < w.num_fault_columns; ++g) {
+        const auto column =
+            shot.column[w.rounds.begin] + w.fault_column_sources[g].front();
+        std::size_t in_shot = 0;
+        std::size_t in_window = 0;
+        for (std::size_t r = 0; r < whole.shape()[0]; ++r)
+          in_shot += whole.at({r, column});
+        for (std::size_t r = 0; r < model.detector_error_matrix.shape()[0]; ++r)
+          in_window += model.detector_error_matrix.at({r, g});
+        if (in_window != in_shot)
+          expected.push_back(g);
+      }
+      EXPECT_EQ(w.truncated_fault_columns, expected);
+      cut += expected.size();
+      ++(expected.empty() ? windows_whole : windows_cut);
+    } // end - for(k)
+  }
+  // Both kinds of window occur, so neither answer is vacuous.
+  EXPECT_GT(cut, 0u);
+  EXPECT_GT(windows_cut, 0u);
+  EXPECT_GT(windows_whole, 0u);
+} // end - TEST(DecodingWindow, RecordsTheFaultColumnsItCuts)
+
+// A decoder that asks is given the observables of its columns, the cut
+// columns (the truncated fault columns and every crossing column) and the
+// columns that are not faults (the virtual-outcome columns).
+TEST(DecodingWindow, MakeWindowDecoderDescribesTheWindowToADecoderThatAsks) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  const std::size_t R = 20;
+  auto truncate = layered(2, 2, 3).a;
+  truncate.input = {port_disposition::open, std::nullopt,
+                    input_boundary::truncate};
+  std::size_t with_virtual = 0;
+  std::size_t with_crossing = 0;
+  std::size_t with_cut_faults = 0;
+  for (const auto &request : {layered(2, 2, 3).a, truncate}) {
+    const auto instances = window_instances(request, R);
+    for (auto k = instances.begin; k < instances.end; ++k) {
+      const auto w = window_from_dem_chunks(tmpl, request, k, R);
+      const auto F = w.num_fault_columns;
+      const auto V = w.num_virtual_outcome_columns;
+      const auto C = w.num_crossing_columns;
+      auto observables = w.model.o.to_nested_csc();
+      auto truncated = w.truncated_fault_columns;
+      const auto crossing = column_range_of(F + V, F + V + C);
+      SCOPED_TRACE("k=" + std::to_string(k));
+      observables.resize(F + V + C);
+      truncated.insert(truncated.end(), crossing.begin(), crossing.end());
+      last_window_description = {};
+      ASSERT_NE(make_window_decoder(w, "window_asking_probe"), nullptr);
+      const auto &d = last_window_description;
+      EXPECT_TRUE(d.has_observable_model);
+      EXPECT_EQ(d.num_columns, F + V + C);
+      EXPECT_EQ(d.num_observables, w.model.o.num_rows());
+      EXPECT_EQ(d.observables, observables);
+      EXPECT_TRUE(d.has_truncated_columns);
+      EXPECT_EQ(d.truncated_columns, truncated);
+      EXPECT_TRUE(d.has_virtual_columns);
+      EXPECT_EQ(d.virtual_columns, column_range_of(F, F + V));
+      with_virtual += V > 0;
+      with_crossing += C > 0;
+      with_cut_faults += !w.truncated_fault_columns.empty();
+    } // end - for(k)
+  }
+  // Each kind of column occurs in some window.
+  EXPECT_GT(with_virtual, 0u);
+  EXPECT_GT(with_crossing, 0u);
+  EXPECT_GT(with_cut_faults, 0u);
+} // end - TEST(MakeWindowDecoderDescribesTheWindowToADecoderThatAsks)
+
+// A decoder that does not ask is made as before: no observable model and no
+// parameter beyond the caller's, which it may reject as unknown.
+TEST(DecodingWindow, MakeWindowDecoderLeavesOtherDecodersAsTheyWere) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  const auto w = window_from_dem_chunks(tmpl, layered(2, 2, 3).a, 1, 20);
+  last_window_description = {};
+  ASSERT_NE(make_window_decoder(w, "window_silent_probe"), nullptr);
+  EXPECT_FALSE(last_window_description.has_observable_model);
+  EXPECT_FALSE(last_window_description.has_truncated_columns);
+  EXPECT_FALSE(last_window_description.has_virtual_columns);
+  EXPECT_EQ(last_window_description.num_columns, w.num_decoder_columns());
+}
+
+// With correlated mechanisms that cross a round, the windows of the
+// parallel_window pattern differ in what correlated matching can do.
+//
+// A window with open ports cuts the columns that cross its last round and
+// adds virtual-outcome columns at its first, and names both to the decoder,
+// which then builds: this is where the cut and the virtual columns are
+// exercised on wide columns.
+//
+// A window with a closed output imports the rows past its last round but not
+// the faults of those rounds. A wide column of its last round reaches into
+// the imported rows, and the part of it that lies there is an edge that no
+// column of the window provides, so it has no split and the decoder is
+// rejected. Lifting this needs the decoder to add such an edge itself.
+TEST(DecodingWindow, CorrelatedMatchingSplitsCutColumnsButNotIntoImports) {
+  constexpr std::size_t d = 3;
+  const auto spec = both_basis_surface_spec(d, 0.006, true, true);
+  const auto tmpl = std::make_shared<const experiment_template>(spec);
+  const std::size_t R = 8 * d + 1;
+  const auto graph = lowered_graph(spec, surface_params(d));
+  std::size_t built = 0;
+  std::size_t built_with_cut_wide = 0;
+  std::size_t built_with_virtual = 0;
+  std::size_t rejected = 0;
+  for (const auto &layer : graph.layers) {
+    const auto instances = window_instances(layer.request, R);
+    for (auto k = instances.begin; k < instances.end; ++k) {
+      const auto w = window_from_dem_chunks(tmpl, layer.request, k, R);
+      const auto columns = w.model.h.to_nested_csc();
+      const auto whole = pw_reference::whole_shot(spec, R);
+      bool wide_into_imports = false;
+      bool cut_wide = false;
+      SCOPED_TRACE(layer.node + " k=" + std::to_string(k));
+      for (std::size_t c = 0; c < w.num_fault_columns; ++c)
+        wide_into_imports |=
+            columns[c].size() > 2 && columns[c].back() >= w.num_own_rows;
+      for (const auto c : w.truncated_fault_columns)
+        cut_wide |= whole.h[whole.column[w.rounds.begin] + c].size() > 2;
+      if (!wide_into_imports) {
+        EXPECT_NE(make_window_decoder(w, "pymatching", correlated_matching),
+                  nullptr);
+        ++built;
+        built_with_cut_wide += cut_wide;
+        built_with_virtual += w.num_virtual_outcome_columns > 0;
+        continue;
+      }
+      expect_error(
+          [&] { make_window_decoder(w, "pymatching", correlated_matching); },
+          "cannot be split into existing edges");
+      ++rejected;
+    } // end - for(k)
+  }
+  EXPECT_GT(built, 0u);
+  EXPECT_GT(built_with_cut_wide, 0u);
+  EXPECT_GT(built_with_virtual, 0u);
+  EXPECT_GT(rejected, 0u);
+} // end - TEST(CorrelatedMatchingSplitsCutColumnsButNotIntoImports)
+
+// The parallel_window pattern decodes a model with correlated mechanisms
+// when its decoder is correlated matching and no mechanism crosses a round. On
+// the distance-5 surface code with Y faults seen within their round, streamed
+// asynchronously with four copies of each layer: it is right on the empty shot
+// and on every single fault, wide ones included; its logical error rate over
+// sampled shots is within 0.03 of correlated matching over the whole shot; and
+// it is well below that of the same pattern with uncorrelated matching, which
+// cannot use the Y faults.
+TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults) {
+  constexpr std::size_t d = 5;
+  constexpr std::size_t shots = 3000; // about 170 correlated failures
+  constexpr double tolerance = 0.03;  // as SurfaceCodeTracksMonolithicMatching
+  constexpr double p = 0.006;         // enough failures to compare rates
+  const auto spec = both_basis_surface_spec(d, p, true);
+  const auto graphlike = both_basis_surface_spec(d, p, false);
+  const auto params = surface_params(d);
+  const experiment_template tmpl(spec);
+  const std::size_t R = 8 * d + 1; // two periods of the layout
+  const auto s = pw_reference::whole_shot(spec, R);
+  auto monolithic = get_decoder(
+      "pymatching",
+      decoder_init(sparse_binary_matrix(s.dem.detector_error_matrix),
+                   sparse_binary_matrix(s.dem.observables_flips_matrix),
+                   s.dem.error_rates),
+      decoder_output_request{decode_result_type::errors}, correlated_matching);
+  const auto graph_with = [&](const dem_chunks_spec &model,
+                              const cudaqx::heterogeneous_map &decoder_params) {
+    task_graph_options options;
+    std::vector<task_graph_node_config> nodes;
+    options.async_streaming = true;
+    nodes.push_back(pattern_node(model, params, 4, "pymatching"));
+    nodes.back().params = decoder_params;
+    return decoding_task_graph::from_topology(std::move(nodes), pattern_edges(),
+                                              options);
+  };
+  auto correlated = graph_with(spec, correlated_matching);
+  auto uncorrelated = graph_with(graphlike, independent_matching);
+  const auto record = correlated->get_num_msyn_per_round();
+  const auto [detectors, errors] = dem_sampler::cpu::sample_dem(
+      s.dem.detector_error_matrix, shots, s.dem.error_rates, 41);
+  std::size_t correlated_wrong = 0;
+  std::size_t uncorrelated_wrong = 0;
+  std::size_t monolithic_wrong = 0;
+  std::size_t wide = 0;
+  const auto streamed = [&](decoding_task_graph &graph,
+                            const std::vector<std::uint8_t> &syndrome) {
+    return stream_shot(graph, memory_measurements(tmpl, R, syndrome), record);
+  };
+  // Without the option the pattern cannot take the wide columns at all.
+  EXPECT_THROW(graph_with(spec, independent_matching), std::exception);
+  for (std::size_t c = 0; c <= s.h.size(); ++c) {
+    std::vector<std::uint8_t> fault(s.h.size(), 0);
+    if (c < s.h.size())
+      fault[c] = 1; // the last pass is the empty shot
+    const auto syndrome = syndrome_of(s, fault);
+    const auto truth = observables_of(s, fault);
+    wide += c < s.h.size() && s.h[c].size() > 2;
+    ASSERT_EQ(streamed(*correlated, syndrome), truth) << "column " << c;
+    ASSERT_EQ(monolithic_observables(*monolithic, s, syndrome), truth)
+        << "column " << c;
+  }
+  EXPECT_GT(wide, 0u) << "the model has no correlated mechanism";
+  for (std::size_t i = 0; i < shots; ++i) {
+    const auto syndrome = row_of(detectors, i);
+    const auto truth = observables_of(s, row_of(errors, i));
+    correlated_wrong += streamed(*correlated, syndrome) != truth;
+    uncorrelated_wrong += streamed(*uncorrelated, syndrome) != truth;
+    monolithic_wrong +=
+        monolithic_observables(*monolithic, s, syndrome) != truth;
+  }
+  const auto rate = [&](std::size_t wrong) {
+    return static_cast<double>(wrong) / static_cast<double>(shots);
+  };
+  EXPECT_NEAR(rate(correlated_wrong), rate(monolithic_wrong), tolerance)
+      << "windowed " << correlated_wrong << ", monolithic " << monolithic_wrong
+      << " of " << shots;
+  // The gap is about a third of the uncorrelated failures; ask for a tenth.
+  EXPECT_LT(correlated_wrong + uncorrelated_wrong / 10, uncorrelated_wrong)
+      << "correlated " << correlated_wrong << ", uncorrelated "
+      << uncorrelated_wrong << " of " << shots;
+  EXPECT_GT(monolithic_wrong, 0u) << "no logical error to compare";
+} // end - TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults)
 
 } // namespace cudaq::qec

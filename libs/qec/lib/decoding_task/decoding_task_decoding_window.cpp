@@ -786,6 +786,9 @@ window_from_dem_chunks(std::shared_ptr<const experiment_template> context,
     double prior = 0.0;
     h_columns[g] = rows_in_window(source);
     o_columns[g] = closed.observables[source];
+    // A group's members have the same full rows, so its first speaks for all.
+    if (h_columns[g].size() != closed.rows[source].size())
+      w.truncated_fault_columns.push_back(g);
     for (const auto j : groups[g]) {
       const auto p = closed.priors[col_shift + j];
       prior = prior + p - 2 * prior * p;
@@ -953,6 +956,7 @@ void check_same_window_up_to_shift(const decoding_window &a,
       a.num_logical_error_columns != b.num_logical_error_columns ||
       a.commit_columns != b.commit_columns ||
       a.fault_column_sources != b.fault_column_sources ||
+      a.truncated_fault_columns != b.truncated_fault_columns ||
       !same_matrix(a.model.h, b.model.h) ||
       !same_matrix(a.model.o, b.model.o) || a.model.priors != b.model.priors)
     differ("their model");
@@ -1174,20 +1178,47 @@ void receive_send(const decoding_window &receiver,
 // dem_chunks carry no error_ids, so there are none to pass. The decoder is
 // checked as the memory window checks its own: it must return fault
 // columns, and take the window's rows and return its decoder columns.
+//
+// A decoder that asks (see decoder_takes_window_columns) is also given the
+// observables of its columns and told which are cut and which are not
+// faults: the truncated fault columns and every crossing column are cut, and
+// the virtual-outcome columns are not faults.
 std::unique_ptr<decoder>
 make_window_decoder(const decoding_window &window, const std::string &name,
                     const cudaqx::heterogeneous_map &params) {
   const auto columns = window.num_decoder_columns();
   const auto rows = window.model.h.num_rows();
   const auto &priors = window.model.priors;
+  const auto first_virtual = window.num_fault_columns;
+  const auto first_crossing =
+      first_virtual + window.num_virtual_outcome_columns;
+  std::optional<sparse_binary_matrix> observables;
+  auto window_params = params;
   std::unique_ptr<decoder> dec;
   if (rows == 0 || columns == 0)
     return nullptr;
+  if (decoder_takes_window_columns(name)) {
+    auto truncated = window.truncated_fault_columns;
+    std::vector<std::size_t> not_faults;
+    auto o_columns = window.model.o.to_nested_csc();
+    for (auto c = first_virtual; c < first_crossing; ++c)
+      not_faults.push_back(c);
+    for (auto c = first_crossing; c < columns; ++c)
+      truncated.push_back(c);
+    // O also holds the logical-error columns, which the decoder does not see.
+    o_columns.resize(columns);
+    observables = sparse_binary_matrix::from_nested_csc(
+        window.model.o.num_rows(),
+        static_cast<sparse_binary_matrix::index_type>(columns), o_columns);
+    window_params.insert("truncated_columns", truncated);
+    window_params.insert("virtual_columns", not_faults);
+  } // end - if(decoder_takes_window_columns)
   dec = get_decoder(name,
-                    decoder_init(window.model.h, std::nullopt,
+                    decoder_init(window.model.h, std::move(observables),
                                  std::vector<double>(priors.begin(),
                                                      priors.begin() + columns)),
-                    decoder_output_request{decode_result_type::errors}, params);
+                    decoder_output_request{decode_result_type::errors},
+                    window_params);
   if (dec->get_result_type() != decode_result_type::errors)
     throw std::invalid_argument("make_window_decoder: decoder '" + name +
                                 "' returns observables; a window needs its "
