@@ -99,6 +99,10 @@
           ``"keep_original"``, or ``"replace"``.
         - `enable_correlations` (bool): Run PyMatching's two-pass correlated
           matching. Defaults to ``false``. See the note below.
+        - `truncated_columns`, `virtual_columns` (lists of column indices):
+          How a windowed decoder describes its slice of the model to
+          correlated matching. Read only with ``enable_correlations``. See the
+          note below.
         - `O` (tensor, optional): A ``num_observables x block_size`` binary
           matrix used to project error frames into observable flips. Its
           presence does not select the result basis. Request observable output
@@ -136,11 +140,9 @@
       - An error-frame result names columns with one or two set entries only.
       - Each decode runs two matching passes, and the first also traces the
         matched edges, so a decode takes more than twice as long.
-      - The option is not supported for the inner decoder of
-        ``sliding_window`` or for the window decoders of a decoding task
-        graph. Those decoders are built without ``O``, so they are rejected at
-        construction, and a window boundary can cut a correlated column so
-        that it can no longer be split.
+      - The inner decoder of ``sliding_window`` and the window decoders of a
+        decoding task graph are built without ``O`` and without the two lists
+        described below, so the option is rejected at construction there.
 
       When a column has more than one valid split, the one whose edges are
       most probable on their own is taken: each edge has the combined
@@ -155,6 +157,22 @@
       circuit. Stim decomposes each error within its own noise channel, which a
       matrix cannot express, and it also splits some two-detector errors into
       two boundary edges, which this decoder keeps as one edge.
+
+      A decoder that works on a slice of the model, such as one window of a
+      longer experiment, names the columns of its ``H`` that are not whole
+      error mechanisms. Both lists hold column indices, are read only with
+      ``enable_correlations``, and require an error-frame result.
+
+      - ``truncated_columns``: columns that the slice has cut, so that some
+        of their detectors are missing. Such a column still carries the
+        observables of the whole mechanism, which the detectors that are left
+        cannot reproduce, so its split is not checked against the observables.
+        An edge that only truncated columns provide can be part of a truncated
+        column's split, but not of a whole column's.
+      - ``virtual_columns``: columns with one or two set entries that do not
+        stand for an error, such as the unknown state a window starts from.
+        They remain edges of the matching graph, but no split uses them and
+        they add nothing to an edge's probability.
 
       .. tab:: Python
 

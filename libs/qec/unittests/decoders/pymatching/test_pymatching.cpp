@@ -996,3 +996,212 @@ TEST(PyMatchingDecoder, CorrelationsRequireObservables) {
       (void)get_pymatching(make_inputs(2, 0, graphlike_H, {}, {0.1, 0.1, 0.1}),
                            cudaq::qec::decode_result_type::errors, false));
 }
+
+// -----------------------------------------------------------------------------
+// Correlated matching on a window's model
+//
+// A windowed decoder hands its inner decoder a slice of the model. Two kinds
+// of column in that slice are not whole fault mechanisms, and the window names
+// them: truncated_columns, which a window boundary has cut, and
+// virtual_columns, which stand for something other than a fault.
+// -----------------------------------------------------------------------------
+namespace {
+
+// Parameters naming a window's truncated and virtual columns.
+cudaqx::heterogeneous_map
+window_columns(const std::vector<std::size_t> &truncated,
+               const std::vector<std::size_t> &virtual_columns) {
+  cudaqx::heterogeneous_map params;
+  if (!truncated.empty())
+    params.insert("truncated_columns", truncated);
+  if (!virtual_columns.empty())
+    params.insert("virtual_columns", virtual_columns);
+  return params;
+}
+
+} // namespace
+
+// A virtual column is in the graph like any other, but it is not a fault, so a
+// split may not use it and it adds nothing to an edge's probability.
+//
+//   c0  D0-D1        p = 0.01
+//   c1  D1-D2        p = 0.01
+//   c2  D2-boundary  p = 0.01
+//   c3  D0-boundary  p = 0.001
+//   c4  D0 D1 D2     p = 0.1
+//   c5  D0-boundary  p = 0.4    virtual
+//
+// c4 splits into {D0-D1, D2-boundary} (1e-4) or {D0-boundary, D1-D2}. The
+// second is 1e-5 on the fault columns alone and 4e-3 if c5 counted. With c5
+// excluded the first is taken, D0-D1 and D2-boundary carry c4's probability
+// (weight 2.11 each) and explain all three detectors; had c5 counted, the
+// D0 boundary edge and D1-D2 would.
+TEST(PyMatchingDecoder, CorrelatedSplitIgnoresVirtualColumns) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 0, 1, 1, 1,
+                                      1, 1, 0, 0, 1, 0,
+                                      0, 1, 1, 0, 1, 0};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 0, 0, 0, 0};
+  const auto inputs =
+      make_inputs(3, 1, H_vec, O_vec, {0.01, 0.01, 0.01, 0.001, 0.1, 0.4});
+
+  auto decoder = get_pymatching(inputs, decode_result_type::errors, true,
+                                window_columns({}, {5}));
+  const auto result = decoder->decode({1.0, 1.0, 1.0});
+  ASSERT_TRUE(result.converged);
+  EXPECT_EQ(result.result, (float_vec{1.0, 0.0, 1.0, 0.0, 0.0, 0.0}));
+
+  // Unmarked, c5 is taken for a fault and the other split wins.
+  auto unmarked = get_pymatching(inputs, decode_result_type::errors, true);
+  EXPECT_EQ(unmarked->decode({1.0, 1.0, 1.0}).result,
+            (float_vec{0.0, 1.0, 0.0, 1.0, 0.0, 0.0}));
+
+  // The virtual column is still an edge the matching can use.
+  EXPECT_EQ(decoder->decode({1.0, 0.0, 0.0}).result,
+            (float_vec{0.0, 0.0, 0.0, 1.0, 0.0, 0.0}));
+}
+
+// A truncated column keeps the whole mechanism's observables but has lost the
+// parts outside the window, so its split cannot reproduce them and is not
+// asked to.
+//
+//   c0  D0-D1        p = 0.01
+//   c1  D2-boundary  p = 0.15
+//   c2  D0 D1 D2     p = 0.1    flips L0; cut by the window
+TEST(PyMatchingDecoder, CorrelatedSplitOfTruncatedColumnSkipsObservables) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1,
+                                      1, 0, 1,
+                                      0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 1};
+  const auto inputs = make_inputs(3, 1, H_vec, O_vec, {0.01, 0.15, 0.1});
+
+  // As a whole column it has no split that flips L0.
+  EXPECT_NE(correlated_rejection(inputs).find("cannot be split"),
+            std::string::npos);
+
+  auto decoder = get_pymatching(inputs, decode_result_type::errors, true,
+                                window_columns({2}, {}));
+  const auto result = decoder->decode({1.0, 1.0, 1.0});
+  ASSERT_TRUE(result.converged);
+  EXPECT_EQ(result.result, (float_vec{1.0, 1.0, 0.0}));
+}
+
+// An edge that only a truncated column provides has unknown observables. A
+// truncated column may be split onto it; a whole column, whose split must
+// reproduce its observables, may not.
+//
+//   c0  D0-D1        p = 0.01
+//   c1  D2-boundary  p = 0.15   cut by the window
+//   c2  D0 D1 D2     p = 0.1
+TEST(PyMatchingDecoder, TruncatedEdgeServesOnlyTruncatedSplits) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1,
+                                      1, 0, 1,
+                                      0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 0};
+  const auto inputs = make_inputs(3, 1, H_vec, O_vec, {0.01, 0.15, 0.1});
+
+  EXPECT_NE(correlated_rejection(inputs, window_columns({1}, {}))
+                .find("cannot be split"),
+            std::string::npos);
+  EXPECT_NO_THROW((void)get_pymatching(inputs, decode_result_type::errors, true,
+                                       window_columns({1, 2}, {})));
+}
+
+TEST(PyMatchingDecoder, WindowColumnParametersAreValidated) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1,
+                                      1, 0, 1,
+                                      0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 0};
+  const auto inputs = make_inputs(3, 1, H_vec, O_vec, {0.01, 0.15, 0.1});
+
+  // A column index must name a column.
+  EXPECT_NE(correlated_rejection(inputs, window_columns({3}, {}))
+                .find("truncated_columns"),
+            std::string::npos);
+  EXPECT_NE(correlated_rejection(inputs, window_columns({}, {7}))
+                .find("virtual_columns"),
+            std::string::npos);
+  // A column cannot be both.
+  EXPECT_NE(correlated_rejection(inputs, window_columns({1}, {1})).find("both"),
+            std::string::npos);
+  // A virtual column is a single edge, not something to split.
+  EXPECT_NE(correlated_rejection(inputs, window_columns({}, {2}))
+                .find("virtual_columns"),
+            std::string::npos);
+  // The value must be a list of indices.
+  cudaqx::heterogeneous_map not_a_list;
+  not_a_list.insert("truncated_columns", std::string("2"));
+  EXPECT_NE(correlated_rejection(inputs, not_a_list).find("truncated_columns"),
+            std::string::npos);
+  // Indices arrive as doubles from Python and YAML.
+  cudaqx::heterogeneous_map as_doubles;
+  as_doubles.insert("truncated_columns", std::vector<double>{2.0});
+  EXPECT_NO_THROW((void)get_pymatching(inputs, decode_result_type::errors, true,
+                                       as_doubles));
+  cudaqx::heterogeneous_map fractional;
+  fractional.insert("truncated_columns", std::vector<double>{1.5});
+  EXPECT_NE(correlated_rejection(inputs, fractional).find("truncated_columns"),
+            std::string::npos);
+
+  // A truncated column's observables are not its own, so an observable
+  // result built on them would be wrong.
+  try {
+    (void)get_pymatching(inputs, decode_result_type::observables, true,
+                         window_columns({2}, {}));
+    ADD_FAILURE() << "observable output with truncated columns was accepted";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("error output"), std::string::npos);
+  }
+
+  // Without correlations there is nothing to split and the lists are ignored,
+  // so a window can pass them to any decoder.
+  const std::vector<uint8_t> graphlike_H = {1, 1, 0, 1, 0, 1};
+  EXPECT_NO_THROW((void)get_pymatching(
+      make_inputs(2, 0, graphlike_H, {}, {0.1, 0.1, 0.1}),
+      decode_result_type::errors, false, window_columns({0}, {2})));
+}
+
+// A single decoder buffers a streamed shot and decodes it once, when its last
+// measurements arrive, so correlated matching needs nothing extra to stream.
+// correlated_model() with one measurement per detector, fed in two rounds.
+TEST(PyMatchingDecoder, CorrelatedDecoderDecodesStreamedShot) {
+  using cudaq::qec::decode_result_type;
+  using cudaq::qec::sparse_binary_matrix;
+
+  const auto model = correlated_model();
+  cudaqx::tensor<uint8_t> D({4, 4});
+  for (std::size_t i = 0; i < 4; ++i)
+    D.at({i, i}) = 1;
+  const cudaq::qec::decoder_init inputs(
+      model.detector_error_matrix(), model.observable_flips_matrix(),
+      model.error_rates(), sparse_binary_matrix(D));
+
+  auto decoder = get_pymatching(inputs, decode_result_type::observables, true);
+  // Twice, to show the second shot starts from restored weights.
+  for (int shot = 0; shot < 2; ++shot) {
+    EXPECT_FALSE(decoder->enqueue_syndrome(std::vector<uint8_t>{1, 1}));
+    EXPECT_TRUE(decoder->enqueue_syndrome(std::vector<uint8_t>{1, 1}));
+    EXPECT_EQ(decoder->get_obs_corrections()[0], 0);
+    decoder->clear_corrections();
+  }
+
+  // Without the D2-D3 match nothing is reweighted and L0 is corrected.
+  EXPECT_FALSE(decoder->enqueue_syndrome(std::vector<uint8_t>{1, 1}));
+  EXPECT_TRUE(decoder->enqueue_syndrome(std::vector<uint8_t>{0, 0}));
+  EXPECT_EQ(decoder->get_obs_corrections()[0], 1);
+}
