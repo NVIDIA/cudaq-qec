@@ -159,13 +159,22 @@ memory_experiment sample_memory(std::size_t distance, std::size_t rounds,
   return out;
 } // end - sample_memory()
 
+// Pymatching's parameters, for every decoder here. The Stim model has many
+// duplicate columns on an edge, which the chunker merges as independent when
+// it builds the layouts' chunks. `independent` weighs the unmerged model the
+// same way, so the layouts, the sliding_window decoder and monolithic
+// matching decode one model; `smallest_weight` would keep one column's prior
+// of each edge where the columns are not merged.
+cudaqx::heterogeneous_map pymatching_params() {
+  return {{"merge_strategy", std::string("independent")}};
+}
+
 // Monolithic pymatching's logical error rate on the whole model.
 double monolithic_error_rate(const memory_experiment &e) {
   auto dec =
       decoder::get("pymatching", decoder_init(e.H, e.O, e.priors),
                    decoder_output_request(decode_result_type::observables),
-                   cudaqx::heterogeneous_map{
-                       {"merge_strategy", std::string("smallest_weight")}});
+                   pymatching_params());
   std::size_t errors = 0;
   std::vector<cudaq::qec::float_t> syndrome(e.detector_to_measurements.size(),
                                             0);
@@ -197,13 +206,6 @@ double graph_error_rate(decoding_task_graph &graph,
   return static_cast<double>(errors) /
          static_cast<double>(e.measurements.size());
 } // end - graph_error_rate()
-
-// Pymatching's parameters for a window. A window decodes to errors, whose
-// columns the default `disallow` strategy rejects when two share a detector
-// pair; keep the lighter of such edges.
-cudaqx::heterogeneous_map pymatching_params() {
-  return {{"merge_strategy", std::string("smallest_weight")}};
-}
 
 // The parallel_window pattern with its default zones: commit d, buffer d
 // and gap 3d rounds.
@@ -281,7 +283,102 @@ std::unique_ptr<decoding_task_graph> guard_window(const memory_experiment &e,
   return sliding_layer(e, w, /*forward=*/false);
 } // end - guard_window()
 
+// Each shot's observable flip as the sliding_window decoder predicts it: a
+// window of @p c + @p b detector layers stepping @p c, on the whole model
+// with its columns sorted by round. A memory experiment's first and last
+// detector layers hold half a round's detectors.
+std::vector<std::uint8_t> decoder_flips(const memory_experiment &e,
+                                        std::size_t distance, std::size_t c,
+                                        std::size_t b) {
+  const auto m = static_cast<std::uint32_t>(distance * distance - 1);
+  const auto h_csc = e.H.to_nested_csc();
+  const auto o_csc = e.O.to_nested_csc();
+  const auto order = get_sorted_pcm_column_indices(h_csc, m, m / 2);
+  std::vector<std::vector<std::uint32_t>> h_sorted;
+  std::vector<std::vector<std::uint32_t>> o_sorted;
+  std::vector<double> priors;
+  std::vector<std::uint8_t> flips;
+  std::vector<cudaq::qec::float_t> syndrome(e.detector_to_measurements.size(),
+                                            0);
+  for (const auto col : order) {
+    h_sorted.push_back(h_csc[col]);
+    o_sorted.push_back(o_csc[col]);
+    priors.push_back(e.priors[col]);
+  }
+  const auto columns = static_cast<std::uint32_t>(order.size());
+  auto dec =
+      decoder::get("sliding_window",
+                   decoder_init(sparse_binary_matrix::from_nested_csc(
+                                    e.H.num_rows(), columns, h_sorted),
+                                sparse_binary_matrix::from_nested_csc(
+                                    e.O.num_rows(), columns, o_sorted),
+                                priors),
+                   decoder_output_request(decode_result_type::observables),
+                   cudaqx::heterogeneous_map{
+                       {"window_size", c + b},
+                       {"step_size", c},
+                       {"num_syndromes_per_round", std::size_t{m}},
+                       {"num_boundary_syndromes", std::size_t{m / 2}},
+                       {"inner_decoder_name", std::string("pymatching")},
+                       {"inner_decoder_params", pymatching_params()}});
+  for (std::size_t s = 0; s < e.measurements.size(); ++s) {
+    for (std::size_t d = 0; d < syndrome.size(); ++d) {
+      std::uint8_t parity = 0;
+      for (const auto rec : e.detector_to_measurements[d])
+        parity ^= e.measurements[s][rec];
+      syndrome[d] = parity;
+    }
+    flips.push_back(dec->decode(syndrome).result.at(0) > 0.5 ? 1 : 0);
+  }
+  return flips;
+} // end - decoder_flips()
+
+// Each shot's observable flip as a graph predicts it.
+std::vector<std::uint8_t> graph_flips(decoding_task_graph &graph,
+                                      const memory_experiment &e) {
+  std::vector<std::uint8_t> flips;
+  for (std::size_t s = 0; s < e.measurements.size(); ++s) {
+    measurement_results m;
+    m.bits = e.measurements[s];
+    flips.push_back(graph.run(m).bits.at(0));
+  }
+  return flips;
+}
+
 } // namespace
+
+// The sliding_window decoder and the sequential layout are the same method:
+// the decoder's default straddle flags are a closed input receiving the
+// previous window's forward corrections and an open output. Both predict
+// the same observable flip on every shot, for a window of d rounds stepping
+// one and of 2d rounds stepping d.
+TEST(WindowAccuracy, SequentialLayoutDecodesAsTheSlidingWindowDecoder) {
+  constexpr double noise = 0.004; // as the gate above
+  constexpr std::size_t shots = 4000;
+  for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
+    for (const std::size_t c : {std::size_t{1}, d}) {
+      const std::size_t b = c == 1 ? d - 1 : d;
+      // The decoder's windows must tile its detector layers, one more than
+      // the rounds: (layers - window) is a multiple of the step.
+      std::size_t rounds = 6 * d;
+      std::size_t differ = 0;
+      while ((rounds + 1 - c - b) % c != 0)
+        --rounds;
+      SCOPED_TRACE("d " + std::to_string(d) + ", commit " + std::to_string(c) +
+                   ", buffer " + std::to_string(b) + ", " +
+                   std::to_string(rounds) + " rounds");
+      const auto e = sample_memory(d, rounds, noise, shots);
+      const auto from_decoder = decoder_flips(e, d, c, b);
+      const auto from_layout =
+          graph_flips(*sequential_window(e, static_cast<std::int64_t>(c),
+                                         static_cast<std::int64_t>(b)),
+                      e);
+      for (std::size_t s = 0; s < shots; ++s)
+        differ += from_decoder[s] != from_layout[s];
+      EXPECT_EQ(differ, 0u) << "shots the two decode differently";
+    } // end - for(c)
+  } // end - for(d)
+} // end - TEST(SequentialLayoutDecodesAsTheSlidingWindowDecoder)
 
 // Each layout, with buffers of d rounds, decodes circuit-level memory shots
 // of six window periods within a tolerance of monolithic matching. Windows
@@ -290,9 +387,9 @@ std::unique_ptr<decoding_task_graph> guard_window(const memory_experiment &e,
 TEST(WindowAccuracy, CircuitLevelLayoutsMatchMonolithicMatching) {
   constexpr double noise = 0.004; // below threshold, so rates fall with d
   constexpr std::size_t shots = 4000;
-  // 40 shots in 4000: well above the layouts' measured gap to monolithic
-  // (under 0.005 at d = 3 and 5), well below a starved window's.
-  constexpr double tolerance = 0.01;
+  // 12 shots in 4000: four times the layouts' largest measured gap to
+  // monolithic (0.00075, at d = 5), well below a starved window's.
+  constexpr double tolerance = 0.003;
   for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
     const std::size_t rounds = 6 * d;
     const auto c = static_cast<std::int64_t>(d);
