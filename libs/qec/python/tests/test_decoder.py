@@ -1230,5 +1230,78 @@ def test_get_decoder_stim_dem_without_observables_returns_errors():
     assert list(result.result) == [1.0]
 
 
+# Correlated matching. Column 4 fires all four detectors, so it is one
+# correlated mechanism that the decoder splits into the D0-D1 and D2-D3 edges.
+# With every detector firing, D0 and D1 are cheaper through their two boundary
+# edges (which flip L0) than through the direct edge, unless matching D2-D3
+# has made the direct edge likely. See the C++ test
+# PyMatchingDecoder.CorrelationsChangeObservablePrediction for the weights.
+_CORRELATED_H = np.array(
+    [[1, 1, 0, 0, 1], [1, 0, 1, 0, 1], [0, 0, 0, 1, 1], [0, 0, 0, 1, 1]],
+    dtype=np.uint8)
+_CORRELATED_O = np.array([[0, 1, 0, 0, 0]], dtype=np.uint8)
+_CORRELATED_RATES = np.array([0.001, 0.3, 0.3, 0.15, 0.1])
+_CORRELATED_DEM = ("error(0.001) D0 D1\n"
+                   "error(0.3) D0 L0\n"
+                   "error(0.3) D1\n"
+                   "error(0.15) D2 D3\n"
+                   "error(0.1) D0 D1 D2 D3\n")
+
+
+def test_pymatching_correlations_change_prediction():
+    syndrome = np.ones(4, dtype=np.uint8)
+
+    correlated = qec.get_decoder("pymatching",
+                                 _CORRELATED_H,
+                                 O=_CORRELATED_O,
+                                 error_rate_vec=_CORRELATED_RATES,
+                                 output="observables",
+                                 enable_correlations=True)
+    result = correlated.decode(syndrome)
+    assert result.converged is True
+    np.testing.assert_array_equal(result.result, [0.0])
+
+    # The same model with column 4 already split into two columns has the same
+    # edge weights but no longer says that the two halves fire together.
+    split_H = np.array([[1, 1, 0, 0, 1, 0], [1, 0, 1, 0, 1, 0],
+                        [0, 0, 0, 1, 0, 1], [0, 0, 0, 1, 0, 1]],
+                       dtype=np.uint8)
+    uncorrelated = qec.get_decoder("pymatching",
+                                   split_H,
+                                   O=np.array([[0, 1, 0, 0, 0, 0]],
+                                              dtype=np.uint8),
+                                   error_rate_vec=np.append(
+                                       _CORRELATED_RATES, 0.1),
+                                   output="observables")
+    np.testing.assert_array_equal(uncorrelated.decode(syndrome).result, [1.0])
+
+
+def test_pymatching_correlations_from_stim_dem_text():
+    decoder = qec.get_decoder("pymatching",
+                              _CORRELATED_DEM,
+                              output="observables",
+                              enable_correlations=True)
+    result = decoder.decode(np.ones(4, dtype=np.uint8))
+    assert result.converged is True
+    np.testing.assert_array_equal(result.result, [0.0])
+
+
+def test_pymatching_correlations_reject_invalid_input():
+    # A column wider than two detectors is only accepted with the option on.
+    with pytest.raises(RuntimeError):
+        qec.get_decoder("pymatching",
+                        _CORRELATED_H,
+                        O=_CORRELATED_O,
+                        error_rate_vec=_CORRELATED_RATES,
+                        output="observables")
+    # Correlations are derived from the error rates.
+    with pytest.raises(ValueError, match="error_rate_vec"):
+        qec.get_decoder("pymatching",
+                        _CORRELATED_H,
+                        O=_CORRELATED_O,
+                        output="observables",
+                        enable_correlations=True)
+
+
 if __name__ == "__main__":
     pytest.main()
