@@ -27,6 +27,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 namespace cudaq::qec {
 
@@ -35,10 +36,18 @@ namespace {
 constexpr std::size_t no_event = std::numeric_limits<std::size_t>::max();
 constexpr std::int64_t no_index = std::numeric_limits<std::int64_t>::min();
 
-// Hand-offs between the dispatcher and workers usually complete within a few
-// microseconds, far less than a park and wake. Spin that long first while a
-// session has records in flight; idle sessions park at once.
-constexpr std::size_t kHandoffSpinPauseIters = 4096;
+// How long an idle worker, or a dispatcher with records in flight, spins
+// before it parks. While rounds stream in, hand-offs between the dispatcher
+// and the workers come every few microseconds; 40 us bridges those gaps with
+// margin, and an idle pool still parks within a fraction of one large
+// window's decode.
+constexpr std::chrono::microseconds handoff_spin_time{40};
+
+// Idle workers that may spin at once; the rest park until woken. The gate
+// sends one spinner per change, so more keep cores busy for little; four
+// covers bursts of a few events without a wake, and a pool of up to five
+// executors never parks.
+constexpr std::size_t max_idle_spinners = 4;
 
 // Cap on record_bytes. A windowed graph's ingest chunk is one first-layer
 // period, 3d rounds of about d^2 measurements: 8 KB at d = 11, 126 KB at
@@ -393,6 +402,46 @@ struct decoding_task_graph::impl::record_scheduler {
   struct feedback_flush;
   // Index and topological node order put a producer before its consumer.
   using feedback_join = std::tuple<std::int64_t, std::size_t, std::size_t>;
+
+  // The runtime lock. Releasing it sends the change a worker owes and the
+  // wakes notify_workers() queued under it, so a woken worker never blocks on
+  // its waker's lock. A wait on a condition variable releases it without
+  // them: settle them first.
+  class runtime_lock : public std::unique_lock<std::mutex> {
+  public:
+    runtime_lock() = default;
+    explicit runtime_lock(record_scheduler &owner)
+        : std::unique_lock<std::mutex>(owner.mutex, std::defer_lock),
+          owner_(&owner) {
+      if (owner.has_waiting_workers)
+        lock();
+    }
+    runtime_lock(runtime_lock &&other) noexcept
+        : std::unique_lock<std::mutex>(std::move(other)),
+          owner_(std::exchange(other.owner_, nullptr)) {}
+    runtime_lock &operator=(runtime_lock &&other) noexcept {
+      if (this != &other) {
+        unlock();
+        std::unique_lock<std::mutex>::operator=(std::move(other));
+        owner_ = std::exchange(other.owner_, nullptr);
+      }
+      return *this;
+    }
+    ~runtime_lock() { unlock(); }
+
+    // Release the lock, then send the wakes queued under it.
+    void unlock() {
+      if (!owns_lock())
+        return;
+      owner_->settle_owed_change_locked();
+      const auto wakes = owner_->take_wakes_locked();
+      std::unique_lock<std::mutex>::unlock();
+      owner_->send_wakes(wakes);
+    }
+
+  private:
+    record_scheduler *owner_ = nullptr;
+  };
 
   record_scheduler(impl &owner, std::size_t context_count,
                    std::size_t event_capacity)
@@ -893,6 +942,7 @@ struct decoding_task_graph::impl::record_scheduler {
     std::fill(wire_last.begin(), wire_last.end(), no_index);
     std::fill(node_deliveries_seen.begin(), node_deliveries_seen.end(), 0);
     stop = false;
+    idle_gate.clear_interrupt();
     error = nullptr;
   }
 
@@ -904,6 +954,7 @@ struct decoding_task_graph::impl::record_scheduler {
     next_record = 0;
     session_done = false;
     stop = false;
+    idle_gate.clear_interrupt();
     error = nullptr;
   }
 
@@ -1001,6 +1052,11 @@ struct decoding_task_graph::impl::record_scheduler {
 
   void set_continuation(context &c, std::size_t id, graph_event event) {
     auto lock = lock_runtime();
+    set_continuation_locked(c, id, event);
+  }
+
+  // set_continuation() under the caller's lock.
+  void set_continuation_locked(context &c, std::size_t id, graph_event event) {
     if (stop || id >= c.slots.size() || !c.slots[id].occupied)
       return;
     if (c.slots[id].has_continuation) {
@@ -1045,7 +1101,7 @@ struct decoding_task_graph::impl::record_scheduler {
   void snapshot_node(context &c, std::size_t si) {
     // Copies of a pooled or indexed node may publish into one record at
     // once, as may a staged node's.
-    std::unique_lock<std::mutex> lock;
+    runtime_lock lock;
     if (staged(si) || pooled(si) || indexed(si))
       lock = lock_runtime();
     snapshot_node_locked(c, si, *owner.streaming_nodes[si].capability, 0);
@@ -1105,32 +1161,37 @@ struct decoding_task_graph::impl::record_scheduler {
   // A fire leaves a publication current; publish it and each further one
   // the node makes current. Only the first may carry the fire's own index.
   // Without @p completes, a record-ordered node's publications send no
-  // completion. Workers are woken once, for all of them.
-  bool publish_all(context &c, std::size_t parent, std::size_t root,
-                   std::size_t producer,
-                   streaming_task_graph_node *capability = nullptr,
-                   std::int64_t index = no_index, bool completes = true) {
+  // completion. Returns the last publication's lock, still held.
+  runtime_lock publish_all(context &c, std::size_t parent, std::size_t root,
+                           std::size_t producer,
+                           streaming_task_graph_node *capability = nullptr,
+                           std::int64_t index = no_index,
+                           bool completes = true) {
+    runtime_lock held;
+    bool repeat = false;
     if (!capability)
       capability = owner.streaming_nodes[producer].capability;
-    bool repeat = false;
     do {
-      publish_streaming(c, parent, root, producer, capability,
+      publish_streaming(held, c, parent, root, producer, capability,
                         repeat ? no_index : index, repeat, completes);
       repeat = true;
     } while (capability->publish_next());
+    // An indexed fire's one completion follows under the same lock.
     const auto node_idx = owner.streaming_nodes[producer].node_index;
     const auto &completions = owner.completion_wires_from[node_idx];
-    if (indexed(producer) && index != no_index && !completions.empty())
-      publish_wires(c, parent, root, completions, index);
-    else
+    if (indexed(producer) && index != no_index && !completions.empty()) {
+      publish_wires_locked(c, parent, root, completions, index);
       notify_workers();
-    return true;
-  }
+    }
+    return held;
+  } // end - publish_all()
 
   // One publication, in one critical section: its capture, its closure and
-  // convergence, its outputs' copies and its deliveries. Wakes no worker.
-  void publish_streaming(context &c, std::size_t parent, std::size_t root,
-                         std::size_t producer,
+  // convergence, its outputs' copies and its deliveries, and the change that
+  // sends an idle worker to them. Takes the runtime lock into @p held unless
+  // it already holds it, and leaves it held.
+  void publish_streaming(runtime_lock &held, context &c, std::size_t parent,
+                         std::size_t root, std::size_t producer,
                          const streaming_task_graph_node *capability = nullptr,
                          std::int64_t index = no_index, bool repeat = false,
                          bool completes = true) {
@@ -1140,7 +1201,7 @@ struct decoding_task_graph::impl::record_scheduler {
     const auto &wires = owner.streaming_wires_from[node_idx];
     const auto &completions = owner.completion_wires_from[node_idx];
     const auto anchor = owner.feedback_anchor[producer];
-    auto lock = lock_runtime();
+    hold(held);
     // Captured in the record holding the operation it follows from, as a
     // synchronous graph would.
     const auto &event = c.slots[parent].event;
@@ -1200,16 +1261,19 @@ struct decoding_task_graph::impl::record_scheduler {
         if (!indexed(owner.streaming_by_node[wire.to_node]))
           publish_wire_locked(c, parent, root, wire, no_index, nullptr);
     }
+    notify_workers();
   } // end - publish_streaming()
 
-  void publish_wires(context &c, std::size_t parent, std::size_t root,
-                     const std::vector<compiled_wire> &wires,
-                     std::int64_t index = no_index) {
+  // Returns the lock it took, still held; none when there are no wires.
+  runtime_lock publish_wires(context &c, std::size_t parent, std::size_t root,
+                             const std::vector<compiled_wire> &wires,
+                             std::int64_t index = no_index) {
     if (wires.empty())
-      return;
+      return runtime_lock();
     auto lock = lock_runtime();
     publish_wires_locked(c, parent, root, wires, index);
     notify_workers();
+    return lock;
   }
 
   void publish_wires_locked(context &c, std::size_t parent, std::size_t root,
@@ -1323,7 +1387,9 @@ struct decoding_task_graph::impl::record_scheduler {
   // File one delivery under the consumer instance it addresses. The entry is
   // complete once every input is present or known to be absent; the fire it
   // queues belongs to the record whose delivery completed it.
-  void deliver_indexed(context &c, std::size_t id, const graph_event &event) {
+  // Files the delivery under the runtime lock and returns that lock, held.
+  runtime_lock deliver_indexed(context &c, std::size_t id,
+                               const graph_event &event) {
     const auto si = event.node;
     const auto &node = owner.streaming_nodes[si];
     if (event.index == no_index)
@@ -1338,7 +1404,7 @@ struct decoding_task_graph::impl::record_scheduler {
     const auto *value = delivered_value(event, buffer);
     auto lock = lock_runtime();
     if (k < 0 || is_dropped(si, k))
-      return; // instances are numbered from 0, and a dropped one stays so
+      return lock; // instances are numbered from 0, and a dropped one stays so
     auto &table = joins[si];
     std::size_t index = find_join_locked(si, k);
     const bool fresh = index == table.size();
@@ -1380,7 +1446,7 @@ struct decoding_task_graph::impl::record_scheduler {
         if (absent && join_required[si][i]) {
           release_join_locked(si, *entry);
           drop_instance_locked(c, id, si, k, event.root);
-          return; // an instance without a required input does not exist
+          return lock; // an instance without a required input does not exist
         }
         entry->state[i] = absent ? join_entry::absent : join_entry::missing;
         entry->pending += !absent;
@@ -1403,7 +1469,7 @@ struct decoding_task_graph::impl::record_scheduler {
             " input " + std::to_string(slot) + " of instance " +
             std::to_string(k) + " was delivered after it was known absent");
       if (!fresh || entry->pending != 0)
-        return;
+        return lock;
     } else {
       --entry->pending;
     }
@@ -1418,7 +1484,7 @@ struct decoding_task_graph::impl::record_scheduler {
       if (join_required[si][slot]) {
         release_join_locked(si, *entry);
         drop_instance_locked(c, id, si, k, event.root);
-        return;
+        return lock;
       }
     }
     if (entry->pending != 0) {
@@ -1428,11 +1494,12 @@ struct decoding_task_graph::impl::record_scheduler {
         if (group.resolving)
           push_feedback_join_locked(group, {k, si, index});
       }
-      return;
+      return lock;
     }
     queue_indexed_fire_locked(c, fire_parent(c, id), si, index, event.root);
     notify_workers();
-  }
+    return lock;
+  } // end - deliver_indexed()
 
   bool is_dropped(std::size_t si, std::int64_t k) const {
     return dropped[si].contains(k);
@@ -1595,8 +1662,12 @@ struct decoding_task_graph::impl::record_scheduler {
   // included, it needs none and ingest goes on while it decodes, as long as
   // the record's fires without a parent, each with the slots it holds until
   // its deliveries drain, fit in half the event store, and none of its
-  // deliveries can reach a node that joins by record. A feedback cycle
-  // keeps its fires attached so each lap drains before the record advances.
+  // deliveries can reach a node that joins by record. A cycle of several
+  // nodes keeps its fires attached so each lap drains before the record
+  // advances. A node that feeds only itself, as a sliding window does,
+  // detaches like any other: each lap's fire then holds its own
+  // reservation, and one that cannot detach waits for the outermost fire's
+  // slot (see queue_indexed_fire_locked()), so laps never nest.
   std::size_t fire_parent(const context &c, std::size_t id) const {
     const auto si = c.slots[id].event.node;
     const bool one_chunk = owner.record_bytes != 0 &&
@@ -1606,9 +1677,12 @@ struct decoding_task_graph::impl::record_scheduler {
     const bool room = c.detached_slots <= budget &&
                       fire_slots[si] <= budget - c.detached_slots &&
                       fire_slots[si] <= available_fire_slots(c);
+    const auto anchor = owner.feedback_anchor[si];
+    const bool self_loop =
+        anchor != no_event && owner.feedback_groups[anchor].members.size() == 1;
     const bool detach = c.kind == phase::enqueue && one_chunk && room &&
                         !reaches_ordered[si] &&
-                        owner.feedback_anchor[si] == no_event;
+                        (anchor == no_event || self_loop);
     return detach ? no_event : id;
   } // end - fire_parent()
 
@@ -1855,8 +1929,10 @@ struct decoding_task_graph::impl::record_scheduler {
 
   // Run instance k on the replica claimed at dispatch, with the entry's
   // inputs, then free the entry.
-  bool execute_indexed_fire(context &c, std::size_t id,
-                            const graph_event &event) {
+  // Returns its publication's lock, still held, so the worker finishes the
+  // event under it; @p fired says whether the copy fired.
+  runtime_lock execute_indexed_fire(context &c, std::size_t id,
+                                    const graph_event &event, bool &fired) {
     const auto si = event.node;
     const auto &node = owner.streaming_nodes[si];
     const auto replica = c.slots[id].pool_slot;
@@ -1869,24 +1945,25 @@ struct decoding_task_graph::impl::record_scheduler {
     capability->clear_corrections(); // its corrections become this delta
     // The entry is freed once: by finish_locked() when this returns, or by
     // fail() if the fire or its publication throws.
-    const bool fired = node.indexed[replica]->fire(event.index, inputs);
+    fired = node.indexed[replica]->fire(event.index, inputs);
     // A failure the node reported takes the path of a thrown one.
     if (const auto *failure = capability->fire_failure())
       throw std::runtime_error(*failure);
     if (fired)
-      (void)publish_all(c, id, event.root, si, capability, event.index);
-    else
-      publish_wires(c, id, event.root,
-                    owner.completion_wires_from[node.node_index], event.index);
-    return fired;
-  }
+      return publish_all(c, id, event.root, si, capability, event.index);
+    return publish_wires(c, id, event.root,
+                         owner.completion_wires_from[node.node_index],
+                         event.index);
+  } // end - execute_indexed_fire()
 
-  bool deliver_streaming_edge(context &c, std::size_t id,
-                              const graph_event &event) {
-    if (indexed(event.node)) {
-      deliver_indexed(c, id, event);
-      return false;
-    }
+  // Returns the lock its last scheduler step holds, if any, so the worker
+  // finishes the event under it; @p fired says whether the consumer fired.
+  runtime_lock deliver_streaming_edge(context &c, std::size_t id,
+                                      const graph_event &event, bool &fired) {
+    runtime_lock held;
+    fired = false;
+    if (indexed(event.node))
+      return deliver_indexed(c, id, event);
     const auto consumer =
         static_cast<std::size_t>(owner.streaming_nodes[event.node].node_index);
     const bool pool = pooled(event.node);
@@ -1913,13 +1990,13 @@ struct decoding_task_graph::impl::record_scheduler {
         unordered ? owner.streaming_wires_to_count[consumer] == 0
                   : seen + 1 == owner.streaming_wires_to_count[consumer];
     const auto *value = delivered_value(event, c.slots[id].buffer);
-    const bool fired =
+    fired =
         value && consumer_node->enqueue_edge_value(*value, event.wire.to_slot);
     if (fired)
-      (void)publish_all(c, id, event.root, event.node, consumer_node, no_index,
-                        completes);
+      held = publish_all(c, id, event.root, event.node, consumer_node, no_index,
+                         completes);
     if (unordered)
-      return fired;
+      return held;
     // An edge-fed node completes the window after its last delivery. A
     // pooled node counts per record; a record-ordered one counts across
     // records, as its producers may fire in different ones.
@@ -1928,43 +2005,50 @@ struct decoding_task_graph::impl::record_scheduler {
       if (pool)
         c.slots[id].releases_pool = true;
       if (!fired)
-        publish_wires(c, id, event.root, owner.completion_wires_from[consumer]);
+        held = publish_wires(c, id, event.root,
+                             owner.completion_wires_from[consumer]);
     }
-    return fired;
+    return held;
   } // end - deliver_streaming_edge()
 
   // ----- Event handlers ----------------------------------------------------
 
-  void execute(context &c, std::size_t id, const graph_event &event) {
+  // Run one event. Returns the runtime lock its last scheduler step still
+  // holds, if any: the worker finishes the event under it rather than
+  // locking again. Node compute never runs under it.
+  runtime_lock execute(context &c, std::size_t id, const graph_event &event) {
+    runtime_lock held;
+    bool fired = false;
     switch (event.kind) {
     case graph_event_kind::one_shot:
       execute_one_shot(c, event);
-      return;
+      return held;
     case graph_event_kind::streaming_raw:
-      execute_raw(c, id, event);
-      return;
+      return execute_raw(c, id, event);
     case graph_event_kind::streaming_edge:
       if (event.next_skipped != no_index) {
         execute_skipped_index(c, id, event);
-        return;
+        return held;
       }
-      if (deliver_streaming_edge(c, id, event))
+      held = deliver_streaming_edge(c, id, event, fired);
+      if (fired)
         c.fired.store(true, std::memory_order_relaxed);
-      return;
+      return held;
     case graph_event_kind::streaming_flush:
       execute_flush(c, id, event);
-      return;
+      return held;
     case graph_event_kind::streaming_flush_release:
       release_dependencies(c, owner.flush_dependents[event.node],
                            graph_event_kind::streaming_flush);
-      return;
+      return held;
     case graph_event_kind::streaming_indexed_fire:
-      if (execute_indexed_fire(c, id, event))
+      held = execute_indexed_fire(c, id, event, fired);
+      if (fired)
         c.fired.store(true, std::memory_order_relaxed);
-      return;
+      return held;
     }
     throw std::logic_error("decoding_task_graph: unexpected graph event");
-  }
+  } // end - execute()
 
   // Drain one skipped index before continuing the original value delivery.
   void execute_skipped_index(context &c, std::size_t id,
@@ -1996,14 +2080,19 @@ struct decoding_task_graph::impl::record_scheduler {
     release_dependencies(c, owner.dependents[node], graph_event_kind::one_shot);
   }
 
-  void execute_raw(context &c, std::size_t id, const graph_event &event) {
+  // Returns the lock its last publication or continuation still holds, if
+  // any. Each chunk's ingest runs with it released.
+  runtime_lock execute_raw(context &c, std::size_t id,
+                           const graph_event &event) {
     auto &node = *owner.streaming_nodes[event.node].capability;
     const auto node_index = owner.streaming_nodes[event.node].node_index;
     const bool no_deliveries = owner.streaming_wires_from[node_index].empty() &&
                                owner.completion_wires_from[node_index].empty();
     auto offset = event.offset;
     auto operation = event.operation;
+    runtime_lock held;
     while (true) {
+      held.unlock(); // the node ingests the chunk unlocked
       const auto end = c.operations > 1
                            ? c.operation_ends[operation - c.first_operation]
                            : c.len;
@@ -2021,11 +2110,12 @@ struct decoding_task_graph::impl::record_scheduler {
                                   : round_type::BULK;
       const bool fired = c.type ? node.enqueue(chunk, take, chunk_type)
                                 : node.enqueue_untagged(chunk, take);
-      if (fired)
-        c.fired.store(publish_all(c, id, event.root, event.node),
-                      std::memory_order_relaxed);
-      else if (chunk_type == round_type::FINAL && !staged(event.node))
+      if (fired) {
+        held = publish_all(c, id, event.root, event.node);
+        c.fired.store(true, std::memory_order_relaxed);
+      } else if (chunk_type == round_type::FINAL && !staged(event.node)) {
         snapshot_node(c, event.node); // a FINAL round may commit coverage
+      }
       if (next < c.len && take != 0) {
         // Recheck capacity after each chunk and let its causal deliveries
         // finish before another operation can reuse this context's publication
@@ -2034,7 +2124,7 @@ struct decoding_task_graph::impl::record_scheduler {
           ++operation;
         if (c.operations > 1 && (!fired || no_deliveries)) {
           if (stop.load(std::memory_order_acquire))
-            return;
+            return held;
           // No deliveries means no children can read this running event's
           // operation tag. Captured results remain owned by this context.
           offset = next;
@@ -2044,19 +2134,22 @@ struct decoding_task_graph::impl::record_scheduler {
         auto continuation = event;
         continuation.offset = next;
         continuation.operation = operation;
-        set_continuation(c, id, continuation);
+        hold(held);
+        set_continuation_locked(c, id, continuation);
       }
-      return;
-    }
-  }
+      return held;
+    } // end - while(true)
+  } // end - execute_raw()
 
   // Publish any data the node commits when its last input is known.
   void flush_node(context &c, std::size_t id, const graph_event &event) {
-    if (owner.streaming_nodes[event.node].capability->flush())
-      c.fired.store(publish_all(c, id, event.root, event.node),
-                    std::memory_order_relaxed);
-    else if (!pooled(event.node) && !indexed(event.node) && !staged(event.node))
+    if (owner.streaming_nodes[event.node].capability->flush()) {
+      publish_all(c, id, event.root, event.node).unlock();
+      c.fired.store(true, std::memory_order_relaxed);
+    } else if (!pooled(event.node) && !indexed(event.node) &&
+               !staged(event.node)) {
       snapshot_node(c, event.node); // a pooled copy holds only its last delta
+    }
   }
 
   // Drain the node or feedback group before running the node's callback.
@@ -2176,20 +2269,33 @@ struct decoding_task_graph::impl::record_scheduler {
     // The event this worker ran last, finished under the next lock it takes.
     context *done_context = nullptr;
     std::size_t done_id = no_event;
+    // Whether this worker holds the idle search gate.
+    bool searching = false;
+    // The lock the last event's final scheduler step still holds, if any.
+    runtime_lock carried;
+    // This thread's changes wait for its lock's release or its next pick.
+    const deferring_scope deferring(*this);
     try {
       detail_affinity::CudaDeviceGuard device_guard(cuda_device_id);
       while (true) {
         context *c = nullptr;
         std::size_t id = no_event;
         graph_event event;
+        // Whether this worker spun or parked before its pick.
+        bool after_idle = false;
         {
-          auto lock = lock_runtime();
+          auto lock = carried.owns_lock() ? std::move(carried) : lock_runtime();
           if (done_context) {
             finish_locked(*done_context, done_id);
             done_context = nullptr;
           }
           while (id == no_event) {
+            if (searching && (stop || until())) {
+              idle_gate.end_search();
+              searching = false;
+            }
             if (stop) {
+              owes_change = false; // the stop woke every worker
               if (running == 0)
                 return;
               wake.wait(lock);
@@ -2198,28 +2304,49 @@ struct decoding_task_graph::impl::record_scheduler {
             if (until())
               return;
             std::tie(c, id) = select_ready_locked();
+            if (searching) {
+              idle_gate.end_search();
+              searching = false;
+            }
             if (id == no_event) {
               if (!has_waiting_workers)
                 throw std::logic_error(
                     "decoding_task_graph: event queue stalled");
-              if (!spin_for_ready(lock))
-                wake.wait(lock);
+              owes_change = false; // nothing is left to run
+              if (!spin_for_ready(lock, searching)) {
+                ++parked;
+                send_wakes(take_wakes_locked());
+                park.wait(lock);
+                --parked;
+              }
+              // However the wait ended, this pick may hold a change's only
+              // wake: a publish while this worker spun queued none, even if
+              // it then ran out of time.
+              after_idle = true;
               continue;
             }
-          }
+          } // end - while(id == no_event)
           auto &selected = c->slots[id];
           selected.running = true;
           selected.queued = false;
           ++running;
           claim_locked(*c, selected);
           event = selected.event;
+          // Spinners skip changes a search covered, and a parked worker wakes
+          // only on demand: hand another runnable event to an idle worker.
+          // A finisher's own changes waited for this pick, which may have
+          // taken the only event they made runnable.
+          const bool owed = std::exchange(owes_change, false);
+          if (spin_while_active && (after_idle || owed) &&
+              any_runnable_locked())
+            send_change_locked();
         }
 
         active_context = c;
         active_id = id;
         {
           NVTX_RANGE_INDEXED(event_label(event), event.index);
-          execute(*c, id, event);
+          carried = execute(*c, id, event);
         }
         done_context = c;
         done_id = id;
@@ -2238,11 +2365,12 @@ struct decoding_task_graph::impl::record_scheduler {
     return executing > 1 ? executing - 1 : 1;
   }
 
-  std::unique_lock<std::mutex> lock_runtime() {
-    std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
-    if (has_waiting_workers)
-      lock.lock();
-    return lock;
+  runtime_lock lock_runtime() { return runtime_lock(*this); }
+
+  // Hold the runtime lock in @p held, taking it unless already held.
+  void hold(runtime_lock &held) {
+    if (!held.owns_lock())
+      held = lock_runtime();
   }
 
   // Only the async coordinator admits, activates and releases contexts, so it
@@ -2270,6 +2398,7 @@ struct decoding_task_graph::impl::record_scheduler {
 
   void request_stop_locked() {
     stop = true;
+    idle_gate.interrupt();
     notify_workers();
   }
 
@@ -2280,14 +2409,55 @@ struct decoding_task_graph::impl::record_scheduler {
 
   void end_session_locked() {
     session_done = true;
+    idle_gate.interrupt();
     notify_workers();
   }
 
+  // Publish a scheduler change; called under the runtime lock. In an
+  // asynchronous session a spinner searches it, or, when none spins, one
+  // parked worker wakes once the lock is released; a stop, a session's end or
+  // a synchronous run wakes every worker at once. A worker's own change waits
+  // until it releases the lock or, if it carries the lock to its next pick,
+  // until that pick (see execute_loop()), so an idle worker is not sent to
+  // search for an event the publisher takes itself.
   void notify_workers() {
     if (!has_waiting_workers)
       return;
-    ready_generation.fetch_add(1, std::memory_order_release);
-    wake.notify_all();
+    if (deferring_worker == this && spin_while_active && !stop &&
+        !session_done) {
+      owes_change = true;
+      return;
+    }
+    send_change_locked();
+  } // end - notify_workers()
+
+  // Send the change a worker owes, if any, before it releases the lock.
+  void settle_owed_change_locked() {
+    if (std::exchange(owes_change, false))
+      send_change_locked();
+  }
+
+  // notify_workers(), now.
+  void send_change_locked() {
+    idle_gate.publish();
+    if (stop || session_done || !spin_while_active) {
+      park.notify_all();
+      wake.notify_all();
+      return;
+    }
+    if (spinning == 0 && parked > wakes_due)
+      ++wakes_due;
+  } // end - send_change_locked()
+
+  // The parked-worker wakes queued so far, now owed by the caller.
+  std::size_t take_wakes_locked() {
+    return std::exchange(wakes_due, std::size_t{0});
+  }
+
+  // Wake @p wakes parked workers; best sent with the lock released.
+  void send_wakes(std::size_t wakes) {
+    for (; wakes != 0; --wakes)
+      park.notify_one();
   }
 
 private:
@@ -2468,23 +2638,29 @@ private:
         std::to_string(reach_storage_budget >> 20) + " MiB budget");
   } // end - add_reach_storage()
 
-  // Spin briefly for a scheduler change before parking. Returns true when one
-  // happened, so the caller re-selects instead of waiting.
-  bool spin_for_ready(std::unique_lock<std::mutex> &lock) {
-    if (!spin_while_active)
+  // Spin, unlocked, for a scheduler change this worker should search, before
+  // parking; past max_idle_spinners, park at once. Returns true when the
+  // caller should select again, with @p searching set when it took the gate;
+  // false when it should park.
+  bool spin_for_ready(runtime_lock &lock, bool &searching) {
+    if (!spin_while_active || spinning >= max_idle_spinners)
       return false;
-    const auto seen = ready_generation.load(std::memory_order_acquire);
+    const auto seen = idle_gate.generation();
+    ++spinning;
     lock.unlock();
-    bool changed = false;
-    for (std::size_t spin = 0; spin < kHandoffSpinPauseIters && !changed;
-         ++spin) {
-      changed = ready_generation.load(std::memory_order_acquire) != seen;
-      if (!changed)
-        CUDAQ_REALTIME_CPU_RELAX();
-    }
+    const auto woken = idle_gate.wait(seen, handoff_spin_time);
     lock.lock();
-    return changed || ready_generation.load(std::memory_order_acquire) != seen;
-  }
+    --spinning;
+    if (woken == detail::idle_wake::search) {
+      idle_gate.begin_search();
+      searching = true;
+      return true;
+    }
+    // Out of time: select again if a change landed, even a covered one,
+    // rather than park past it.
+    return woken == detail::idle_wake::interrupted ||
+           idle_gate.generation() != seen;
+  } // end - spin_for_ready()
 
   std::size_t push_locked(context &c, graph_event event,
                           std::size_t parent = no_event,
@@ -2719,6 +2895,14 @@ private:
     return true;
   }
 
+  // Whether any active context has an event that could run now.
+  bool any_runnable_locked() {
+    for (auto *c : active)
+      if (find_ready_locked(*c) != no_event)
+        return true;
+    return false;
+  }
+
   std::pair<context *, std::size_t> select_ready_locked() {
     for (auto *c : active) {
       const auto id = select_ready_locked(*c);
@@ -2728,7 +2912,16 @@ private:
     return {nullptr, no_event};
   }
 
+  // Take @p c's first queued event that could run now.
   std::size_t select_ready_locked(context &c) {
+    const auto id = find_ready_locked(c);
+    if (id != no_event)
+      remove_ready_locked(c, id);
+    return id;
+  }
+
+  // @p c's first queued event that could run now, left queued.
+  std::size_t find_ready_locked(context &c) {
     for (std::size_t id = c.ready_head; id != no_event;
          id = c.slots[id].next_ready) {
       const auto &candidate = c.slots[id];
@@ -2767,11 +2960,10 @@ private:
       }
       if (!root_is_ready(c, candidate.event, candidate))
         continue;
-      remove_ready_locked(c, id);
       return id;
-    }
+    } // end - for(id)
     return no_event;
-  }
+  } // end - find_ready_locked()
 
   // Hand node `si` to the next record once this record can create no more
   // events for it: every producer has been handed on and nothing targeting
@@ -3003,6 +3195,7 @@ private:
     if (!error)
       error = std::move(failure);
     stop = true;
+    idle_gate.interrupt();
     if (c && id < c->slots.size() && c->slots[id].running) {
       auto &failed = c->slots[id];
       // A fire's entry, which finish_locked() would have freed.
@@ -3186,10 +3379,30 @@ public:
   }
   const bool has_waiting_workers;
   std::mutex mutex;
+  // Stop and session-end waits, which every change wakes.
   std::condition_variable wake;
-  // Idle workers spin on this, so it keeps a cache line of its own, apart
-  // from the mutex every worker takes and the state written under it.
-  alignas(64) std::atomic<uint64_t> ready_generation{0};
+  // Idle workers past the spinner cap, woken one at a time.
+  std::condition_variable park;
+  // Idle workers spinning or parked, and parked-worker wakes queued for
+  // when the lock is released; all under the runtime lock.
+  std::size_t spinning = 0;
+  std::size_t parked = 0;
+  std::size_t wakes_due = 0;
+  // A change the lock holder published and has not sent (see
+  // notify_workers()); false whenever the lock is free.
+  bool owes_change = false;
+  // The scheduler whose worker loop runs on this thread, whose changes it
+  // defers; set for the loop's life.
+  inline static thread_local record_scheduler *deferring_worker = nullptr;
+  struct deferring_scope {
+    explicit deferring_scope(record_scheduler &owner) {
+      deferring_worker = &owner;
+    }
+    ~deferring_scope() { deferring_worker = nullptr; }
+  };
+  // Idle workers spin on this; it keeps its state on cache lines of its own,
+  // apart from the mutex every worker takes and the state written under it.
+  detail::idle_search_gate idle_gate;
   alignas(64) std::size_t running = 0;
   // Indexed fires running, and the most that may: one fewer than the
   // executing workers, so other events never queue behind decodes.
@@ -3791,8 +4004,8 @@ void decoding_task_graph::impl::dispatch_async_session() {
                      S.contexts.begin(), S.contexts.end(),
                      [](const auto &c) { return !c.in_use; });
         },
-        in_flight ? std::max(state.spin_pause_iters, kHandoffSpinPauseIters)
-                  : state.spin_pause_iters);
+        state.spin_pause_iters,
+        in_flight ? handoff_spin_time : std::chrono::nanoseconds{0});
   }
 }
 
