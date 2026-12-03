@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -86,35 +87,144 @@ using edge_key = std::pair<int64_t, int64_t>;
 // decomposition search is bounded the same way.
 constexpr std::size_t max_hyperedge_detectors = 64;
 
-/// @brief Lists the observables each column of O flips, in ascending order.
-std::vector<std::vector<std::size_t>>
-observables_by_column(const cudaq::qec::sparse_binary_matrix &O,
-                      std::size_t num_columns) {
-  std::vector<std::vector<std::size_t>> result(num_columns);
-  const auto O_sparse = O.to_nested_csr();
+/// @brief The detectors of one column of a CSC matrix, ascending.
+using index_span = std::span<const std::uint32_t>;
 
-  for (std::size_t observable = 0; observable < O_sparse.size(); ++observable)
-    for (auto error : O_sparse[observable])
-      result[error].push_back(observable);
-  return result;
+/// @brief Column `col` of `csc`, which must be in CSC layout.
+index_span column_of(const cudaq::qec::sparse_binary_matrix &csc,
+                     std::size_t col) {
+  const auto &ptr = csc.ptr();
+  const auto *indices = csc.indices().data();
+  return {indices + ptr[col], indices + ptr[col + 1]};
 }
+
+/// @brief The observables each column of O flips, ascending, in one array:
+/// a model has too many columns to give each a vector of its own.
+struct column_observable_lists {
+  /// Column c owns observables[offsets[c], offsets[c + 1]).
+  std::vector<std::size_t> offsets;
+  std::vector<std::size_t> observables;
+
+  std::span<const std::size_t> of(std::size_t col) const {
+    return {observables.data() + offsets[col],
+            observables.data() + offsets[col + 1]};
+  }
+};
+
+/// @brief Lists the observables each column of O flips. Without O, no column
+/// flips any.
+column_observable_lists
+observables_by_column(const cudaq::qec::sparse_binary_matrix *O,
+                      std::size_t num_columns) {
+  column_observable_lists lists;
+
+  lists.offsets.assign(num_columns + 1, 0);
+  if (O == nullptr)
+    return lists;
+  // Row order makes each column's list ascending.
+  const auto O_csr = O->to_csr();
+  const auto &ptr = O_csr.ptr();
+  const auto &columns = O_csr.indices();
+  std::vector<std::size_t> next;
+  for (const auto col : columns)
+    ++lists.offsets[col + 1];
+  for (std::size_t col = 0; col < num_columns; ++col)
+    lists.offsets[col + 1] += lists.offsets[col];
+  lists.observables.resize(columns.size());
+  next.assign(lists.offsets.begin(), lists.offsets.end() - 1);
+  for (std::size_t observable = 0; observable + 1 < ptr.size(); ++observable)
+    for (auto i = ptr[observable]; i < ptr[observable + 1]; ++i)
+      lists.observables[next[columns[i]]++] = observable;
+  return lists;
+} // end - observables_by_column()
 
 /// @brief A matching edge that some graphlike column of H provides.
 struct known_edge {
   /// First column of H on the edge. It supplies the edge's observables.
   std::size_t column = 0;
   /// Probability that an odd number of the graphlike columns on the edge fire.
+  /// Zero until the edge's first column is indexed: a rate is positive.
   double probability = 0.0;
+};
+
+/// @brief The edges that graphlike columns of H provide, by their detectors.
+///
+/// Flat arrays, as a model has too many edges for a tree of them: pair edges
+/// are stored by lower detector with their partners sorted, and every
+/// detector has a slot for its boundary edge. An edge's id is its slot.
+class known_edge_index {
+public:
+  /// What find() returns for an edge no column provides.
+  static constexpr auto no_edge = std::numeric_limits<std::size_t>::max();
+
+  known_edge_index() = default;
+
+  /// Collects the edges of the one- and two-detector columns of `H_csc`.
+  explicit known_edge_index(const cudaq::qec::sparse_binary_matrix &H_csc) {
+    const std::size_t num_detectors = H_csc.num_rows();
+    std::vector<std::uint64_t> pairs;
+
+    boundary_present_.assign(num_detectors, 0);
+    for (std::size_t col = 0; col < H_csc.num_cols(); ++col) {
+      const auto rows = column_of(H_csc, col);
+      if (rows.size() == 1)
+        boundary_present_[rows[0]] = 1;
+      else if (rows.size() == 2)
+        pairs.push_back((std::uint64_t{rows[0]} << 32) | rows[1]);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    offsets_.assign(num_detectors + 1, 0);
+    partners_.reserve(pairs.size());
+    for (const auto pair : pairs) {
+      ++offsets_[(pair >> 32) + 1];
+      partners_.push_back(static_cast<std::uint32_t>(pair));
+    }
+    for (std::size_t i = 0; i < num_detectors; ++i)
+      offsets_[i + 1] += offsets_[i];
+    edges_.resize(pairs.size() + num_detectors);
+  } // end - known_edge_index()
+
+  /// The id of `edge`, or no_edge if no column provides it.
+  std::size_t find(const edge_key &edge) const {
+    if (edge.first == -1)
+      return boundary_present_[edge.second] ? boundary_id(edge.second)
+                                            : no_edge;
+    const auto begin = partners_.begin() + offsets_[edge.first];
+    const auto end = partners_.begin() + offsets_[edge.first + 1];
+    const auto found = std::lower_bound(begin, end, edge.second);
+    if (found == end || *found != edge.second)
+      return no_edge;
+    return found - partners_.begin();
+  }
+
+  /// The slot of `detector`'s boundary edge, whether or not a column has it.
+  std::size_t boundary_id(std::size_t detector) const {
+    return partners_.size() + detector;
+  }
+
+  std::size_t num_ids() const { return edges_.size(); }
+  known_edge &operator[](std::size_t id) { return edges_[id]; }
+  const known_edge &operator[](std::size_t id) const { return edges_[id]; }
+
+private:
+  /// Pair edges of lower detector d are partners_[offsets_[d], offsets_[d+1]).
+  std::vector<std::size_t> offsets_;
+  std::vector<std::uint32_t> partners_;
+  /// Whether some column is the boundary edge of each detector.
+  std::vector<char> boundary_present_;
+  /// By id: the pair edges, then one boundary slot per detector.
+  std::vector<known_edge> edges_;
 };
 
 /// @brief What a hyperedge split is searched against.
 struct hyperedge_split_context {
   /// Detectors of the column being split, ascending.
-  const std::vector<std::uint32_t> &detectors;
-  /// Edges a part may be, keyed by their detectors.
-  const std::map<edge_key, known_edge> &known_edges;
-  /// Observables flipped by each column of H, ascending.
-  const std::vector<std::vector<std::size_t>> &column_observables;
+  index_span detectors;
+  /// Edges a part may be.
+  const known_edge_index &known_edges;
+  /// Observables flipped by each column of H.
+  const column_observable_lists &column_observables;
 };
 
 /// @brief The best split find_hyperedge_split() has seen.
@@ -124,6 +234,17 @@ struct hyperedge_split {
   double log_probability = 0.0;
   /// Column of H standing for each part, in search order.
   std::vector<std::size_t> parts;
+};
+
+/// @brief Buffers the split search reuses from one column to the next, so
+/// that it allocates nothing once they have grown.
+struct hyperedge_split_scratch {
+  hyperedge_split best;
+  /// The parts placed so far.
+  std::vector<std::size_t> parts;
+  /// The observables still to cancel after each number of parts.
+  std::vector<std::vector<std::size_t>> observables{max_hyperedge_detectors +
+                                                    1};
 };
 
 // Depth-first search for the most likely split of a hyperedge column into
@@ -142,14 +263,17 @@ struct hyperedge_split {
 // with each later unplaced detector in ascending order, then tried alone as a
 // boundary edge. Equally likely splits keep the first one visited. `placed`
 // has bit i set once detectors[i] is in a part. The cost is exponential only
-// in how many known edges join the column's own detectors.
+// in how many known edges join the column's own detectors. The best split is
+// left in scratch.best.
 void find_hyperedge_split(const hyperedge_split_context &context,
                           std::size_t start, std::uint64_t placed,
-                          const std::vector<std::size_t> &remaining_observables,
+                          std::span<const std::size_t> remaining_observables,
                           double log_probability,
-                          std::vector<std::size_t> &parts,
-                          hyperedge_split &best) {
+                          hyperedge_split_scratch &scratch) {
   const std::size_t num_detectors = context.detectors.size();
+  auto &parts = scratch.parts;
+  auto &best = scratch.best;
+  auto &next_observables = scratch.observables[parts.size()];
 
   // Every further part lowers the likelihood, so a branch that is already no
   // better than the best split cannot beat it. Stopping on equality is what
@@ -172,29 +296,85 @@ void find_hyperedge_split(const hyperedge_split_context &context,
   for (std::size_t partner = start + 1; partner <= num_detectors; ++partner) {
     const bool boundary = partner == num_detectors;
     edge_key edge{-1, context.detectors[start]};
-    std::vector<std::size_t> next_observables;
 
     if (!boundary && ((placed >> partner) & 1))
       continue;
     if (!boundary)
       edge = {context.detectors[start], context.detectors[partner]};
-    const auto known = context.known_edges.find(edge);
-    if (known == context.known_edges.end())
+    const auto id = context.known_edges.find(edge);
+    if (id == known_edge_index::no_edge)
       continue;
+    const auto &known = context.known_edges[id];
 
-    const auto &flipped = context.column_observables[known->second.column];
+    const auto flipped = context.column_observables.of(known.column);
+    next_observables.clear();
     std::set_symmetric_difference(
         remaining_observables.begin(), remaining_observables.end(),
         flipped.begin(), flipped.end(), std::back_inserter(next_observables));
-    parts.push_back(known->second.column);
+    parts.push_back(known.column);
     find_hyperedge_split(
         context, start + 1,
         boundary ? placed : placed | (std::uint64_t{1} << partner),
-        next_observables, log_probability + std::log(known->second.probability),
-        parts, best);
+        next_observables, log_probability + std::log(known.probability),
+        scratch);
     parts.pop_back();
   } // end - for(partner)
 } // end - find_hyperedge_split()
+
+// Probability that exactly one of two independent events occurs, written as
+// PyMatching combines parallel mechanisms.
+double combine_independent(double p1, double p2) {
+  return p1 * (1 - p2) + p2 * (1 - p1);
+}
+
+// The boundary end of an edge in mechanism_edge::nodes. It sorts after every
+// detector, as PyMatching's SIZE_MAX does.
+constexpr std::uint64_t boundary_node = 0xFFFFFFFF;
+
+/// @brief One edge of a mechanism: its id, and its detectors packed so that
+/// they sort as PyMatching orders edges: the lower detector in the high half,
+/// the upper one or boundary_node in the low half.
+struct mechanism_edge {
+  std::size_t id = 0;
+  std::uint64_t nodes = 0;
+};
+
+/// @brief How likely the edges of the matching graph are to fire, alone and
+/// with each other.
+///
+/// This is what PyMatching's add_decomposed_error_to_joint_probabilities
+/// collects, in flat arrays indexed by edge id: its map of maps holds a tree
+/// node per pair of edges, which dominated the time to build a decoder.
+struct edge_correlations {
+  /// One mechanism's contribution to a pair of its edges.
+  struct pair_entry {
+    std::uint32_t causal = 0;
+    std::uint64_t affected = 0;
+    double probability = 0.0;
+  };
+
+  /// Probability that each edge fires, by id.
+  std::vector<double> marginals;
+  /// Every ordered pair of edges that share a mechanism, in column order.
+  std::vector<pair_entry> pairs;
+
+  /// Records that `edges` fire together with probability `probability`.
+  void add_mechanism(double probability,
+                     std::span<const mechanism_edge> edges) {
+    for (std::size_t a = 0; a < edges.size(); ++a)
+      for (std::size_t b = a + 1; b < edges.size(); ++b) {
+        pairs.push_back({static_cast<std::uint32_t>(edges[a].id),
+                         edges[b].nodes, probability});
+        pairs.push_back({static_cast<std::uint32_t>(edges[b].id),
+                         edges[a].nodes, probability});
+      }
+    for (const auto &edge : edges) {
+      if (edge.id >= marginals.size())
+        marginals.resize(edge.id + 1, 0.0);
+      marginals[edge.id] = combine_independent(marginals[edge.id], probability);
+    }
+  } // end - add_mechanism()
+};
 } // namespace
 
 /// @brief This is a wrapper around the PyMatching library that implements the
@@ -315,39 +495,31 @@ private:
   // may only use these. Each takes its observables from the first column on
   // it, which are also the ones an independent merge keeps in the graph, and
   // its probability from all the columns on it combined as independent events.
-  std::map<edge_key, known_edge> index_graphlike_columns(
-      const std::vector<std::vector<std::uint32_t>> &H_e2d) {
-    std::map<edge_key, known_edge> known_edges;
+  known_edge_index index_graphlike_columns(const sparse_binary_matrix &H_csc) {
+    known_edge_index known_edges(H_csc);
 
-    for (std::size_t col = 0; col < H_e2d.size(); ++col) {
-      const auto &col_rows = H_e2d[col];
+    for (std::size_t col = 0; col < H_csc.num_cols(); ++col) {
+      const auto col_rows = column_of(H_csc, col);
       const double rate = error_rate_vec[col];
       if (col_rows.empty() || col_rows.size() > 2)
         continue;
-      // -1 is the boundary. Named as int64_t so the conditional does not
-      // convert it to the unsigned detector index type.
-      const int64_t other_end =
-          col_rows.size() == 2 ? static_cast<int64_t>(col_rows[1]) : -1;
-      const auto edge = make_canonical_edge(col_rows[0], other_end);
-      const auto [known, inserted] =
-          known_edges.try_emplace(edge, known_edge{col, rate});
-      if (!inserted) {
-        const double other = known->second.probability;
-        known->second.probability = rate * (1.0 - other) + other * (1.0 - rate);
-      }
+      auto &known = known_edges[known_edges.find(edge_of(col_rows))];
+      if (known.probability == 0.0)
+        known = {col, rate};
+      else
+        known.probability = combine_independent(rate, known.probability);
     }
     return known_edges;
   } // end - index_graphlike_columns()
 
-  // Splits hyperedge column `col` into known edges and returns the column of H
-  // standing for each part. Throws when the column is too wide for the search
-  // or no split reproduces both its detectors and its observables.
-  std::vector<std::size_t> split_hyperedge_column(
-      std::size_t col, const std::vector<std::uint32_t> &col_rows,
-      const std::map<edge_key, known_edge> &known_edges,
-      const std::vector<std::vector<std::size_t>> &column_observables) {
-    hyperedge_split best;
-    std::vector<std::size_t> parts;
+  // Splits hyperedge column `col` into known edges and leaves the column of H
+  // standing for each part in scratch.best.parts. Throws when the column is
+  // too wide for the search or no split reproduces both its detectors and its
+  // observables.
+  void split_hyperedge_column(std::size_t col, index_span col_rows,
+                              const known_edge_index &known_edges,
+                              const column_observable_lists &column_observables,
+                              hyperedge_split_scratch &scratch) {
     const hyperedge_split_context context{col_rows, known_edges,
                                           column_observables};
 
@@ -357,9 +529,12 @@ private:
           std::to_string(col_rows.size()) +
           " detectors; enable_correlations supports at most " +
           std::to_string(max_hyperedge_detectors));
-    find_hyperedge_split(context, 0, 0, column_observables[col], 0.0, parts,
-                         best);
-    if (!best.found)
+    scratch.best.found = false;
+    scratch.best.parts.clear();
+    scratch.parts.clear();
+    find_hyperedge_split(context, 0, 0, column_observables.of(col), 0.0,
+                         scratch);
+    if (!scratch.best.found)
       throw std::invalid_argument(
           "pymatching: column " + std::to_string(col) + " of H has " +
           std::to_string(col_rows.size()) +
@@ -367,32 +542,87 @@ private:
           "enable_correlations, every part of the split must be a column of "
           "H with one or two detectors, and the parts' observables must "
           "combine to the column's");
-    return best.parts;
   } // end - split_hyperedge_column()
 
-  // Tells PyMatching that the edges of `parts` fire together with probability
-  // `probability`. A graphlike column is a mechanism with itself as its only
-  // part, which contributes to that edge's marginal alone.
-  void record_mechanism(double probability,
-                        const std::vector<std::size_t> &parts,
-                        const std::vector<std::vector<std::uint32_t>> &H_e2d,
-                        std::map<std::pair<size_t, size_t>,
-                                 std::map<std::pair<size_t, size_t>, double>>
-                            &joint_probabilities) {
-    pm::DecomposedDemError mechanism;
+  // The edge of a graphlike column, from its one or two detectors.
+  edge_key edge_of(index_span col_rows) {
+    // -1 is the boundary. Named as int64_t so the conditional does not
+    // convert it to the unsigned detector index type.
+    const int64_t other_end =
+        col_rows.size() == 2 ? static_cast<int64_t>(col_rows[1]) : -1;
+    return make_canonical_edge(col_rows[0], other_end);
+  }
 
-    mechanism.probability = probability;
-    for (const auto part : parts) {
-      const auto &part_rows = H_e2d[part];
-      pm::UserEdge component{};
-      component.node1 = part_rows[0];
-      // PyMatching marks the boundary end of an edge with SIZE_MAX.
-      component.node2 = part_rows.size() == 2 ? part_rows[1] : SIZE_MAX;
-      mechanism.components.push_back(component);
+  // The id of `edge` for edge_correlations, and its detectors as PyMatching
+  // orders them. Every edge of the graph is a known edge.
+  static mechanism_edge mechanism_edge_of(const edge_key &edge,
+                                          const known_edge_index &known_edges) {
+    mechanism_edge out;
+
+    out.id = known_edges.find(edge);
+    if (edge.first == -1)
+      out.nodes =
+          (static_cast<std::uint64_t>(edge.second) << 32) | boundary_node;
+    else
+      out.nodes = (static_cast<std::uint64_t>(edge.first) << 32) |
+                  static_cast<std::uint64_t>(edge.second);
+    return out;
+  }
+
+  // Gives each edge of the graph the weights it implies for the edges it
+  // shares a mechanism with, exactly as PyMatching's
+  // populate_implied_edge_weights does from its map: the pairs of one causal
+  // edge are folded in column order and listed in PyMatching's edge order.
+  void populate_implied_edge_weights(edge_correlations &correlations,
+                                     const known_edge_index &known_edges) {
+    using pair_entry = edge_correlations::pair_entry;
+    auto &pairs = correlations.pairs;
+    const auto &marginals = correlations.marginals;
+    std::vector<std::size_t> offsets(marginals.size() + 1, 0);
+    std::vector<pair_entry> by_causal(pairs.size());
+
+    // A stable counting sort by causal edge keeps the column order.
+    for (const auto &pair : pairs)
+      ++offsets[pair.causal + 1];
+    for (std::size_t id = 0; id < marginals.size(); ++id)
+      offsets[id + 1] += offsets[id];
+    {
+      auto next = offsets;
+      for (const auto &pair : pairs)
+        by_causal[next[pair.causal]++] = pair;
     }
-    pm::add_decomposed_error_to_joint_probabilities(mechanism,
-                                                    joint_probabilities);
-  } // end - record_mechanism()
+    for (auto &edge : user_graph.edges) {
+      const auto low = std::min(edge.node1, edge.node2);
+      const auto high = std::max(edge.node1, edge.node2);
+      const edge_key key{high == SIZE_MAX ? -1 : static_cast<int64_t>(low),
+                         high == SIZE_MAX ? static_cast<int64_t>(low)
+                                          : static_cast<int64_t>(high)};
+      const auto id = mechanism_edge_of(key, known_edges).id;
+      // As PyMatching skips an edge that no mechanism fires.
+      if (id >= marginals.size() || marginals[id] == 0)
+        continue;
+      const auto begin = by_causal.begin() + offsets[id];
+      const auto end = by_causal.begin() + offsets[id + 1];
+      const double marginal = marginals[id];
+      std::stable_sort(begin, end,
+                       [](const pair_entry &a, const pair_entry &b) {
+                         return a.affected < b.affected;
+                       });
+      for (auto run = begin; run != end;) {
+        double joint = 0.0;
+        const auto affected = run->affected;
+        const std::size_t node2 = affected & boundary_node;
+        for (; run != end && run->affected == affected; ++run)
+          joint = combine_independent(joint, run->probability);
+        // PyMatching caps an implied probability at 0.5: a larger one would
+        // be a negative weight.
+        edge.implied_weights_for_other_edges.push_back(
+            {static_cast<std::size_t>(affected >> 32),
+             node2 == boundary_node ? SIZE_MAX : node2,
+             pm::to_weight_for_correlations(std::min(0.5, joint / marginal))});
+      } // end - for(run)
+    } // end - for(edge)
+  } // end - populate_implied_edge_weights()
 
   // Sizes the buffers PyMatching saves lowered weights in, so that a correlated
   // decode allocates nothing. Each matched edge applies its own list once and
@@ -485,15 +715,18 @@ public:
       merge_strategy_enum = pm::MERGE_STRATEGY::INDEPENDENT;
     }
 
-    std::vector<std::vector<size_t>> errs2observables(block_size);
+    // The observables the graph's edges carry: none for an error frame.
+    column_observable_lists graph_observables;
     if (decode_to_observables) {
       const auto &O = get_inputs().observable_flips_matrix();
       if (O.num_cols() != block_size)
         throw std::runtime_error(
             "Observable matrix column count must equal block_size");
-      errs2observables = observables_by_column(O, block_size);
+      graph_observables = observables_by_column(&O, block_size);
       if (!merge_strategy_explicit)
         merge_strategy_enum = pm::MERGE_STRATEGY::INDEPENDENT;
+    } else {
+      graph_observables = observables_by_column(nullptr, block_size);
     }
 
     user_graph =
@@ -509,61 +742,65 @@ public:
     // or dropping the caller's columns. Instead we iterate the caller's columns
     // in their original order. This guarantees by construction that result
     // index `col` always maps back to the caller's column `col`.
-    std::vector<std::vector<std::uint32_t>> H_e2d = H.to_nested_csc();
+    const auto H_csc = H.to_csc();
 
     // Correlated mode only. A split is checked against each column's
     // observables whatever the output basis, so they are read here even when
     // the graph itself carries none.
-    std::map<edge_key, known_edge> known_edges;
-    std::vector<std::vector<std::size_t>> column_observables;
-    std::map<std::pair<size_t, size_t>,
-             std::map<std::pair<size_t, size_t>, double>>
-        joint_probabilities;
-    std::vector<std::size_t> parts;
+    known_edge_index known_edges;
+    column_observable_lists checked_observables;
+    edge_correlations correlations;
+    hyperedge_split_scratch split_scratch;
+    std::vector<mechanism_edge> mechanism;
     if (enable_correlations_) {
-      known_edges = index_graphlike_columns(H_e2d);
-      column_observables =
-          decode_to_observables
-              ? errs2observables
-              : observables_by_column(get_inputs().observable_flips_matrix(),
-                                      block_size);
+      known_edges = index_graphlike_columns(H_csc);
+      if (!decode_to_observables)
+        checked_observables = observables_by_column(
+            &get_inputs().observable_flips_matrix(), block_size);
+      correlations.marginals.assign(known_edges.num_ids(), 0.0);
     }
+    const auto &column_observables =
+        decode_to_observables ? graph_observables : checked_observables;
+    // add_or_merge_edge takes a vector; this one is reused for every edge.
+    std::vector<std::size_t> edge_observables;
+    const auto &parts = split_scratch.best.parts;
 
     for (std::size_t col = 0; col < block_size; col++) {
       double weight = 1.0;
       if (col < error_rate_vec.size()) {
         weight = -std::log(error_rate_vec[col] / (1.0 - error_rate_vec[col]));
       }
-      const auto &col_rows = H_e2d[col];
+      const auto col_rows = column_of(H_csc, col);
+      const auto observables = graph_observables.of(col);
+      edge_observables.assign(observables.begin(), observables.end());
       if (col_rows.size() == 2) {
         if (!decode_to_observables)
-          record_error_column(make_canonical_edge(col_rows[0], col_rows[1]),
-                              col, weight);
-        user_graph.add_or_merge_edge(col_rows[0], col_rows[1],
-                                     errs2observables.at(col), weight, 0.0,
-                                     merge_strategy_enum);
+          record_error_column(edge_of(col_rows), col, weight);
+        user_graph.add_or_merge_edge(col_rows[0], col_rows[1], edge_observables,
+                                     weight, 0.0, merge_strategy_enum);
       } else if (col_rows.size() == 1) {
         if (!decode_to_observables)
-          record_error_column(make_canonical_edge(col_rows[0], -1), col,
-                              weight);
-        user_graph.add_or_merge_boundary_edge(col_rows[0],
-                                              errs2observables.at(col), weight,
-                                              0.0, merge_strategy_enum);
+          record_error_column(edge_of(col_rows), col, weight);
+        user_graph.add_or_merge_boundary_edge(col_rows[0], edge_observables,
+                                              weight, 0.0, merge_strategy_enum);
       } else if (enable_correlations_ && col_rows.size() > 2) {
         // The column's probability goes onto every edge it splits into, as
         // PyMatching does for a decomposed detector error model.
-        parts = split_hyperedge_column(col, col_rows, known_edges,
-                                       column_observables);
+        split_hyperedge_column(col, col_rows, known_edges, column_observables,
+                               split_scratch);
         for (const auto part : parts) {
-          const auto &part_rows = H_e2d[part];
+          const auto part_rows = column_of(H_csc, part);
+          const auto part_observables = graph_observables.of(part);
+          edge_observables.assign(part_observables.begin(),
+                                  part_observables.end());
           if (part_rows.size() == 2)
             user_graph.add_or_merge_edge(part_rows[0], part_rows[1],
-                                         errs2observables.at(part), weight, 0.0,
+                                         edge_observables, weight, 0.0,
                                          merge_strategy_enum);
           else
-            user_graph.add_or_merge_boundary_edge(
-                part_rows[0], errs2observables.at(part), weight, 0.0,
-                merge_strategy_enum);
+            user_graph.add_or_merge_boundary_edge(part_rows[0],
+                                                  edge_observables, weight, 0.0,
+                                                  merge_strategy_enum);
         }
       } else {
         throw std::runtime_error("Invalid column in H: " + std::to_string(col) +
@@ -571,14 +808,21 @@ public:
                                  " ones. Must have 1 or 2 ones.");
       }
       if (enable_correlations_) {
+        // The edges that fire together: a graphlike column's own, or a wide
+        // column's parts.
+        mechanism.clear();
         if (col_rows.size() <= 2)
-          parts.assign(1, col);
-        record_mechanism(error_rate_vec[col], parts, H_e2d,
-                         joint_probabilities);
+          mechanism.push_back(
+              mechanism_edge_of(edge_of(col_rows), known_edges));
+        else
+          for (const auto part : parts)
+            mechanism.push_back(mechanism_edge_of(
+                edge_of(column_of(H_csc, part)), known_edges));
+        correlations.add_mechanism(error_rate_vec[col], mechanism);
       }
     } // end - for(col)
     if (enable_correlations_)
-      user_graph.populate_implied_edge_weights(joint_probabilities);
+      populate_implied_edge_weights(correlations, known_edges);
     // The first pass of a correlated decode matches to edges, which needs the
     // search graph even for observable output.
     this->mwpm = decode_to_observables && !enable_correlations_
