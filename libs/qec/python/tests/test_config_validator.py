@@ -1050,6 +1050,8 @@ _DEM = _doc().replace(
     "    H_sparse: [0, -1, 1, -1, 2, -1]\n    O_sparse: [0, -1, 1, -1, 2, -1]\n",
     "    stim_dem_path: /no/such/file.dem\n").replace(
         "      error_rate_vec: [0.1, 0.1, 0.1]\n", "")
+_DEM_TEXT = _DEM.replace("    stim_dem_path: /no/such/file.dem\n",
+                         "    stim_dem: \"error(0.1) D0 L0\"\n")
 _SW_NESTED = _doc(type="sliding_window",
                   args="      inner_decoder_name: pymatching\n"
                   "      window_size: 2\n      step_size: 1\n"
@@ -1299,6 +1301,24 @@ def _more_cases():
             _env("    stim_dem_path: ~\n"),
         "stim_dem_path empty":
             _env("    stim_dem_path: ''\n"),
+        # stim_dem form
+        "dem text form":
+            _DEM_TEXT,
+        "dem text without D_sparse":
+            _DEM_TEXT.replace("    D_sparse: [0, -1, 1, -1, 2, -1]\n", ""),
+        "dem text with H_sparse":
+            _DEM_TEXT.replace(
+                "    D_sparse:",
+                "    H_sparse: [0, -1, 1, -1, 2, -1]\n    D_sparse:"),
+        "dem text and dem_chunks":
+            _DEM_TEXT.replace(
+                "    D_sparse:",
+                "    dem_chunks: {seam: {}, connections: [], phases: []}\n    D_sparse:"
+            ),
+        "dem text and dem path":
+            _DEM_TEXT.replace(
+                "    D_sparse:",
+                "    stim_dem_path: /no/such/file.dem\n    D_sparse:"),
         # envelope fields
         "dispatch bogus":
             _env("    dispatch: gpu\n"),

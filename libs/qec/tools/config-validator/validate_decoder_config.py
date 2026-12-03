@@ -27,7 +27,7 @@ and 2 for a usage or schema error.
 
 What is checked: key names and their placement, value types, which model
 form a decoder entry uses (flat ``H_sparse``/``O_sparse``/``D_sparse``
-matrices, ``dem_chunks``, or ``stim_dem_path``), the parameter names of each
+matrices, ``dem_chunks``, or ``stim_dem``/``stim_dem_path``), the parameter names of each
 decoder type, and the cross-field rules the server applies while parsing
 (required fields per form, ``H_sparse``/``D_sparse`` row counts against
 ``syndrome_size``, matrix entries below ``block_size``, fields a form
@@ -724,7 +724,8 @@ def server_checks_for_decoder(decoder, where):
     if _is_empty_sequence_scalar(rates):
         rates = []
     has_chunks = "dem_chunks" in decoder
-    from_dem = bool(decoder.get("stim_dem_path"))
+    from_dem = bool(decoder.get("stim_dem_path") or decoder.get("stim_dem"))
+    dem_key = "stim_dem_path" if decoder.get("stim_dem_path") else "stim_dem"
 
     if "task_graph" in decoder:
         if not has_chunks and not H:
@@ -733,8 +734,12 @@ def server_checks_for_decoder(decoder, where):
         if not H:
             return problems  # Chunk form carries its own DEM.
 
+    if decoder.get("stim_dem_path") and decoder.get("stim_dem"):
+        return fail(f"{who} sets both stim_dem and stim_dem_path; the model "
+                    "comes in exactly one form, inline or by file")
+
     if has_chunks and from_dem:
-        return fail(f"dem_chunks and stim_dem_path must not both be set for "
+        return fail(f"dem_chunks and {dem_key} must not both be set for "
                     f"{who}; each describes the whole DEM on its own.")
 
     def reject_derived(key, present, source):
@@ -761,14 +766,14 @@ def server_checks_for_decoder(decoder, where):
         if problems:
             return problems
     elif from_dem:
-        reject_derived("H_sparse", bool(H), "stim_dem_path")
-        reject_derived("O_sparse", bool(O), "stim_dem_path")
-        reject_derived("error_rate_vec", bool(rates), "stim_dem_path")
+        reject_derived("H_sparse", bool(H), dem_key)
+        reject_derived("O_sparse", bool(O), dem_key)
+        reject_derived("error_rate_vec", bool(rates), dem_key)
         if problems:
             return problems
         if not D:
             return fail(f"D_sparse is required for {who} alongside "
-                        "stim_dem_path, which describes the DEM but not the "
+                        f"{dem_key}, which describes the DEM but not the "
                         "detectors this decoder is sent.")
     else:
         missing = [
@@ -780,8 +785,9 @@ def server_checks_for_decoder(decoder, where):
                         f"{', '.join(missing)}. A flat DEM names block_size, "
                         "syndrome_size, H_sparse, O_sparse and D_sparse "
                         "together; use dem_chunks to describe the same DEM one "
-                        "round at a time, or stim_dem_path to name the model "
-                        "text itself, instead.")
+                        "round at a time, or stim_dem or stim_dem_path to "
+                        "give the model text itself, inline or by file, "
+                        "instead.")
         if not H and syndrome_size > 0:
             return fail(f"H_sparse is required for {who} unless dem_chunks is "
                         "present, which describes the same DEM one round at a "
