@@ -145,8 +145,8 @@ enum class column_role : std::uint8_t {
 struct known_edge {
   /// False when only virtual columns provide the edge: no split can use it.
   bool usable = false;
-  /// The column standing for the edge in a split: its first whole fault
-  /// column, else its first truncated one.
+  /// The column standing for the edge in a split and in an error frame: its
+  /// first whole fault column, else its first truncated one.
   std::size_t column = 0;
   /// Probability that an odd number of its graphlike fault columns fire.
   double probability = 0.0;
@@ -306,6 +306,19 @@ struct hyperedge_split {
     remnant = {-1, -1};
     remnant_observables.clear();
   }
+};
+
+/// @brief A remnant edge while the graph is built.
+struct remnant_edge_record {
+  /// The wide column the record is taken from: the first whole column that
+  /// left the edge, else the first truncated one.
+  std::size_t column = 0;
+  /// Whether that column is whole, so that what it leaves of its observables
+  /// is the edge's own.
+  bool whole = false;
+  std::vector<std::size_t> observables;
+  /// What an error frame flips for the edge: `column` and its other parts.
+  std::vector<std::size_t> report;
 };
 
 /// @brief Buffers the split search reuses from one column to the next, so
@@ -738,16 +751,52 @@ private:
     } // end - for(edge)
   } // end - populate_implied_edge_weights()
 
+  // The column an error frame names for the edge of graphlike column `col`.
+  // Correlated matching names the column its splits are checked against (see
+  // known_edge), and a virtual column only where no fault provides the edge.
+  std::size_t error_frame_column(std::size_t col, const edge_key &edge,
+                                 const known_edge_index &known_edges) const {
+    if (!enable_correlations_)
+      return col;
+    const auto &known = known_edges[known_edges.find(edge)];
+    return known.usable ? known.column : col;
+  }
+
   // Adds the remnant edge of wide column `col` to the graph. For an error
   // frame it is reported as `col` and the columns of its other parts, which
-  // together fire exactly its detectors; a shared remnant edge is reported
-  // through the first column that left it.
+  // together fire exactly its detectors.
+  //
+  // Columns may share a remnant edge, which carries one set of observables:
+  // whole columns that leave it different ones are rejected. A truncated
+  // column's are not its own, so it is not compared, and the edge is reported
+  // through a whole column where one leaves it.
   void add_remnant_edge(std::size_t col, const hyperedge_split &split,
-                        double weight) {
+                        double weight, bool whole,
+                        std::map<edge_key, std::size_t> &remnant_slots,
+                        std::vector<remnant_edge_record> &remnants) {
     const std::vector<std::size_t> no_observables;
     const auto &observables =
         decode_to_observables ? split.remnant_observables : no_observables;
+    const auto [slot, fresh] =
+        remnant_slots.try_emplace(split.remnant, remnants.size());
+    remnant_edge_record record{col, whole, split.remnant_observables, {col}};
 
+    record.report.insert(record.report.end(), split.parts.begin(),
+                         split.parts.end());
+    if (fresh) {
+      remnants.push_back(std::move(record));
+    } else {
+      auto &first = remnants[slot->second];
+      if (whole && first.whole && first.observables != record.observables)
+        throw std::invalid_argument(
+            "pymatching: columns " + std::to_string(first.column) + " and " +
+            std::to_string(col) +
+            " of H leave the same edge, which no column of H provides, with "
+            "different observables; with enable_correlations such an edge "
+            "can carry only one set");
+      if (whole && !first.whole)
+        first = std::move(record);
+    }
     if (split.remnant.first == -1)
       user_graph.add_or_merge_boundary_edge(split.remnant.second, observables,
                                             weight, 0.0, merge_strategy_enum);
@@ -755,14 +804,9 @@ private:
       user_graph.add_or_merge_edge(split.remnant.first, split.remnant.second,
                                    observables, weight, 0.0,
                                    merge_strategy_enum);
-    if (decode_to_observables || edge2col_idx.count(split.remnant) != 0)
-      return;
-    record_error_column(split.remnant,
-                        block_size + remnant_report_offsets.size() - 1, weight);
-    remnant_report_columns.push_back(col);
-    remnant_report_columns.insert(remnant_report_columns.end(),
-                                  split.parts.begin(), split.parts.end());
-    remnant_report_offsets.push_back(remnant_report_columns.size());
+    // An error frame finds the edge's record at block_size plus its slot.
+    if (fresh && !decode_to_observables)
+      record_error_column(split.remnant, block_size + slot->second, weight);
   } // end - add_remnant_edge()
 
   // Reserves PyMatching's buffers for lowered weights so a correlated decode
@@ -913,6 +957,8 @@ public:
     edge_correlations correlations;
     hyperedge_split_scratch split_scratch;
     std::map<edge_key, std::size_t> remnant_ids;
+    std::map<edge_key, std::size_t> remnant_slots;
+    std::vector<remnant_edge_record> remnants;
     std::vector<mechanism_edge> mechanism;
     if (enable_correlations_) {
       known_edges = index_graphlike_columns(H_csc, column_roles);
@@ -937,12 +983,16 @@ public:
       edge_observables.assign(observables.begin(), observables.end());
       if (col_rows.size() == 2) {
         if (!decode_to_observables)
-          record_error_column(edge_of(col_rows), col, weight);
+          record_error_column(
+              edge_of(col_rows),
+              error_frame_column(col, edge_of(col_rows), known_edges), weight);
         user_graph.add_or_merge_edge(col_rows[0], col_rows[1], edge_observables,
                                      weight, 0.0, merge_strategy_enum);
       } else if (col_rows.size() == 1) {
         if (!decode_to_observables)
-          record_error_column(edge_of(col_rows), col, weight);
+          record_error_column(
+              edge_of(col_rows),
+              error_frame_column(col, edge_of(col_rows), known_edges), weight);
         user_graph.add_or_merge_boundary_edge(col_rows[0], edge_observables,
                                               weight, 0.0, merge_strategy_enum);
       } else if (enable_correlations_ && col_rows.size() > 2) {
@@ -972,7 +1022,9 @@ public:
                                                   merge_strategy_enum);
         }
         if (split.has_remnant)
-          add_remnant_edge(col, split, weight);
+          add_remnant_edge(col, split, weight,
+                           column_roles[col] == column_role::whole,
+                           remnant_slots, remnants);
       } else {
         throw std::runtime_error("Invalid column in H: " + std::to_string(col) +
                                  " has " + std::to_string(col_rows.size()) +
@@ -1005,8 +1057,15 @@ public:
                      : &user_graph.get_mwpm_with_search_graph();
     if (enable_correlations_)
       reserve_reweight_buffers();
-    if (!decode_to_observables)
+    if (!decode_to_observables) {
+      for (const auto &remnant : remnants) {
+        remnant_report_columns.insert(remnant_report_columns.end(),
+                                      remnant.report.begin(),
+                                      remnant.report.end());
+        remnant_report_offsets.push_back(remnant_report_columns.size());
+      }
       prepare_error_column_lookup(H.num_rows());
+    }
     detection_events.reserve(syndrome_size);
     edges_scratch.reserve(block_size * 2);
     obs_scratch.resize(get_inputs().num_observables());

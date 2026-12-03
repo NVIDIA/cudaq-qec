@@ -134,13 +134,15 @@
         must combine to the column's own. Where no such split exists, one
         part may instead be one or two detectors that no column of ``H`` has
         an edge on: the decoder adds that edge itself, with what the other
-        parts leave of the column's observables. A column with neither kind
-        of split, or with more than 64 set entries, is rejected at
+        parts leave of the column's observables. Columns that leave the same
+        such edge must leave it the same observables. A column with neither
+        kind of split, or with more than 64 set entries, is rejected at
         construction with ``std::invalid_argument`` (``ValueError`` in
-        Python), as are missing ``error_rate_vec`` or ``O`` and any other
-        ``merge_strategy``.
+        Python), as are columns that disagree on an added edge, missing
+        ``error_rate_vec`` or ``O`` and any other ``merge_strategy``.
       - When several columns provide the same edge, the first one in ``H``
-        supplies its observables.
+        supplies its observables and is the column an error-frame result
+        names.
       - An error-frame result names columns with one or two set entries,
         with one exception. An edge that the decoder added for a column is
         named as that column together with the columns of its other parts,
@@ -189,13 +191,16 @@
         observables of the whole mechanism, which the detectors that are left
         cannot reproduce, so its split is not checked against the observables.
         An edge that only truncated columns provide can be part of a truncated
-        column's split, but not of a whole column's. A window of a decoding
-        task graph also lists its crossing columns here.
+        column's split, but not of a whole column's. Where whole and truncated
+        columns provide the same edge, the first whole one stands for it, in
+        a split and in an error-frame result. A window of a decoding task
+        graph also lists its crossing columns here.
       - ``virtual_columns``: columns with one or two set entries that do not
         stand for an error, such as the unknown state a window starts from
         (the virtual-outcome columns of a decoding task graph window).
         They remain edges of the matching graph, but no split uses them and
-        they add nothing to an edge's probability.
+        they add nothing to an edge's probability. An error-frame result
+        names one only for an edge that no error column provides.
 
       .. tab:: Python
 

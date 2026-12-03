@@ -1066,6 +1066,45 @@ TEST(PyMatchingDecoder, CorrelatedRemnantEdgeIsSharedAndReportedByTheFirst) {
             (float_vec{1.0, 1.0, 1.0, 0.0}));
 }
 
+// Columns that share a remnant edge must agree on its observables: the edge
+// can carry only one set, so a column that leaves it another would decode to
+// the wrong logical.
+//
+//   c0  D0-D1     p = 0.01
+//   c1  D2-D3     p = 0.01
+//   c2  D0 D1 D4  p = 0.1
+//   c3  D2 D3 D4  p = 0.1
+TEST(PyMatchingDecoder, CorrelatedSharedRemnantEdgeMustAgreeOnObservables) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1, 0,
+                                      1, 0, 1, 0,
+                                      0, 1, 0, 1,
+                                      0, 1, 0, 1,
+                                      0, 0, 1, 1};
+  // clang-format on
+  const std::vector<double> rates = {0.01, 0.01, 0.1, 0.1};
+
+  // c2 leaves the D4 boundary edge no observable and c3 leaves it L0.
+  const auto disagreeing = make_inputs(5, 1, H_vec, {0, 0, 0, 1}, rates);
+  const auto message = correlated_rejection(disagreeing);
+  EXPECT_NE(message.find("columns 2 and 3"), std::string::npos) << message;
+  EXPECT_NE(message.find("observables"), std::string::npos) << message;
+  EXPECT_THROW(
+      (void)get_pymatching(disagreeing, decode_result_type::observables, true),
+      std::invalid_argument);
+
+  // Both leave it L0: one edge, which flips L0.
+  const auto agreeing = make_inputs(5, 1, H_vec, {0, 0, 1, 1}, rates);
+  auto observables =
+      get_pymatching(agreeing, decode_result_type::observables, true);
+  EXPECT_EQ(observables->decode({0.0, 0.0, 0.0, 0.0, 1.0}).result,
+            (float_vec{1.0}));
+  EXPECT_NO_THROW(
+      (void)get_pymatching(agreeing, decode_result_type::errors, true));
+}
+
 // A remnant edge is a last resort: with a split into existing edges the
 // column takes that, and a detector that some column already has an edge on
 // is never given a second, new one.
@@ -1187,6 +1226,74 @@ TEST(PyMatchingDecoder, CorrelatedSplitOfTruncatedColumnSkipsObservables) {
   const auto result = decoder->decode({1.0, 1.0, 1.0});
   ASSERT_TRUE(result.converged);
   EXPECT_EQ(result.result, (float_vec{1.0, 1.0, 0.0}));
+}
+
+// An error frame names, for an edge that several columns provide, the column
+// a split is checked against: the first whole one, else the first truncated
+// one, and a virtual one only when no fault column provides the edge.
+//
+//   c0  D0-boundary  p = 0.01   cut by the window; flips L0
+//   c1  D0-boundary  p = 0.01
+//   c2  D1-D2        p = 0.01
+//   c3  D0 D1 D2     p = 0.1
+//   c4  D3-boundary  p = 0.4    virtual
+//   c5  D3-boundary  p = 0.01   cut by the window
+//   c6  D4-boundary  p = 0.4    virtual
+TEST(PyMatchingDecoder, CorrelatedErrorOutputNamesTheColumnASplitUses) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 1, 0, 1, 0, 0, 0,
+                                      0, 0, 1, 1, 0, 0, 0,
+                                      0, 0, 1, 1, 0, 0, 0,
+                                      0, 0, 0, 0, 1, 1, 0,
+                                      0, 0, 0, 0, 0, 0, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {1, 0, 0, 0, 0, 0, 0};
+  const auto inputs =
+      make_inputs(5, 1, H_vec, O_vec, {0.01, 0.01, 0.01, 0.1, 0.4, 0.01, 0.4});
+  auto decoder = get_pymatching(inputs, decode_result_type::errors, true,
+                                window_columns({0, 5}, {4, 6}));
+
+  // c3 is split onto c1 and c2, so its D0 edge is c1, not the cut c0 that
+  // carries another mechanism's observable.
+  EXPECT_EQ(decoder->decode({1.0, 1.0, 1.0, 0.0, 0.0}).result,
+            (float_vec{0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0}));
+  EXPECT_EQ(decoder->decode({1.0, 0.0, 0.0, 0.0, 0.0}).result,
+            (float_vec{0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0}));
+  // D3: the cut fault c5 before the virtual c4. D4: only the virtual c6.
+  EXPECT_EQ(decoder->decode({0.0, 0.0, 0.0, 1.0, 0.0}).result,
+            (float_vec{0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0}));
+  EXPECT_EQ(decoder->decode({0.0, 0.0, 0.0, 0.0, 1.0}).result,
+            (float_vec{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0}));
+}
+
+// A remnant edge that a cut column and a whole column both leave is reported
+// through the whole one, whose observables are its own. The cut column's
+// are another matter, so the two are not compared.
+//
+//   c0  D0-D1     p = 0.01
+//   c1  D2-D3     p = 0.01
+//   c2  D0 D1 D4  p = 0.1    cut by the window; flips L0
+//   c3  D2 D3 D4  p = 0.1
+TEST(PyMatchingDecoder, CorrelatedSharedRemnantEdgeIsReportedByAWholeColumn) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1, 0,
+                                      1, 0, 1, 0,
+                                      0, 1, 0, 1,
+                                      0, 1, 0, 1,
+                                      0, 0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 1, 0};
+  const auto inputs = make_inputs(5, 1, H_vec, O_vec, {0.01, 0.01, 0.1, 0.1});
+  auto decoder = get_pymatching(inputs, decode_result_type::errors, true,
+                                window_columns({2}, {}));
+
+  // D4 alone is the remnant edge: c3 and its other part c1.
+  EXPECT_EQ(decoder->decode({0.0, 0.0, 0.0, 0.0, 1.0}).result,
+            (float_vec{0.0, 1.0, 0.0, 1.0}));
 }
 
 // An edge that only a truncated column provides has unknown observables. A
