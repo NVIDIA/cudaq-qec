@@ -147,6 +147,11 @@
         which fire exactly the edge's detectors.
       - Each decode runs two matching passes, and the first also traces the
         matched edges, so a decode takes more than twice as long.
+      - The two-pass rule is a heuristic and, unlike uncorrelated matching,
+        does not guarantee that every single error is corrected. At distance
+        3 a few single errors are decoded wrongly, so at low physical error
+        rates the result can be less accurate than uncorrelated matching. No
+        such error was found at distances 5 and 7.
       - As the inner decoder of ``sliding_window`` the option is supported
         when the sliding window itself is given ``O``: it passes each window
         its observables and ``truncated_columns``, described below.
