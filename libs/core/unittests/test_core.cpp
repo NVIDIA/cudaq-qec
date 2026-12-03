@@ -788,6 +788,16 @@ TEST(HeterogeneousMapTest, GetWithDefault) {
   EXPECT_EQ(map.get("nonexistent_key", std::string("default")), "default");
 }
 
+// The default is for a missing key only; a value of the wrong type throws.
+TEST(HeterogeneousMapTest, GetWithDefaultWrongTypeThrows) {
+  cudaqx::heterogeneous_map map;
+  map.insert("window_size", 3.0);
+
+  EXPECT_THROW(map.get<std::size_t>("window_size", 1), std::runtime_error);
+  EXPECT_THROW(map.get<std::size_t>(std::vector<std::string>{"window_size"}, 1),
+               std::runtime_error);
+}
+
 TEST(HeterogeneousMapTest, Contains) {
   cudaqx::heterogeneous_map map;
   map.insert("existing_key", 42);
@@ -847,6 +857,19 @@ TEST(HeterogeneousMapTest, GetBoolFromSizeT) {
   EXPECT_FALSE(map.get<bool>("off", true));
   EXPECT_FALSE(map.get<bool>("missing", false));
   EXPECT_TRUE(map.get<bool>("missing", true));
+}
+
+// Python kwargs store int as std::size_t; get<double> must accept it
+// (RelatedTypesMap<double>).
+TEST(HeterogeneousMapTest, GetDoubleFromInteger) {
+  cudaqx::heterogeneous_map map;
+  map.insert("clip_value", std::size_t(15));
+  map.insert("scale", 2);
+
+  EXPECT_EQ(map.get<double>("clip_value"), 15.0);
+  EXPECT_EQ(map.get<double>("clip_value", 0.0), 15.0);
+  EXPECT_EQ(map.get<double>("scale", 0.5), 2.0);
+  EXPECT_EQ(map.get<float>("scale", 0.5f), 2.0f);
 }
 
 TEST(HeterogeneousMapTest, CharArrayConversion) {
