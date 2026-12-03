@@ -18575,9 +18575,9 @@ private:
 // snapshot shows.
 class alternating_burst_node : public index_probe_node {
 public:
-  // Several times a single-copy join's initial snapshot pool, and few
-  // enough that the burst's deliveries are not held back to replay one
-  // subtree at a time.
+  // Several times a single-copy join's snapshot pool were the burst not
+  // counted, and few enough that the burst's deliveries are not held back
+  // to replay one subtree at a time.
   static constexpr std::int64_t burst = 8;
 
   explicit alternating_burst_node(const std::string &id)
@@ -18617,6 +18617,15 @@ private:
   std::int64_t end_ = 0;
   edge_value bits_[2] = {edge_value{logical_outcome{{0}, true}},
                          edge_value{logical_outcome{{1}, true}}};
+};
+
+// alternating_burst_node that declares one publication per delivery, so the
+// graph preallocates for one and only growth makes room for the rest.
+class undeclared_burst_node : public alternating_burst_node {
+public:
+  using alternating_burst_node::alternating_burst_node;
+  // Declare one publication while publishing a burst.
+  std::size_t max_publications_per_delivery() const override { return 1; }
 };
 
 // A registered payload that owns heap storage and reports it, as a plugin's
@@ -18734,6 +18743,7 @@ static const bool snapshot_probe_kinds_registered = [] {
   add.operator()<large_send_join>("test_large_send_join");
   add.operator()<bit_reader_join>("test_bit_reader_join");
   add.operator()<alternating_burst_node>("test_alternating_burst");
+  add.operator()<undeclared_burst_node>("test_undeclared_burst");
   add.operator()<large_payload_join<window_send_payload>>(
       "test_window_send_join");
   add.operator()<large_payload_join<window_rows>>("test_window_rows_join");
@@ -18811,19 +18821,19 @@ TEST(DecodingTaskGraph, IndexedProducerPreallocatesFewSnapshotsPerRecord) {
             }));
 } // end - TEST(IndexedProducerPreallocatesFewSnapshotsPerRecord)
 
-// T's burst lets J fire many times in one record. With one worker, which
-// takes events in the order they were queued, every fire runs before K's
-// deliveries do, so J's wire to K needs more snapshots than its pool starts
-// with. The pool grows rather than fail, every delivery reads its own
-// value, and J's FINAL flush says so once.
-TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+// Streams two shots through A -> T -> J -> K, where T, of kind
+// @p burst_kind, publishes a burst of indices from each delivery, so J
+// fires many times in one record. With one worker, which takes events in
+// the order they were queued, every fire runs before K's deliveries do.
+// Every delivery must read its own value. Returns the snapshot warnings.
+static std::vector<std::string>
+stream_burst_shots(const std::string &burst_kind) {
   namespace logging = cudaq::qec::detail;
-  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
   auto probe = std::make_shared<pipeline_probe>();
   active_pipeline_probe = probe;
   std::vector<task_graph_node_config> nodes;
   nodes.push_back(pipeline_node("A", "source"));
-  nodes.push_back(kind_node("T", "test_alternating_burst"));
+  nodes.push_back(kind_node("T", burst_kind));
   nodes.push_back(index_node("J", "join"));
   nodes.push_back(kind_node("K", "test_bit_reader_join"));
   auto graph = decoding_task_graph::from_topology(
@@ -18835,7 +18845,7 @@ TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
        {"J", "output", "K", "a"},
        {"A", "output", "output", "input"}},
       {.async_streaming = true, .async_num_workers = 1});
-  ASSERT_TRUE(graph->supports_streaming())
+  EXPECT_TRUE(graph->supports_streaming())
       << graph->streaming_incompatibility_reason();
   std::mutex mutex;
   std::vector<std::string> warnings;
@@ -18870,8 +18880,33 @@ TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
   } // end - for(shot)
   logging::flush_logs();
   logging::clear_forwarder();
-  ASSERT_EQ(warnings.size(), 1u);
-  EXPECT_NE(warnings[0].find("grew past"), std::string::npos) << warnings[0];
+  return warnings;
+} // end - stream_burst_shots()
+
+// J fires once for each value of T's burst, so its wire to K is
+// preallocated for the burst and never grows.
+TEST(DecodingTaskGraph, ABurstFitsItsPreallocatedSnapshots) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings = stream_burst_shots("test_alternating_burst");
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+}
+
+// A burst T does not declare runs dry both T's own pool and J's, which
+// fires once per value. Each pool grows rather than fail, every delivery
+// reads its own value, and each node's FINAL flush says so once, by name.
+TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings = stream_burst_shots("test_undeclared_burst");
+  ASSERT_EQ(warnings.size(), 2u) << ::testing::PrintToString(warnings);
+  for (const std::string id : {"T", "J"})
+    EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(),
+                            [&](const std::string &warning) {
+                              return warning.find("snapshots of node '" + id +
+                                                  "' grew past") !=
+                                     std::string::npos;
+                            }),
+              1)
+        << id << ": " << ::testing::PrintToString(warnings);
 } // end - TEST(DeliverySnapshotsGrowAndSaySoOnce)
 
 // A value reports the bytes a copy of it takes: the built-in and window
@@ -19265,7 +19300,7 @@ TEST(DecodingTaskGraph, IndexedJoinHandlesManyInstancesPerRecord) {
 // With T stopped after 3 instances, J's later instances wait on their
 // required input until FINAL resolves them, more than the join table's
 // preallocation: it grows rather than fail, and its FINAL flush says so,
-// outside the lock. The grown table serves the next shot, which says
+// naming J, outside the lock. The grown table serves the next shot, which says
 // nothing.
 TEST(DecodingTaskGraph, IndexedJoinGrowsAndSaysSoOnce) {
   namespace logging = cudaq::qec::detail;
@@ -19297,7 +19332,8 @@ TEST(DecodingTaskGraph, IndexedJoinGrowsAndSaysSoOnce) {
   logging::flush_logs();
   logging::clear_forwarder();
   ASSERT_EQ(warnings.size(), 1u);
-  EXPECT_NE(warnings[0].find("grew past its"), std::string::npos)
+  EXPECT_NE(warnings[0].find("join table of node 'J' grew past its"),
+            std::string::npos)
       << warnings[0];
 }
 

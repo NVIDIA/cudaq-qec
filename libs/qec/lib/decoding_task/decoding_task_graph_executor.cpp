@@ -719,7 +719,8 @@ struct decoding_task_graph::impl::record_scheduler {
     }
     if (copy_outputs)
       std::fill(copy_publications.begin(), copy_publications.end(), 1);
-    const auto replay_capacity = plan_delivery_storage(event_capacity);
+    const auto replay_capacity =
+        plan_delivery_storage(event_capacity, publications);
     node_deliveries_seen.assign(N, 0);
     for (auto &c : contexts) {
       c.slots.resize(event_capacity);
@@ -2099,9 +2100,9 @@ struct decoding_task_graph::impl::record_scheduler {
           join_grew[event.node] = growth::reported;
       }
       if (grew)
-        CUDA_QEC_WARN("decoding_task_graph: the join table of node {} grew "
-                      "past its {} preallocated entries",
-                      owner.streaming_nodes[event.node].node_index,
+        CUDA_QEC_WARN("decoding_task_graph: the join table of node '{}' "
+                      "grew past its {} preallocated entries",
+                      owner.streaming_nodes[event.node].id,
                       join_home[event.node]);
     } // end - if(indexed(event.node))
     flush_node(c, id, event);
@@ -2119,9 +2120,10 @@ struct decoding_task_graph::impl::record_scheduler {
         snapshot_grew[event.node] = growth::reported;
     }
     if (snapshots_grew) // every wire of the node starts with the same count
-      CUDA_QEC_WARN("decoding_task_graph: delivery snapshots of node {} grew "
-                    "past their {} preallocated buffers per wire and record",
-                    node_idx,
+      CUDA_QEC_WARN("decoding_task_graph: delivery snapshots of node '{}' "
+                    "grew past their {} preallocated buffers per wire and "
+                    "record",
+                    owner.streaming_nodes[event.node].id,
                     wire_snapshots[static_cast<std::size_t>(
                         owner.streaming_wires_from[node_idx].front().id)]);
     // Release dependents after both queued and deferred deliveries drain.
@@ -2314,9 +2316,12 @@ private:
   // most one batch per wire.
   // Size snapshot pools into wire_snapshots: a serial path's one batch, or
   // else a batch for each copy of the producer or of its widest consumer
-  // plus one waiting on them, which grow_wire_pool_locked() extends when it
-  // falls short.
-  std::size_t plan_delivery_storage(std::size_t event_capacity) {
+  // plus one waiting on them, for each fire one delivery of its producers
+  // makes (@p publications, as the join tables count them), which
+  // grow_wire_pool_locked() extends when it falls short.
+  std::size_t
+  plan_delivery_storage(std::size_t event_capacity,
+                        const std::vector<std::size_t> &publications) {
     std::size_t replay_capacity = 0;
     const auto drop_fanout = count_drop_fanout();
     std::size_t prefix_drops = 0;
@@ -2336,7 +2341,7 @@ private:
       const auto &values = owner.streaming_wires_from[entry.node_index];
       const auto &completions = owner.completion_wires_from[entry.node_index];
       const auto &producers = owner.streaming_producers[si];
-      const auto publications = std::max(
+      const auto own = std::max(
           std::size_t{1}, entry.capability->max_publications_per_delivery());
       // A single ordered input keeps its subtree attached to the one
       // publication that feeds it. FINAL also drains a producer's deliveries
@@ -2345,9 +2350,9 @@ private:
           owner.streaming_node_has_raw_input[si] ||
           (!pooled(si) && !indexed(si) && producers.size() == 1 &&
            single_publication[producers.front()]);
-      single_publication[si] = one_batch && publications == 1;
+      single_publication[si] = one_batch && own == 1;
       std::size_t batch_count = 0;
-      add_batches(batch_count, one_batch ? 1 : event_capacity, publications);
+      add_batches(batch_count, one_batch ? 1 : event_capacity, own);
       add_batches(replay_capacity, batch_count,
                   values.size() + completions.size());
       if (copy_publications[si]) {
@@ -2357,10 +2362,15 @@ private:
               copies,
               owner.streaming_nodes[owner.streaming_by_node[wire.to_node]]
                   .replicas.size());
+        // The node fires once for each value a producer's delivery
+        // publishes.
+        std::size_t inflow = 1;
+        for (const auto producer : producers)
+          inflow = std::max(inflow, publications[producer]);
+        std::size_t batches = 0;
         std::size_t snapshots = 0;
-        add_batches(snapshots,
-                    one_batch ? 1 : std::min(event_capacity, copies + 1),
-                    publications);
+        add_batches(batches, std::min(event_capacity, copies + 1), inflow);
+        add_batches(snapshots, one_batch ? 1 : batches, own);
         for (const auto &wire : values)
           wire_snapshots[wire.id] = snapshots;
       }
