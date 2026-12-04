@@ -338,12 +338,31 @@ bool unchecked_seam(const window_schedule &s,
          });
 }
 
+// Whether window w may change a row of round q: a fault of its own rounds
+// touches the row, and it commits, imports or sends the round. These are
+// the rows predecode_reach() allows a predecoder. own and incoming are as
+// for finalizes().
+bool reaches(const scheduled_window &w, std::int64_t q, bool own,
+             bool incoming) {
+  if (!(own && contains(w.rounds, q)) &&
+      !(incoming && contains(w.rounds, q - 1)))
+    return false;
+  if (contains(w.commit, q) || contains(w.output.imports, q))
+    return true;
+  for (const auto &send : w.sends)
+    if (std::any_of(send.rounds.begin(), send.rounds.end(),
+                    [&](round_range r) { return contains(r, q); }))
+      return true;
+  return false;
+} // end - reaches()
+
 // F1 and F3 on every row that some fault touches, in row order. The faults
 // on a row are round q's and round q - 1's, each named by its first column.
 // F2 needs no check: check_commits() has already found every detectable
 // fault committed once, so each fault on the row is the finalizer's column
-// or committed by another window. A row only @p unchecked layers hold may
-// have no finalizer; it is appended to @p unfinalized, when given.
+// or committed by another window. Then every window that may change the
+// row sends its round to the finalizer. A row only @p unchecked layers hold
+// may have no finalizer; it is appended to @p unfinalized, when given.
 void check_rows(const experiment_template &t, const window_schedule &s,
                 const round_windows &index,
                 const std::vector<const chunk_touch *> &touch,
@@ -399,6 +418,16 @@ void check_rows(const experiment_template &t, const window_schedule &s,
                    std::to_string(q));
         }
       } // end - for(faults)
+      for (const auto w : index.holders[q]) {
+        const auto &p = s.windows[w];
+        if (w != finalizers.front() &&
+            reaches(p, round, faults[0].second >= 0, faults[1].second >= 0) &&
+            !sends_round(p, f, round))
+          reject(row() + ", finalized by " + name(f) + ": " + name(p) +
+                 " commits, imports or sends its round, but no send of " +
+                 name(p) + " to " + name(f) + " covers round " +
+                 std::to_string(q));
+      }
     } // end - for(i)
   } // end - for(q)
 } // end - check_rows()

@@ -2050,6 +2050,25 @@ TEST(Commitment, RejectsAMissingSendEdge) {
                "A[0] commits fault", "no send of A[0] to B[1] covers round 2");
 }
 
+// A window hands every row of the rounds it commits, imports or sends to
+// the window that finalizes it, so that whatever it changes there is seen.
+// Here A sends both of its buffers whole. Without the edge that carries
+// the leading one to B[k], which finalizes its rows, what A changed there
+// would be lost.
+TEST(Commitment, RejectsASendThatMissesItsRowsFinalizer) {
+  auto requests = layered(2, 2, 3);
+  requests.a.sends = {{"forward", send_mode::delta, {{2, 4}}},
+                      {"backward", std::nullopt, {}},
+                      {"lead", send_mode::delta, {{-2, 0}}}};
+  auto g = parallel_graph(requests);
+  const auto spec = arbitrary_memory_spec(5);
+  expect_error([&] { validate(spec, g); }, "validate_commitment: row",
+               "finalized by B[1]", "A[1] commits, imports or sends its round",
+               "no send of A[1] to B[1] covers round 3");
+  g.edges.push_back({"A", "lead", "B", "receive_2", 0});
+  validate(spec, g);
+} // end - TEST(Commitment, RejectsASendThatMissesItsRowsFinalizer)
+
 // F4: a second layer commits a round the sliding window commits, and sends
 // it a delta there, so every row still has one finalizer and sees every
 // commit on it. Every fault touches its own round only.
@@ -4265,17 +4284,18 @@ TEST(DecodeWindowCore, AMissingResidualIsRejected) {
 } // end - TEST(DecodeWindowCore, AMissingResidualIsRejected)
 
 // A graph reserves a predecode_result's copies by the bytes they own: the
-// detectors and the two vectors its predecoder fills.
+// detectors and the three vectors its predecoder fills.
 TEST(PredecodeWindowCore, AResultCountsTheVectorsItOwns) {
   predecode_result result;
   result.detectors.assign(20, 0);
-  result.estimate.assign(30, 0);
   result.residual.assign(20, 0);
+  result.delta.assign(20, 0);
+  result.frame.assign(3, 0);
   EXPECT_EQ(edge_value_storage<predecode_result>::bytes(result),
-            sizeof(result) + 70);
+            sizeof(result) + 63);
   EXPECT_EQ(edge_value_storage<predecode_result>::bytes(predecode_result{}),
             sizeof(predecode_result));
-}
+} // end - TEST(PredecodeWindowCore, AResultCountsTheVectorsItOwns)
 
 // A predecode_window core without a predecoder applies a window's receives
 // and hands its detectors on, and a decode_window core decodes what it is
@@ -4299,6 +4319,7 @@ TEST(PredecodeWindowCore, HandsOnWhatAFireWouldDecode) {
                             "single_error_lut", {}, 1);
   // No predecoder: the core only receives.
   predecode_window_core pre(store, context, g.layers[1].request, "", {},
+                            predecode_form::parity_check,
                             predecode_variants::all, 1);
   ingest_core ingest(context,
                      {{g.layers[0].request, 4}, {g.layers[1].request, 4}});
@@ -4332,7 +4353,7 @@ TEST(PredecodeWindowCore, HandsOnWhatAFireWouldDecode) {
   EXPECT_EQ(result.variant, rows.variant);
   EXPECT_EQ(result.first_row, rows.first_row);
   EXPECT_EQ(result.detectors, bytes(want.detectors));
-  EXPECT_TRUE(result.estimate.empty());
+  EXPECT_TRUE(result.residual.empty());
   EXPECT_EQ(bytes(got.detectors), bytes(want.detectors));
   EXPECT_EQ(got.k, want.k);
   EXPECT_EQ(got.commit, want.commit);
@@ -4484,110 +4505,290 @@ syndrome_of(const decoding_window &w,
 
 } // namespace
 
-// A predecoder's estimate is made hard, and its residual is what the
-// estimate leaves of the detectors: nothing of a fault it finds, and all of
-// them when it finds none. One that does not converge, or a window without
-// one, predecodes nothing.
+// A predecoder that returns fault columns leaves what they do not explain
+// of the detectors, and commits those the window commits: a fault of the
+// commit zone gives its detectors as the delta and its observables as the
+// frame, and one of a buffer gives neither. One that finds nothing leaves
+// every detector. One that does not converge, or a window without one,
+// predecodes nothing.
 TEST(PredecodeWindow, LeavesWhatItsDecoderDoesNotExplain) {
   const auto w = predecode_test_window();
+  const auto o = w.model.o.to_nested_csc();
   const auto c = w.commit_columns.begin;
   const auto detectors = syndrome_of(w, {c});
   const auto lut = make_window_decoder(w, "single_error_lut");
   const auto blind = make_window_decoder(w, "blind_decoder");
+  const std::vector<std::uint8_t> no_rows(detectors.size(), 0);
+  const std::vector<std::uint8_t> no_flips(w.model.o.num_rows(), 0);
   std::vector<float_t> syndrome(w.model.h.num_rows());
+  std::vector<std::uint32_t> fired;
   std::vector<std::uint8_t> residual;
-  std::vector<std::uint8_t> estimate;
-  std::vector<std::uint8_t> found(w.model.h.num_cols(), 0);
-  found[c] = 1;
+  std::vector<std::uint8_t> delta;
+  std::vector<std::uint8_t> frame;
+  auto flips = no_flips;
+  for (const auto observable : o[c])
+    flips[observable] ^= 1;
+  ASSERT_GT(w.commit_columns.begin, 0u);
 
-  ASSERT_TRUE(
-      predecode_window(w, lut.get(), detectors, syndrome, residual, estimate));
-  EXPECT_EQ(estimate, found);
-  EXPECT_EQ(residual, std::vector<std::uint8_t>(detectors.size(), 0));
+  ASSERT_TRUE(predecode_window(w, lut.get(), detectors, syndrome, fired,
+                               residual, delta, frame));
+  EXPECT_EQ(residual, no_rows);
+  EXPECT_EQ(delta, detectors);
+  EXPECT_EQ(frame, flips);
 
-  ASSERT_TRUE(predecode_window(w, blind.get(), detectors, syndrome, residual,
-                               estimate));
-  EXPECT_EQ(estimate, std::vector<std::uint8_t>(found.size(), 0));
+  // Column 0 is a fault of the leading buffer.
+  ASSERT_TRUE(predecode_window(w, lut.get(), syndrome_of(w, {0}), syndrome,
+                               fired, residual, delta, frame));
+  ASSERT_EQ(fired, std::vector<std::uint32_t>{0});
+  EXPECT_EQ(residual, no_rows);
+  EXPECT_EQ(delta, no_rows);
+  EXPECT_EQ(frame, no_flips);
+
+  ASSERT_TRUE(predecode_window(w, blind.get(), detectors, syndrome, fired,
+                               residual, delta, frame));
   EXPECT_EQ(residual, detectors);
+  EXPECT_EQ(delta, no_rows);
+  EXPECT_EQ(frame, no_flips);
 
   blind_decoder::converges = false;
-  EXPECT_FALSE(predecode_window(w, blind.get(), detectors, syndrome, residual,
-                                estimate));
+  EXPECT_FALSE(predecode_window(w, blind.get(), detectors, syndrome, fired,
+                                residual, delta, frame));
   blind_decoder::converges = true;
-  EXPECT_TRUE(estimate.empty());
   EXPECT_TRUE(residual.empty());
-  EXPECT_FALSE(
-      predecode_window(w, nullptr, detectors, syndrome, residual, estimate));
-  EXPECT_TRUE(estimate.empty());
+  EXPECT_TRUE(delta.empty());
+  EXPECT_TRUE(frame.empty());
+  EXPECT_FALSE(predecode_window(w, nullptr, detectors, syndrome, fired,
+                                residual, delta, frame));
+  EXPECT_TRUE(residual.empty());
 
   syndrome.pop_back();
   expect_error(
       [&] {
-        predecode_window(w, lut.get(), detectors, syndrome, residual, estimate);
+        predecode_window(w, lut.get(), detectors, syndrome, fired, residual,
+                         delta, frame);
       },
       "predecode_window: expected " + std::to_string(detectors.size()) +
           " detectors and as much scratch");
 } // end - TEST(PredecodeWindow, LeavesWhatItsDecoderDoesNotExplain)
 
-// A predecoded window's estimate is the predecoder's XOR the inner
-// decoder's, which decodes the residual, and it is committed against the
-// window's detectors as one decoder's would be. A zero residual is not
-// decoded at all.
+// A predecoded window's decoder decodes the residual, and the predecoder's
+// delta and frame are added to what it commits: the frame and the sends are
+// those of one decoder that found both faults. The decoder must explain the
+// residual, and is not asked to decode a zero one.
 TEST(PredecodeWindow, TheInnerDecoderFinishesWhatIsLeft) {
   const auto w = predecode_test_window();
+  const auto o = w.model.o.to_nested_csc();
   const auto c1 = w.commit_columns.begin;
   const auto c2 = w.commit_columns.end - 1;
   const auto detectors = syndrome_of(w, {c1, c2});
+  const auto delta = syndrome_of(w, {c1});
+  const auto residual = syndrome_of(w, {c2});
+  const std::vector<std::uint8_t> nothing(detectors.size(), 0);
   const auto inner = make_window_decoder(w, "single_error_lut");
   const auto failing = make_window_decoder(w, "failing_lut");
   auto ws = make_window_workspace(w);
-  std::vector<std::uint8_t> predecoded(w.model.h.num_cols(), 0);
-  predecoded[c1] = 1;
-  ASSERT_NE(syndrome_of(w, {c1}), syndrome_of(w, {c2}));
+  std::vector<std::uint8_t> frame(w.model.o.num_rows(), 0);
+  std::vector<std::uint8_t> both(w.model.o.num_cols(), 0);
+  for (const auto observable : o[c1])
+    frame[observable] ^= 1;
+  ASSERT_NE(delta, residual);
 
   // The predecoder found c1; the inner decoder is left c2's detectors.
-  solve_predecoded_window(w, inner.get(), detectors, syndrome_of(w, {c2}),
-                          predecoded, ws);
+  solve_predecoded_window(w, inner.get(), detectors, residual, delta, frame,
+                          ws);
   EXPECT_TRUE(ws.solution.converged);
   EXPECT_TRUE(ws.solution.satisfied);
-  EXPECT_EQ(ws.solution.estimate[c1], 1);
-  EXPECT_EQ(
-      std::count(ws.solution.estimate.begin(), ws.solution.estimate.end(), 1),
-      2);
-  const auto committed = commit_window(w, detectors, ws.solution.estimate);
+  both.assign(ws.solution.estimate.begin(), ws.solution.estimate.end());
+  ASSERT_EQ(both[c1], 0);
+  ASSERT_EQ(both[c2], 1);
+  both[c1] = 1;
+  const auto committed = commit_window(w, detectors, both);
   EXPECT_EQ(ws.solution.outputs.frame, committed.frame);
   EXPECT_EQ(ws.solution.outputs.sends, committed.sends);
-  EXPECT_EQ(ws.solution.outputs.committed, committed.committed);
+
+  // The inner decoder must explain the residual, not the detectors.
+  solve_predecoded_window(w, nullptr, detectors, residual, delta, frame, ws);
+  EXPECT_FALSE(ws.solution.satisfied);
 
   // The predecoder found everything: the inner decoder is not asked.
   failing_lut::fail_next = true;
-  solve_predecoded_window(w, failing.get(), syndrome_of(w, {c1}),
-                          std::vector<std::uint8_t>(detectors.size(), 0),
-                          predecoded, ws);
+  solve_predecoded_window(w, failing.get(), delta, nothing, delta, frame, ws);
   EXPECT_TRUE(ws.solution.satisfied);
-  EXPECT_EQ(std::vector<std::uint8_t>(ws.solution.estimate.begin(),
-                                      ws.solution.estimate.begin() +
-                                          predecoded.size()),
-            predecoded);
-  EXPECT_THROW(solve_predecoded_window(w, failing.get(), detectors,
-                                       syndrome_of(w, {c2}), predecoded, ws),
+  EXPECT_EQ(ws.solution.outputs.frame, frame);
+  EXPECT_THROW(solve_predecoded_window(w, failing.get(), detectors, residual,
+                                       delta, frame, ws),
                std::runtime_error);
   failing_lut::fail_next = false;
 
-  predecoded.pop_back();
+  frame.push_back(0);
   expect_error(
       [&] {
-        solve_predecoded_window(w, inner.get(), detectors, syndrome_of(w, {c2}),
-                                predecoded, ws);
+        solve_predecoded_window(w, inner.get(), detectors, residual, delta,
+                                frame, ws);
       },
       "solve_predecoded_window: expected " + std::to_string(detectors.size()) +
-          " detectors, as many residual "
-          "rows and " +
-          std::to_string(w.model.h.num_cols()) + " predecoded columns");
+          " detectors, as many residual and delta rows and " +
+          std::to_string(w.model.o.num_rows()) + " observables");
 } // end - TEST(PredecodeWindow, TheInnerDecoderFinishesWhatIsLeft)
 
+// A model predecoder for tests. It finds a fault only when the detectors
+// are exactly those of one whole fault column: it asks for the window's
+// columns, so it never uses one the window has cut or a virtual one. It
+// returns that column's observables as its result and the detectors left
+// as residual_detectors. Unless told otherwise it says it converged.
+class whole_fault_oracle final : public decoder {
+public:
+  static inline bool converges = true;
+
+  whole_fault_oracle(decoder_init inputs, decoder_output_request output,
+                     const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output),
+        rows_(get_inputs().detector_error_matrix().to_nested_csc()),
+        flips_(get_inputs().observable_flips_matrix().to_nested_csc()),
+        whole_(rows_.size(), 1) {
+    for (const auto *key : {"truncated_columns", "virtual_columns"})
+      if (params.contains(key))
+        for (const auto c : params.get<std::vector<std::size_t>>(key))
+          whole_[c] = 0;
+  }
+
+  decoder_result decode(const std::vector<float_t> &syndrome) override {
+    decoder_result result;
+    std::vector<float_t> residual(syndrome.size(), 0.0);
+    std::vector<std::uint32_t> fired;
+    cudaqx::heterogeneous_map auxiliary;
+    result.converged = converges;
+    result.result.assign(get_inputs().num_observables(), 0.0);
+    for (std::size_t r = 0; r < syndrome.size(); ++r)
+      if (convert_soft_to_hard(syndrome[r])) {
+        fired.push_back(static_cast<std::uint32_t>(r));
+        residual[r] = 1.0;
+      }
+    for (std::size_t c = 0; !fired.empty() && c < rows_.size(); ++c)
+      if (whole_[c] && rows_[c] == fired) {
+        for (const auto observable : flips_[c])
+          result.result[observable] = 1.0;
+        std::fill(residual.begin(), residual.end(), 0.0);
+        break;
+      }
+    auxiliary.insert("residual_detectors", std::move(residual));
+    result.opt_results = std::move(auxiliary);
+    return result;
+  } // end - decode()
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      whole_fault_oracle,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<whole_fault_oracle>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+
+private:
+  std::vector<std::vector<std::uint32_t>> rows_;  ///< Detectors, by column
+  std::vector<std::vector<std::uint32_t>> flips_; ///< Observables, by column
+  std::vector<std::uint8_t> whole_; ///< Columns that are whole faults
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(whole_fault_oracle)
+
+// It lists truncated_columns, which is how a decoder asks for the window's
+// columns.
+struct whole_fault_oracle_schema_registrar {
+  whole_fault_oracle_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"whole_fault_oracle",
+         {{"truncated_columns", k::f64_vec}, {"virtual_columns", k::f64_vec}}});
+  }
+};
+static whole_fault_oracle_schema_registrar whole_fault_oracle_schema;
+
+// A row is in a predecoder's reach only where a fault of its window's own
+// rounds touches it. Here one fault a round flips only the next round's
+// detector 0, so of the round B imports, only that detector's row is B's
+// to change: A finalizes the others, and B has no column on them. B's own
+// rows, all committed, are in reach.
+TEST(PredecodeWindow, ReachHoldsOnlyRowsTheWindowsFaultsTouch) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(next_only_spec());
+  const auto b = window_from_dem_chunks(tmpl, layered(2, 2, 3).b, 1, 20);
+  const auto reach = predecode_reach(b);
+  ASSERT_EQ(reach.size(), b.num_own_rows + 4);
+  for (std::size_t r = 0; r < reach.size(); ++r)
+    EXPECT_EQ(reach[r], r <= b.num_own_rows ? 1 : 0) << "row " << r;
+}
+
+// A model predecoder returns observables and the detectors it leaves. A
+// fault it finds in the commit zone is taken whole: its detectors are the
+// delta and its observables the frame. What it changes outside
+// the rows its window finalizes or sends is discarded, as is a result it
+// did not converge on. A decoder that returns only fault columns cannot
+// be one.
+TEST(PredecodeWindow, ModelPredecodeKeepsWhatIsInItsReach) {
+  const auto w = predecode_test_window();
+  const auto h = w.model.h.to_nested_csc();
+  const auto o = w.model.o.to_nested_csc();
+  const auto dec = make_window_model_predecoder(w, "whole_fault_oracle");
+  const auto reach = predecode_reach(w);
+  std::vector<float_t> syndrome(w.model.h.num_rows());
+  std::vector<std::uint8_t> residual;
+  std::vector<std::uint8_t> delta;
+  std::vector<std::uint8_t> frame;
+  // A fault the window commits that flips an observable, and a whole fault
+  // of the leading buffer, whose rows the window neither finalizes nor
+  // sends.
+  std::size_t committed = w.commit_columns.begin;
+  std::size_t buffered = 0;
+  while (committed < w.commit_columns.end && o[committed].empty())
+    ++committed;
+  ASSERT_LT(committed, w.commit_columns.end);
+  while (buffered < w.commit_columns.begin &&
+         std::any_of(
+             h[buffered].begin(), h[buffered].end(),
+             [&](std::uint32_t row) { return reach[row]; }))
+    ++buffered;
+  ASSERT_LT(buffered, w.commit_columns.begin);
+  ASSERT_EQ(reach.size(), w.model.h.num_rows());
+
+  ASSERT_TRUE(predecode_window_model(w, dec.get(), syndrome_of(w, {committed}),
+                                     reach, syndrome, residual, delta, frame));
+  EXPECT_EQ(residual, std::vector<std::uint8_t>(syndrome.size(), 0));
+  EXPECT_EQ(delta, syndrome_of(w, {committed}));
+  EXPECT_EQ(frame.size(), w.model.o.num_rows());
+  for (const auto observable : o[committed])
+    EXPECT_EQ(frame[observable], 1);
+
+  // The same decoder finds the buffer's fault, but that is out of reach.
+  EXPECT_FALSE(predecode_window_model(w, dec.get(), syndrome_of(w, {buffered}),
+                                      reach, syndrome, residual, delta, frame));
+  EXPECT_TRUE(residual.empty());
+  EXPECT_TRUE(delta.empty());
+  EXPECT_TRUE(frame.empty());
+  // With every row in reach it is kept.
+  EXPECT_TRUE(predecode_window_model(w, dec.get(), syndrome_of(w, {buffered}),
+                                     std::vector<std::uint8_t>(reach.size(), 1),
+                                     syndrome, residual, delta, frame));
+  EXPECT_EQ(residual, std::vector<std::uint8_t>(syndrome.size(), 0));
+  EXPECT_EQ(delta, syndrome_of(w, {buffered}));
+
+  whole_fault_oracle::converges = false;
+  EXPECT_FALSE(predecode_window_model(w, dec.get(), syndrome_of(w, {committed}),
+                                      reach, syndrome, residual, delta, frame));
+  whole_fault_oracle::converges = true;
+  EXPECT_TRUE(residual.empty());
+  EXPECT_FALSE(predecode_window_model(w, nullptr, syndrome_of(w, {committed}),
+                                      reach, syndrome, residual, delta, frame));
+
+  // A decoder that returns only faults refuses the request itself.
+  expect_error([&] { make_window_model_predecoder(w, "single_error_lut"); },
+               "does not produce auxiliary outputs");
+} // end - TEST(PredecodeWindow, ModelPredecodeKeepsWhatIsInItsReach)
+
 // A predecode_window core runs its predecoder on the received window and
-// hands on the estimate and what it leaves, and a decode_window core
+// hands on what it commits and what it leaves, and a decode_window core
 // decodes that as the window itself. With variants bulk only a bulk window
 // is predecoded, and a predecoder that does not converge predecodes none.
 TEST(PredecodeWindowCore, PredecodesAReceivedWindow) {
@@ -4603,12 +4804,14 @@ TEST(PredecodeWindowCore, PredecodesAReceivedWindow) {
   decode_window_core direct(store, context, request, "single_error_lut", {}, 1);
   decode_window_core handed(store, context, request, "single_error_lut", {}, 1);
   predecode_window_core every(store, context, request, "blind_decoder", {},
+                              predecode_form::parity_check,
                               predecode_variants::all, 1);
   predecode_window_core bulk(store, context, request, "blind_decoder", {},
+                             predecode_form::parity_check,
                              predecode_variants::bulk, 1);
-  predecode_window_core counting(store, context, request,
-                                 "allocation_counting_lut", {},
-                                 predecode_variants::all, 1);
+  predecode_window_core counting(
+      store, context, request, "allocation_counting_lut", {},
+      predecode_form::parity_check, predecode_variants::all, 1);
   ingest_core ingest(context, {{request, 4}});
   std::vector<std::uint8_t> m(context->measurement_offset(R, R));
   predecode_result result;
@@ -4634,21 +4837,21 @@ TEST(PredecodeWindowCore, PredecodesAReceivedWindow) {
       every.fire(0, rows, {}, result);
       EXPECT_EQ(result.detectors, detectors);
       EXPECT_EQ(result.residual, detectors);
-      EXPECT_FALSE(result.estimate.empty());
-      EXPECT_EQ(result.estimate,
-                std::vector<std::uint8_t>(result.estimate.size(), 0));
+      EXPECT_EQ(result.delta, std::vector<std::uint8_t>(detectors.size(), 0));
+      EXPECT_EQ(result.frame,
+                std::vector<std::uint8_t>(context->num_observables(), 0));
       const auto &got = handed.fire(0, result);
       EXPECT_EQ(got.solution->estimate, want.solution->estimate);
       EXPECT_EQ(got.solution->outputs.frame, want.solution->outputs.frame);
       EXPECT_EQ(got.solution->satisfied, want.solution->satisfied);
 
       bulk.fire(0, rows, {}, result);
-      EXPECT_EQ(result.estimate.empty(), !rows.variant.bulk());
+      EXPECT_EQ(result.residual.empty(), !rows.variant.bulk());
 
       blind_decoder::converges = false;
       every.fire(0, rows, {}, result);
       blind_decoder::converges = true;
-      EXPECT_TRUE(result.estimate.empty());
+      EXPECT_TRUE(result.delta.empty());
       EXPECT_TRUE(result.residual.empty());
 
       // Once the result has held a window, a fire allocates only what its
@@ -4665,10 +4868,11 @@ TEST(PredecodeWindowCore, PredecodesAReceivedWindow) {
   EXPECT_GT(seen_other, 0u);
 
   // What a decode_window core is handed must fit its variant.
-  result.estimate.assign(3, 0);
+  result.delta.assign(3, 0);
   expect_error([&] { handed.fire(0, result); },
-               "predecode result holds 3 estimates and " +
-                   std::to_string(result.residual.size()) + " residual rows");
+               "predecode result holds " +
+                   std::to_string(result.residual.size()) +
+                   " residual rows, 3 delta rows");
 } // end - TEST(PredecodeWindowCore, PredecodesAReceivedWindow)
 
 // verify_residual. With fail, a fire whose solution leaves a detector
@@ -6862,11 +7066,11 @@ logical_measurements(const decoding_task_graph &graph) {
 
 // The graph @p graph, of layout @p g over wide_readout_spec(), streams
 // single faults in records of @p record measurements (the graph's round
-// for 0) as the reference decodes them, at every shot length up to 60: its
-// corrections match the reference's frame, and its logical measurements, if
-// any, that frame applied to the raw logical value.
+// for 0) as the reference decodes them, at every shot length up to
+// @p longest: its corrections match the reference's frame, and its logical
+// measurements, if any, that frame applied to the raw logical value.
 void expect_graph_streams(decoding_task_graph &graph, const window_graph &g,
-                          std::size_t record) {
+                          std::size_t record, std::size_t longest = 60) {
   const auto spec = wide_readout_spec();
   const experiment_template tmpl(spec);
   std::size_t flipped = 0; // shots whose expected value is not zero
@@ -6874,7 +7078,7 @@ void expect_graph_streams(decoding_task_graph &graph, const window_graph &g,
       << graph.streaming_incompatibility_reason();
   if (record == 0)
     record = graph.get_num_msyn_per_round();
-  for (auto R = tmpl.min_rounds(); R <= 60; ++R) {
+  for (auto R = tmpl.min_rounds(); R <= longest; ++R) {
     SCOPED_TRACE("R=" + std::to_string(R));
     parallel_window_reference reference(spec, g, R, "single_error_lut");
     const auto &s = reference.model();
@@ -6951,11 +7155,13 @@ void expect_sliding_streams(const task_graph_options &options,
 // window and its receives, predecodes with @p predecoder, on its bulk
 // windows alone for @p variants bulk, and hands the node the result. Nodes
 // stay in topological order, each new one just before the node it feeds.
+// @p residual_from says what the predecoder returns.
 void predecode_layers(std::vector<task_graph_node_config> &nodes,
                       std::vector<task_graph_edge> &edges,
                       const std::vector<std::string> &layers,
                       std::size_t in_flight, const std::string &predecoder,
-                      const std::string &variants) {
+                      const std::string &variants,
+                      const std::string &residual_from) {
   std::vector<task_graph_node_config> ordered;
   for (auto &node : nodes) {
     task_graph_node_config pre;
@@ -6969,7 +7175,7 @@ void predecode_layers(std::vector<task_graph_node_config> &nodes,
     pre.decoder_type = predecoder;
     // The receives are the predecode_window node's.
     pre.node_params = node.node_params;
-    pre.node_params.insert("residual_from", std::string("parity_check"));
+    pre.node_params.insert("residual_from", residual_from);
     if (!variants.empty())
       pre.node_params.insert("variants", variants);
     node.node_params = {};
@@ -6998,9 +7204,11 @@ struct predecoded_pattern {
   predecoded_pattern(const std::vector<std::string> &layers,
                      std::size_t pre_in_flight = 1, std::size_t in_flight = 1,
                      const std::string &predecoder = "single_error_lut",
-                     const std::string &variants = "") {
+                     const std::string &variants = "",
+                     const std::string &residual_from = "parity_check") {
     lower_parallel_window(pattern_node(spec, params, in_flight), nodes, edges);
-    predecode_layers(nodes, edges, layers, pre_in_flight, predecoder, variants);
+    predecode_layers(nodes, edges, layers, pre_in_flight, predecoder, variants,
+                     residual_from);
   }
 
   /// The edge into @p node's input @p input.
@@ -7031,8 +7239,10 @@ void expect_predecoded_pattern_streams(
     std::size_t in_flight, std::size_t record,
     const std::vector<std::string> &layers = {"P.A", "P.B"},
     const std::string &predecoder = "single_error_lut",
-    const std::string &variants = "") {
-  predecoded_pattern p(layers, pre_in_flight, in_flight, predecoder, variants);
+    const std::string &variants = "",
+    const std::string &residual_from = "parity_check") {
+  predecoded_pattern p(layers, pre_in_flight, in_flight, predecoder, variants,
+                       residual_from);
   const auto reference = lowered_graph(p.spec, p.params);
   auto graph = p.build(options);
   ASSERT_EQ(graph->get_num_logical_measurements(), 1u);
@@ -7186,6 +7396,186 @@ TEST(WindowedGraph, StreamsThePatternWithItsPredecoder) {
     expect_graph_streams(*graph, lowered_graph(spec, plain), 0);
   }
 } // end - TEST(WindowedGraph, StreamsThePatternWithItsPredecoder)
+
+namespace {
+
+// The parameters of a pattern over wide_readout_spec() whose predecoder is
+// the test model predecoder, with @p reach and @p buffer buffer rounds.
+cudaqx::heterogeneous_map model_pattern_params(const std::string &reach,
+                                               std::size_t buffer = 1) {
+  return {{"commit_rounds", std::size_t{2}},
+          {"buffer_rounds", buffer},
+          {"gap_rounds", std::size_t{3}},
+          {"predecoder", std::string("whole_fault_oracle")},
+          {"residual_from", std::string("model")},
+          {"predecoder_reach", reach}};
+}
+
+} // namespace
+
+// With predecoder_reach window a model predecoder may change any row of
+// its window, so layer A hands B what it changed in both buffers: its
+// forward send covers the whole trailing buffer, and a new send, lead,
+// covers the leading buffer, to B's same instance. Its windows' sends then
+// put every row in the predecoder's reach. With commit, the default, the
+// sends are the pattern's own and the leading buffer is out of reach.
+TEST(WindowedGraph, PatternWidensItsSendsForAModelPredecodersReach) {
+  using experimental::send_mode;
+  std::vector<task_graph_node_config> nodes;
+  std::vector<task_graph_node_config> plain_nodes;
+  auto edges = pattern_edges();
+  auto plain_edges = pattern_edges();
+  lower_parallel_window(
+      pattern_node(wide_readout_spec(), model_pattern_params("window")), nodes,
+      edges);
+  lower_parallel_window(
+      pattern_node(wide_readout_spec(), model_pattern_params("commit")),
+      plain_nodes, plain_edges);
+  const auto &a = nodes.at(0).windows.at(0).request;
+  const auto has = [](const std::vector<task_graph_edge> &all,
+                      const task_graph_edge &wanted) {
+    return std::find(all.begin(), all.end(), wanted) != all.end();
+  };
+  ASSERT_EQ(nodes.at(0).windows.at(0).layer, "A");
+  ASSERT_EQ(a.sends.size(), 3u);
+  EXPECT_EQ(a.sends[0].id, "forward");
+  EXPECT_EQ(a.sends[0].mode, send_mode::delta);
+  EXPECT_EQ(a.sends[0].rounds, (std::vector<round_range>{{2, 3}}));
+  EXPECT_EQ(a.sends[1].id, "backward");
+  EXPECT_FALSE(a.sends[1].mode.has_value());
+  EXPECT_EQ(a.sends[2].id, "lead");
+  EXPECT_EQ(a.sends[2].mode, send_mode::delta);
+  EXPECT_EQ(a.sends[2].rounds, (std::vector<round_range>{{-1, 0}}));
+  EXPECT_EQ(nodes.at(3).id, "P.B.pre");
+  EXPECT_EQ(nodes.at(3).node_params.get<std::size_t>("num_receives"), 3u);
+  EXPECT_EQ(nodes.at(3).node_params.get<std::string>("residual_from"), "model");
+  EXPECT_TRUE(has(edges, {"P.A", "lead", "P.B.pre", "receive_2"}));
+  EXPECT_TRUE(has(edges, {"P.A", "forward", "P.B.pre", "receive_0", -1}));
+
+  EXPECT_EQ(plain_nodes.at(0).windows.at(0).request.sends.size(), 2u);
+  {
+    const auto tmpl =
+        std::make_shared<const experiment_template>(wide_readout_spec());
+    const auto wide = predecode_reach(window_from_dem_chunks(tmpl, a, 1, 20));
+    const auto narrow = predecode_reach(window_from_dem_chunks(
+        tmpl, plain_nodes.at(0).windows.at(0).request, 1, 20));
+    EXPECT_EQ(std::count(wide.begin(), wide.end(), 0), 0);
+    EXPECT_GT(std::count(narrow.begin(), narrow.end(), 0), 0);
+  }
+  EXPECT_EQ(plain_nodes.at(3).node_params.get<std::size_t>("num_receives"), 2u);
+  EXPECT_FALSE(has(plain_edges, {"P.A", "lead", "P.B.pre", "receive_2"}));
+} // end - TEST(WindowedGraph, PatternWidensItsSendsForAModelPredecodersReach)
+
+// The pattern with a model predecoder streams as the reference decodes the
+// pattern without one, whichever reach it has: with window, what the
+// predecoder finds in a buffer is committed there and handed to the other
+// layer, and each fault is still corrected once. That holds with buffers of
+// 2 rounds and a gap of 3, where the trailing buffer of one A window and
+// the leading buffer of the next share a round, and with buffers as long as
+// the gap.
+TEST(WindowedGraph, StreamsThePatternWithAModelPredecoder) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const auto spec = wide_readout_spec();
+  const std::vector<std::pair<std::string, std::size_t>> cases{
+      {"commit", 1}, {"window", 1}, {"window", 2}, {"window", 3}};
+  for (const auto &[reach, buffer] : cases)
+    for (const auto &options : {task_graph_options{}, async}) {
+      const cudaqx::heterogeneous_map plain{{"commit_rounds", std::size_t{2}},
+                                            {"buffer_rounds", buffer},
+                                            {"gap_rounds", std::size_t{3}}};
+      SCOPED_TRACE(reach + " buffer " + std::to_string(buffer) +
+                   (options.async_streaming ? " async" : " sync"));
+      std::vector<task_graph_node_config> nodes;
+      nodes.push_back(
+          pattern_node(spec, model_pattern_params(reach, buffer), 4));
+      auto graph = decoding_task_graph::from_topology(std::move(nodes),
+                                                      pattern_edges(), options);
+      ASSERT_EQ(graph->get_num_logical_measurements(), 1u);
+      expect_graph_streams(*graph, lowered_graph(spec, plain), 0);
+    } // end - for(options)
+} // end - TEST(WindowedGraph, StreamsThePatternWithAModelPredecoder)
+
+#ifdef TRT_TEST_WINDOW_A_ONNX_PATH
+// A TensorRT engine that returns observables and residual detectors is a
+// model predecoder. An engine takes one input shape, so each layer names
+// its own, for its bulk windows only. These engines return no observable
+// and the detectors unchanged, so the pattern streams as the reference
+// decodes the pattern without a predecoder.
+TEST(WindowedGraph, StreamsThePatternWithATensorRTPredecoder) {
+  task_graph_options async;
+  int devices = 0;
+  cudaqx::heterogeneous_map params{
+      {"commit_rounds", std::size_t{2}},
+      {"buffer_rounds", std::size_t{1}},
+      {"gap_rounds", std::size_t{4}},
+      {"predecoder", std::string("trt_decoder")},
+      {"residual_from", std::string("model")},
+      {"predecoder_variants", std::string("bulk")}};
+  const cudaqx::heterogeneous_map plain{{"commit_rounds", std::size_t{2}},
+                                        {"buffer_rounds", std::size_t{1}},
+                                        {"gap_rounds", std::size_t{4}}};
+  const auto spec = wide_readout_spec();
+  if (!decoding::config::find_decoder_schema("trt_decoder"))
+    GTEST_SKIP() << "trt_decoder plugin not built in this configuration";
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+    GTEST_SKIP() << "No CUDA GPU available";
+  async.async_streaming = true;
+  for (const auto &[key, onnx] :
+       {std::pair{"predecoder_params_a", TRT_TEST_WINDOW_A_ONNX_PATH},
+        std::pair{"predecoder_params_b", TRT_TEST_WINDOW_B_ONNX_PATH}})
+    params.insert(key, cudaqx::heterogeneous_map{
+                           {"onnx_load_path", std::string(onnx)},
+                           {"engine_output_format",
+                            std::string("observables_and_residual_detectors")},
+                           {"use_cuda_graph", false}});
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pattern_node(spec, params, 2));
+    auto graph = decoding_task_graph::from_topology(std::move(nodes),
+                                                    pattern_edges(), options);
+    expect_graph_streams(*graph, lowered_graph(spec, plain), 0, 24);
+  }
+  // An engine of another window's shape is rejected when the graph is
+  // built: here layer B is given A's.
+  params.insert("predecoder_params_b",
+                params.get<cudaqx::heterogeneous_map>("predecoder_params_a"));
+  try {
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pattern_node(spec, params, 2));
+    decoding_task_graph::from_topology(std::move(nodes), pattern_edges(), {});
+    ADD_FAILURE() << "built with an engine of the wrong shape";
+  } catch (const std::exception &e) {
+    EXPECT_NE(std::string(e.what()).find("TRT output_size_per_sample (17)"),
+              std::string::npos)
+        << e.what();
+  }
+} // end - TEST(WindowedGraph, StreamsThePatternWithATensorRTPredecoder)
+#endif
+
+// A layer's own predecoder parameters stand in for the shared ones, so
+// each layer can name its own engine.
+TEST(WindowedGraph, PatternGivesEachLayerItsPredecoderParameters) {
+  cudaqx::heterogeneous_map params{
+      {"commit_rounds", std::size_t{2}},
+      {"buffer_rounds", std::size_t{1}},
+      {"gap_rounds", std::size_t{3}},
+      {"predecoder", std::string("multi_error_lut")},
+      {"residual_from", std::string("parity_check")}};
+  std::vector<task_graph_node_config> nodes;
+  auto edges = pattern_edges();
+  params.insert("predecoder_params",
+                cudaqx::heterogeneous_map{{"lut_error_depth", 1}});
+  params.insert("predecoder_params_b",
+                cudaqx::heterogeneous_map{{"lut_error_depth", 2}});
+  lower_parallel_window(pattern_node(wide_readout_spec(), params), nodes,
+                        edges);
+  ASSERT_EQ(nodes.at(1).id, "P.A.pre");
+  ASSERT_EQ(nodes.at(3).id, "P.B.pre");
+  EXPECT_EQ(nodes.at(1).params.get<int>("lut_error_depth"), 1);
+  EXPECT_EQ(nodes.at(3).params.get<int>("lut_error_depth"), 2);
+} // end - TEST(WindowedGraph, PatternGivesEachLayerItsPredecoderParameters)
 
 // A decoder that finds no fault, as blind_decoder does, and stands for a GPU
 // decoder: `claimed_device` names a device without selecting it, so that a
@@ -7379,10 +7769,42 @@ TEST(WindowedGraph, PatternChecksItsPredecoderParameters) {
   EXPECT_TRUE(has(message, "parallel_window: predecoder_variants is for a "
                            "predecoder; set predecoder"))
       << message;
-  message = rejection(
-      with({{"predecoder", "single_error_lut"}, {"residual_from", "model"}}));
-  EXPECT_TRUE(has(message, "residual_from must be parity_check; got 'model'"))
+  // What residual_from may be is the predecode_window node's to say.
+  try {
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pattern_node(wide_readout_spec(),
+                                 with({{"predecoder", "single_error_lut"},
+                                       {"residual_from", "guess"}})));
+    decoding_task_graph::from_topology(std::move(nodes), pattern_edges(), {});
+    ADD_FAILURE() << "built with residual_from guess";
+  } catch (const std::exception &e) {
+    message = e.what();
+    EXPECT_TRUE(has(message, "residual_from must be 'parity_check'") &&
+                has(message, "got 'guess'"))
+        << message;
+  }
+  message = rejection(with({{"predecoder_reach", "window"}}));
+  EXPECT_TRUE(has(message, "parallel_window: predecoder_reach is for a "
+                           "predecoder; set predecoder"))
       << message;
+  message = rejection(with({{"predecoder", "whole_fault_oracle"},
+                            {"residual_from", "model"},
+                            {"predecoder_reach", "all"}}));
+  EXPECT_TRUE(has(message, "predecoder_reach must be commit or window; got "
+                           "'all'"))
+      << message;
+  // A's buffers must lie within B's windows for B to take what A changed.
+  {
+    auto narrow = with({{"predecoder", "whole_fault_oracle"},
+                        {"residual_from", "model"},
+                        {"predecoder_reach", "window"}});
+    narrow.insert("buffer_rounds", std::size_t{4});
+    message = rejection(narrow);
+    EXPECT_TRUE(has(message, "parallel_window: predecoder_reach window "
+                             "needs gap_rounds of at least buffer_rounds; "
+                             "got 3 and 4"))
+        << message;
+  }
   message = rejection(with({{"predecoder", "single_error_lut"},
                             {"residual_from", "parity_check"},
                             {"predecoder_variants", "most"}}));
@@ -7400,8 +7822,25 @@ TEST(WindowedGraph, PatternChecksItsPredecoderParameters) {
       << message;
 } // end - TEST(WindowedGraph, PatternChecksItsPredecoderParameters)
 
-// A predecode_window node declares what its predecoder returns, which is
-// fault columns, and may limit it to its layer's bulk windows.
+// A model predecoder in front of each layer, with the pattern's own sends:
+// what it finds in a window's commit zone is committed in detector space,
+// and what it finds in a buffer is out of reach and discarded, so the
+// pattern still streams as the reference decodes it.
+TEST(WindowedGraph, StreamsAModelPredecodedPatternAsTheReference) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const std::vector<std::string> both{"P.A", "P.B"};
+  EXPECT_NO_THROW(expect_predecoded_pattern_streams(
+      {}, 1, 1, 0, both, "whole_fault_oracle", "", "model"));
+  EXPECT_NO_THROW(expect_predecoded_pattern_streams(
+      async, 2, 4, 0, both, "whole_fault_oracle", "", "model"));
+  EXPECT_NO_THROW(expect_predecoded_pattern_streams(
+      async, 2, 4, 5, both, "whole_fault_oracle", "bulk", "model"));
+}
+
+// A predecode_window node declares what its predecoder returns, fault
+// columns or observables with residual detectors, and may limit it to its
+// layer's bulk windows.
 TEST(WindowedGraph, ChecksAPredecodeWindowsParameters) {
   // The build's message for @p p, which it must reject.
   const auto rejection = [](predecoded_pattern &p) -> std::string {
@@ -7426,8 +7865,17 @@ TEST(WindowedGraph, ChecksAPredecodeWindowsParameters) {
     predecoded_pattern p({"P.A"});
     p.node("P.A.pre").node_params = {{"residual_from", std::string("model")}};
     const auto message = rejection(p);
+    // A model predecoder returns residual detectors, which this one cannot.
+    EXPECT_TRUE(has(message, "does not produce auxiliary outputs")) << message;
+  }
+  {
+    predecoded_pattern p({"P.A"});
+    p.node("P.A.pre").node_params = {{"residual_from", std::string("guess")}};
+    const auto message = rejection(p);
     EXPECT_TRUE(has(message, "residual_from must be 'parity_check' (the "
-                             "predecoder returns fault columns); got 'model'"))
+                             "predecoder returns fault columns) or 'model' "
+                             "(it returns observables with residual "
+                             "detectors); got 'guess'"))
         << message;
   }
   {

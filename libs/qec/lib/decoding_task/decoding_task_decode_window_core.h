@@ -190,8 +190,8 @@ public:
   /// and a window it predecoded is finished by solve_predecoded_window().
   /// @throws std::invalid_argument if the slot does not exist, or the
   /// window is not this layer's window k, of one of its variants, holding
-  /// every row of that variant and, if predecoded, an estimate for every
-  /// decoder column and a residual for every row; std::logic_error as
+  /// every row of that variant and, if predecoded, a residual and a delta
+  /// for every row and a frame for every observable; std::logic_error as
   /// fire() above does.
   const window_fire &fire(std::size_t slot, const predecode_result &received);
 
@@ -251,7 +251,7 @@ private:
   /// detectors, one per row of the variant's model, once the variant's
   /// decoder is claimed and the slot is marked unfired.
   /// @param predecoded The window as a predecode_window node predecoded
-  /// it; null, or with no estimate, for a window that was not.
+  /// it; null, or with no residual, for a window that was not.
   template <typename Fill>
   const window_fire &decode(std::size_t slot, std::size_t v, std::int64_t k,
                             round_range rounds, std::size_t first_row,

@@ -19,6 +19,7 @@
 #include "cudaq/qec/decoder_init.h"
 #include "cudaq/qec/decoding_task_graph.h"
 #include <algorithm>
+#include <any>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -1203,6 +1204,41 @@ void receive_send(const decoding_window &receiver,
       detectors[receiver_row(s.rows[i])] = values[i] & 1;
 } // end - receive_send()
 
+namespace {
+
+// The observables of @p window's decoder columns: O without its
+// logical-error columns, which no decoder sees.
+sparse_binary_matrix decoder_observables(const decoding_window &window) {
+  const auto columns = window.num_decoder_columns();
+  auto o_columns = window.model.o.to_nested_csc();
+  o_columns.resize(columns);
+  return sparse_binary_matrix::from_nested_csc(
+      window.model.o.num_rows(),
+      static_cast<sparse_binary_matrix::index_type>(columns), o_columns);
+}
+
+// @p params with what a decoder that asks is told of @p window's columns:
+// the truncated fault columns and every crossing column are cut, and the
+// virtual-outcome columns are not faults.
+cudaqx::heterogeneous_map
+with_window_columns(const decoding_window &window,
+                    cudaqx::heterogeneous_map params) {
+  const auto first_virtual = window.num_fault_columns;
+  const auto first_crossing =
+      first_virtual + window.num_virtual_outcome_columns;
+  auto truncated = window.truncated_fault_columns;
+  std::vector<std::size_t> not_faults;
+  for (auto c = first_virtual; c < first_crossing; ++c)
+    not_faults.push_back(c);
+  for (auto c = first_crossing; c < window.num_decoder_columns(); ++c)
+    truncated.push_back(c);
+  params.insert("truncated_columns", truncated);
+  params.insert("virtual_columns", not_faults);
+  return params;
+} // end - with_window_columns()
+
+} // namespace
+
 // H keeps only the decoder's columns, so its priors are the leading ones.
 // dem_chunks carry no error_ids, so there are none to pass. The decoder is
 // checked as the memory window checks its own: it must return fault
@@ -1210,38 +1246,22 @@ void receive_send(const decoding_window &receiver,
 //
 // A decoder that asks (see decoder_takes_window_columns) is also given the
 // observables of its columns and told which are cut and which are not
-// faults: the truncated fault columns and every crossing column are cut, and
-// the virtual-outcome columns are not faults.
+// faults.
 std::unique_ptr<decoder>
 make_window_decoder(const decoding_window &window, const std::string &name,
                     const cudaqx::heterogeneous_map &params) {
   const auto columns = window.num_decoder_columns();
   const auto rows = window.model.h.num_rows();
   const auto &priors = window.model.priors;
-  const auto first_virtual = window.num_fault_columns;
-  const auto first_crossing =
-      first_virtual + window.num_virtual_outcome_columns;
   std::optional<sparse_binary_matrix> observables;
   auto window_params = params;
   std::unique_ptr<decoder> dec;
   if (rows == 0 || columns == 0)
     return nullptr;
   if (decoder_takes_window_columns(name)) {
-    auto truncated = window.truncated_fault_columns;
-    std::vector<std::size_t> not_faults;
-    auto o_columns = window.model.o.to_nested_csc();
-    for (auto c = first_virtual; c < first_crossing; ++c)
-      not_faults.push_back(c);
-    for (auto c = first_crossing; c < columns; ++c)
-      truncated.push_back(c);
-    // O also holds the logical-error columns, which the decoder does not see.
-    o_columns.resize(columns);
-    observables = sparse_binary_matrix::from_nested_csc(
-        window.model.o.num_rows(),
-        static_cast<sparse_binary_matrix::index_type>(columns), o_columns);
-    window_params.insert("truncated_columns", truncated);
-    window_params.insert("virtual_columns", not_faults);
-  } // end - if(decoder_takes_window_columns)
+    observables = decoder_observables(window);
+    window_params = with_window_columns(window, params);
+  }
   dec = get_decoder(name,
                     decoder_init(window.model.h, std::move(observables),
                                  std::vector<double>(priors.begin(),
@@ -1261,6 +1281,70 @@ make_window_decoder(const decoding_window &window, const std::string &name,
         " rows and " + std::to_string(columns) + " decoder columns");
   return dec;
 } // end - make_window_decoder()
+
+// The decoder is given O whatever it asks, since its result is observables.
+std::unique_ptr<decoder>
+make_window_model_predecoder(const decoding_window &window,
+                             const std::string &name,
+                             const cudaqx::heterogeneous_map &params) {
+  const auto columns = window.num_decoder_columns();
+  const auto rows = window.model.h.num_rows();
+  const auto &priors = window.model.priors;
+  std::unique_ptr<decoder> dec;
+  if (rows == 0 || columns == 0)
+    return nullptr;
+  dec = get_decoder(
+      name,
+      decoder_init(
+          window.model.h, decoder_observables(window),
+          std::vector<double>(priors.begin(), priors.begin() + columns)),
+      decoder_output_request{decode_result_type::observables,
+                             decoder_auxiliary_result_type::residual_detectors},
+      decoder_takes_window_columns(name) ? with_window_columns(window, params)
+                                         : params);
+  if (dec->get_result_type() != decode_result_type::observables ||
+      !dec->get_output_request().requests(
+          decoder_auxiliary_result_type::residual_detectors))
+    throw std::invalid_argument(
+        "make_window_model_predecoder: decoder '" + name +
+        "' does not return observables with residual_detectors");
+  if (dec->get_syndrome_size() != rows ||
+      dec->get_num_observables() != window.model.o.num_rows())
+    throw std::invalid_argument(
+        "make_window_model_predecoder: decoder '" + name + "' takes " +
+        std::to_string(dec->get_syndrome_size()) + " detectors and returns " +
+        std::to_string(dec->get_num_observables()) +
+        " observables, but window " + std::to_string(window.k) + " has " +
+        std::to_string(rows) + " rows and " +
+        std::to_string(window.model.o.num_rows()) + " observables");
+  return dec;
+} // end - make_window_model_predecoder()
+
+// A round's rows lie at its offset in the shot less the window's first
+// round's. A send's rows are already the window's own. Only a row that a
+// fault of the window's own rounds touches is kept: H's leading columns
+// are those faults, and validate_commitment() checks that such a row
+// reaches its finalizer.
+std::vector<std::uint8_t> predecode_reach(const decoding_window &window) {
+  const auto &t = *window.context;
+  const auto &h = window.model.h;
+  const auto row = [&](std::int64_t round) {
+    return t.row_offset(round, window.shot_rounds) -
+           t.row_offset(window.rounds.begin, window.shot_rounds);
+  };
+  std::vector<std::uint8_t> zone(h.num_rows(), 0);
+  std::vector<std::uint8_t> reach(h.num_rows(), 0);
+  std::fill(zone.begin() + row(window.commit.begin),
+            zone.begin() + row(window.commit.end), 1);
+  std::fill(zone.begin() + window.num_own_rows, zone.end(), 1);
+  for (const auto &send : window.sends)
+    for (const auto r : send.rows)
+      zone[r] = 1;
+  for (std::size_t c = 0; c < window.num_fault_columns; ++c)
+    for (auto p = h.ptr()[c]; p < h.ptr()[c + 1]; ++p)
+      reach[h.indices()[p]] = zone[h.indices()[p]];
+  return reach;
+} // end - predecode_reach()
 
 namespace {
 
@@ -1314,8 +1398,10 @@ void estimate_columns(const decoding_window &window, decoder &dec,
 } // end - estimate_columns()
 
 // Form H e from the workspace's fired columns, compare it with
-// @p detectors and commit: the end of every solve.
+// @p explains, what the estimate was decoded from, and commit against
+// @p detectors: the end of every solve.
 void close_solution(const decoding_window &window,
+                    const std::vector<std::uint8_t> &explains,
                     const std::vector<std::uint8_t> &detectors,
                     window_workspace &ws) {
   const auto &h = window.model.h;
@@ -1326,15 +1412,15 @@ void close_solution(const decoding_window &window,
     for (auto p = h.ptr()[c]; p < h.ptr()[c + 1]; ++p)
       ws.explained[h.indices()[p]] ^= 1;
   for (std::size_t r = 0; r < ws.explained.size(); ++r)
-    out.satisfied = out.satisfied && ws.explained[r] == (detectors[r] & 1);
+    out.satisfied = out.satisfied && ws.explained[r] == (explains[r] & 1);
   commit_fired(window, detectors, ws);
 } // end - close_solution()
 
 } // namespace
 
-// H e is formed from H's columns, which are the decoder's, and compared
-// with the detectors. The decoder's input, H e and the solution are the
-// workspace's; the last solution is cleared by its fired columns.
+// The decoder's soft result is made hard. H e is formed from H's columns,
+// which are the decoder's, and compared with the detectors. The decoder's
+// input, H e and the solution are the workspace's, cleared before use.
 void solve_window(const decoding_window &window, decoder *dec,
                   const std::vector<std::uint8_t> &detectors,
                   window_workspace &ws) {
@@ -1351,18 +1437,85 @@ void solve_window(const decoding_window &window, decoder *dec,
     std::copy(detectors.begin(), detectors.end(), ws.syndrome.begin());
     estimate_columns(window, *dec, ws, "solve_window");
   }
-  close_solution(window, detectors, ws);
+  close_solution(window, detectors, detectors, ws);
 } // end - solve_window()
 
-// The estimate is hard, so the residual is the detectors with each found
-// column's rows flipped. The result is handed on with one value per column,
-// so it is taken as the decoder returns it.
+// A decoder's optional results are few, so a linear search finds one.
+const std::vector<float_t> *
+residual_detectors_of(const decoder_result &result) {
+  if (!result.opt_results.has_value())
+    return nullptr;
+  for (const auto &[key, value] : *result.opt_results)
+    if (key == "residual_detectors")
+      return std::any_cast<std::vector<float_t>>(&value);
+  return nullptr;
+}
+
+// The decoder's residual is made hard and checked against the reach before
+// anything is kept: a change out of reach discards the whole result, so the
+// window is decoded as if it had no predecoder.
+bool predecode_window_model(const decoding_window &window, decoder *dec,
+                            const std::vector<std::uint8_t> &detectors,
+                            const std::vector<std::uint8_t> &reach,
+                            std::vector<float_t> &syndrome,
+                            std::vector<std::uint8_t> &residual,
+                            std::vector<std::uint8_t> &delta,
+                            std::vector<std::uint8_t> &frame) {
+  const std::size_t rows = window.model.h.num_rows();
+  const std::size_t observables = window.model.o.num_rows();
+  if (detectors.size() != rows || syndrome.size() != rows ||
+      reach.size() != rows)
+    throw std::invalid_argument(
+        "predecode_window_model: expected " + std::to_string(rows) +
+        " detectors, as much scratch and as many reach rows, got " +
+        std::to_string(detectors.size()) + ", " +
+        std::to_string(syndrome.size()) + " and " +
+        std::to_string(reach.size()));
+  residual.clear();
+  delta.clear();
+  frame.clear();
+  if (!dec)
+    return false;
+  std::copy(detectors.begin(), detectors.end(), syndrome.begin());
+  const auto result = dec->decode(syndrome);
+  const auto *left = residual_detectors_of(result);
+  if (result.result.size() != observables || !left || left->size() != rows)
+    throw std::invalid_argument(
+        "predecode_window_model: the decoder returned " +
+        std::to_string(result.result.size()) + " observables and " +
+        (left ? std::to_string(left->size()) : std::string("no")) +
+        " residual detectors for a window of " + std::to_string(observables) +
+        " and " + std::to_string(rows));
+  if (!result.converged)
+    return false;
+  for (std::size_t r = 0; r < rows; ++r)
+    if (!reach[r] && convert_soft_to_hard((*left)[r]) != (detectors[r] & 1))
+      return false;
+  residual.resize(rows);
+  delta.resize(rows);
+  frame.resize(observables);
+  for (std::size_t r = 0; r < rows; ++r) {
+    residual[r] = convert_soft_to_hard((*left)[r]) ? 1 : 0;
+    delta[r] = (detectors[r] ^ residual[r]) & 1;
+  }
+  for (std::size_t i = 0; i < observables; ++i)
+    frame[i] = convert_soft_to_hard(result.result[i]) ? 1 : 0;
+  return true;
+} // end - predecode_window_model()
+
+// The residual is the detectors with each found column's rows flipped. The
+// delta and the frame are those of the columns the window commits, as a
+// solve forms them.
 bool predecode_window(const decoding_window &window, decoder *dec,
                       const std::vector<std::uint8_t> &detectors,
                       std::vector<float_t> &syndrome,
+                      std::vector<std::uint32_t> &fired,
                       std::vector<std::uint8_t> &residual,
-                      std::vector<std::uint8_t> &estimate) {
+                      std::vector<std::uint8_t> &delta,
+                      std::vector<std::uint8_t> &frame) {
   const auto &h = window.model.h;
+  const auto &o = window.model.o;
+  const auto commit = window.commit_columns;
   if (detectors.size() != h.num_rows() || syndrome.size() != h.num_rows())
     throw std::invalid_argument("predecode_window: expected " +
                                 std::to_string(h.num_rows()) +
@@ -1370,49 +1523,51 @@ bool predecode_window(const decoding_window &window, decoder *dec,
                                 std::to_string(detectors.size()) + " and " +
                                 std::to_string(syndrome.size()));
   residual.clear();
-  estimate.clear();
+  delta.clear();
+  frame.clear();
   if (!dec)
     return false;
   std::copy(detectors.begin(), detectors.end(), syndrome.begin());
-  const auto result = dec->decode(syndrome);
-  if (result.result.size() != h.num_cols())
-    throw std::invalid_argument("predecode_window: the decoder returned " +
-                                std::to_string(result.result.size()) +
-                                " columns for a window of " +
-                                std::to_string(h.num_cols()));
-  if (!result.converged)
+  if (!decode_columns(window, *dec, syndrome, fired, "predecode_window"))
     return false;
-  estimate.assign(h.num_cols(), 0);
   residual.assign(detectors.begin(), detectors.end());
-  for (std::size_t c = 0; c < h.num_cols(); ++c) {
-    if (!convert_soft_to_hard(result.result[c]))
-      continue;
-    estimate[c] = 1;
+  delta.assign(h.num_rows(), 0);
+  frame.assign(o.num_rows(), 0);
+  for (const auto c : fired) {
     for (auto p = h.ptr()[c]; p < h.ptr()[c + 1]; ++p)
       residual[h.indices()[p]] ^= 1;
-  }
+    if (c < commit.begin || c >= commit.end)
+      continue;
+    for (auto p = h.ptr()[c]; p < h.ptr()[c + 1]; ++p)
+      delta[h.indices()[p]] ^= 1;
+    for (auto p = o.ptr()[c]; p < o.ptr()[c + 1]; ++p)
+      frame[o.indices()[p]] ^= 1;
+  } // end - for(c)
   return true;
 } // end - predecode_window()
 
-// The predecoder's estimate is XORed onto the inner decoder's, so the two
-// are checked and committed as one estimate. It has one value per column,
-// so the fired columns are listed again from the sum.
+// The inner decoder's estimate must explain the residual and is committed
+// against the detectors, so a residual send starts as d XOR H e'. The
+// predecoder's delta is then added to the window's and to every send, which
+// makes a residual send d XOR the whole delta, and its frame to the frame
+// update.
 void solve_predecoded_window(const decoding_window &window, decoder *dec,
                              const std::vector<std::uint8_t> &detectors,
                              const std::vector<std::uint8_t> &residual,
-                             const std::vector<std::uint8_t> &predecoded,
+                             const std::vector<std::uint8_t> &delta,
+                             const std::vector<std::uint8_t> &frame,
                              window_workspace &ws) {
   const auto &h = window.model.h;
   auto &out = ws.solution;
   if (detectors.size() != h.num_rows() || residual.size() != h.num_rows() ||
-      predecoded.size() != h.num_cols())
+      delta.size() != h.num_rows() || frame.size() != window.model.o.num_rows())
     throw std::invalid_argument(
         "solve_predecoded_window: expected " + std::to_string(h.num_rows()) +
-        " detectors, as many residual rows and " +
-        std::to_string(h.num_cols()) + " predecoded columns, got " +
+        " detectors, as many residual and delta rows and " +
+        std::to_string(window.model.o.num_rows()) + " observables, got " +
         std::to_string(detectors.size()) + ", " +
-        std::to_string(residual.size()) + " and " +
-        std::to_string(predecoded.size()));
+        std::to_string(residual.size()) + ", " + std::to_string(delta.size()) +
+        " and " + std::to_string(frame.size()));
   check_workspace(window, ws, "solve_predecoded_window");
   clear_estimate(ws);
   out.converged = true;
@@ -1422,13 +1577,16 @@ void solve_predecoded_window(const decoding_window &window, decoder *dec,
     std::copy(residual.begin(), residual.end(), ws.syndrome.begin());
     estimate_columns(window, *dec, ws, "solve_predecoded_window");
   }
-  ws.fired.clear();
-  for (std::size_t c = 0; c < h.num_cols(); ++c) {
-    out.estimate[c] ^= predecoded[c] & 1;
-    if (out.estimate[c])
-      ws.fired.push_back(static_cast<std::uint32_t>(c));
+  close_solution(window, residual, detectors, ws);
+  for (std::size_t r = 0; r < ws.delta.size(); ++r)
+    ws.delta[r] ^= delta[r] & 1;
+  for (std::size_t i = 0; i < window.sends.size(); ++i) {
+    const auto &rows = window.sends[i].rows;
+    for (std::size_t j = 0; j < rows.size(); ++j)
+      out.outputs.sends[i][j] ^= delta[rows[j]] & 1;
   }
-  close_solution(window, detectors, ws);
+  for (std::size_t i = 0; i < frame.size(); ++i)
+    out.outputs.frame[i] ^= frame[i] & 1;
 } // end - solve_predecoded_window()
 
 // Ingest's windows travel on edges by value.

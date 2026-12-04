@@ -7050,6 +7050,31 @@ TEST(DocsExamples, ParallelWindowPredecoderYamlDecodes) {
       }
 } // end - TEST(DocsExamples, ParallelWindowPredecoderYamlDecodes)
 
+// The docs' parallel-window graph with a TensorRT predecoder parses, each
+// layer with its own engine. Its engines are not shipped, so it is not
+// built.
+TEST(DocsExamples, ParallelWindowTrtPredecoderYamlParses) {
+  namespace cfg = cudaq::qec::decoding::config;
+  if (!is_trt_decoder_schema_available())
+    GTEST_SKIP() << "trt_decoder plugin (and its parameter schema) not built";
+  const auto config = cfg::multi_decoder_config::from_yaml_str(
+      docs_yaml("task_graph_parallel_window_trt_predecoder.yaml"));
+  const auto &node = config.decoders.at(0).task_graph->nodes.at(0);
+  const auto &params = node.node_params.map();
+  EXPECT_EQ(node.type, "parallel_window");
+  EXPECT_EQ(params.get<std::string>("predecoder"), "trt_decoder");
+  EXPECT_EQ(params.get<std::string>("residual_from"), "model");
+  EXPECT_EQ(params.get<std::string>("predecoder_reach"), "window");
+  for (const auto &[key, onnx] :
+       {std::pair{"predecoder_params_a", "predecoder_a.onnx"},
+        std::pair{"predecoder_params_b", "predecoder_b.onnx"}}) {
+    const auto engine = params.get<cudaqx::heterogeneous_map>(key);
+    EXPECT_EQ(engine.get<std::string>("onnx_load_path"), onnx);
+    EXPECT_EQ(engine.get<std::string>("engine_output_format"),
+              "observables_and_residual_detectors");
+  }
+} // end - TEST(DocsExamples, ParallelWindowTrtPredecoderYamlParses)
+
 // The docs' predecoder graph streams, and its corrections add the
 // predecoder's and the global decoder's: a data-qubit flip in a shot's last
 // round is corrected only when it flips the observable.

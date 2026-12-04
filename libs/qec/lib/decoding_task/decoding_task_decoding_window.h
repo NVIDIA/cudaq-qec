@@ -288,19 +288,22 @@ struct predecode_result {
   std::size_t first_row = 0; ///< Its first round's first row in the shot
   /// Its own rows after their deltas, then its imported rows.
   std::vector<std::uint8_t> detectors;
-  /// The predecoder's estimate e_p, one per decoder column; empty when the
-  /// window was not predecoded.
-  std::vector<std::uint8_t> estimate;
-  /// What e_p leaves of `detectors`, d XOR H e_p; empty as `estimate` is.
+  /// What the predecoder leaves of `detectors` for the layer's decoder,
+  /// one per row; empty when the window was not predecoded.
   std::vector<std::uint8_t> residual;
+  /// What the predecoder commits of a window it predecoded: the detector
+  /// flips it accounts for, one per row, and the observables they flip,
+  /// one per observable.
+  std::vector<std::uint8_t> delta;
+  std::vector<std::uint8_t> frame;
 };
 
 /// A copy owns its rows' detectors and what its predecoder found.
 template <>
 struct edge_value_storage<predecode_result> {
   static std::size_t bytes(const predecode_result &value) {
-    return sizeof(value) + value.detectors.size() + value.estimate.size() +
-           value.residual.size();
+    return sizeof(value) + value.detectors.size() + value.residual.size() +
+           value.delta.size() + value.frame.size();
   }
 };
 
@@ -427,33 +430,89 @@ void solve_window(const decoding_window &window, decoder *dec,
                   window_workspace &ws);
 
 /// Predecode @p window's @p detectors with @p dec, from
-/// make_window_decoder(): its estimate, made hard, to @p estimate, one per
-/// decoder column, and what that leaves, d XOR H e_p, to @p residual. A
-/// null @p dec, or one that does not converge, predecodes nothing, and both
-/// are left empty. Allocates nothing beyond what the decoder's decode()
-/// does, once both have held a window.
+/// make_window_decoder(), which returns fault columns e_p: what they leave,
+/// d XOR H e_p, to @p residual, and what the window commits of them, the
+/// columns of its commit zone, as their detector flips to @p delta and
+/// their observables to @p frame. A null @p dec, or one that does not
+/// converge, predecodes nothing, and all three are left empty. Allocates
+/// nothing beyond what the decoder's decode() does, once they have held a
+/// window.
 /// @param syndrome Scratch for the decoder's input, one per row.
+/// @param fired Scratch for the columns the decoder finds; with the
+/// capacity of H's columns it never grows.
 /// @return Whether the window was predecoded.
 /// @throws std::invalid_argument if @p detectors or @p syndrome has the
-/// wrong length, or the decoder returns the wrong number of columns.
+/// wrong length, or the decoder returns the wrong number of columns or
+/// lists one the window does not have.
 bool predecode_window(const decoding_window &window, decoder *dec,
                       const std::vector<std::uint8_t> &detectors,
                       std::vector<float_t> &syndrome,
+                      std::vector<std::uint32_t> &fired,
                       std::vector<std::uint8_t> &residual,
-                      std::vector<std::uint8_t> &estimate);
+                      std::vector<std::uint8_t> &delta,
+                      std::vector<std::uint8_t> &frame);
 
-/// Decode a window predecode_window() has predecoded, as solve_window()
-/// does one that it has not: @p dec decodes @p residual, the estimate is
-/// its result XOR @p predecoded, and that is committed against
-/// @p detectors. A zero residual is not decoded.
+/// A decoder over @p window's model, @p name with @p params, that
+/// predecodes in detector space: it is given H, the observables of its
+/// columns and their priors, and returns observables with the
+/// residual_detectors auxiliary output, in the window's row order. A
+/// decoder that asks (decoder_takes_window_columns()) is told the window's
+/// columns as make_window_decoder() tells it. Null when the window has no
+/// rows or no decoder columns.
+/// @throws as get_decoder() does, and std::invalid_argument if the decoder
+/// does not return observables with residual_detectors, or does not take
+/// the window's rows and return its observables.
+std::unique_ptr<decoder>
+make_window_model_predecoder(const decoding_window &window,
+                             const std::string &name,
+                             const cudaqx::heterogeneous_map &params = {});
+
+/// The rows of @p window a predecoder that returns residual detectors may
+/// change, 1 for each: those the window finalizes or hands on, which are
+/// the rows of its commit zone, its imports and its sends that a fault of
+/// its own rounds touches. A change to any other row would reach no window
+/// that could account for it.
+std::vector<std::uint8_t> predecode_reach(const decoding_window &window);
+
+/// Predecode @p window's @p detectors with @p dec, from
+/// make_window_model_predecoder(): its residual detectors to @p residual,
+/// the detectors it changed, d XOR r, to @p delta, and its observables,
+/// made hard, to @p frame. A null @p dec, one that does not converge, or a
+/// result that changes a row outside @p reach predecodes nothing, and all
+/// three are left empty. Allocates nothing beyond what the decoder's
+/// decode() does, once they have held a window.
+/// @param reach predecode_reach() of @p window.
+/// @param syndrome Scratch for the decoder's input, one per row.
+/// @return Whether the window was predecoded.
+/// @throws std::invalid_argument if a vector has the wrong length, or the
+/// decoder returns the wrong number of observables or residual detectors.
+bool predecode_window_model(const decoding_window &window, decoder *dec,
+                            const std::vector<std::uint8_t> &detectors,
+                            const std::vector<std::uint8_t> &reach,
+                            std::vector<float_t> &syndrome,
+                            std::vector<std::uint8_t> &residual,
+                            std::vector<std::uint8_t> &delta,
+                            std::vector<std::uint8_t> &frame);
+
+/// The residual_detectors a decoder returned with @p result, or null if it
+/// returned none.
+const std::vector<float_t> *residual_detectors_of(const decoder_result &result);
+
+/// Decode a window its predecoder has predecoded: @p dec decodes
+/// @p residual and its estimate is committed as solve_window() commits one,
+/// with the predecoder's part added: @p delta to the delta the sends are
+/// formed from and @p frame to the frame update. The solution is satisfied
+/// when the estimate explains @p residual. A zero residual is not decoded.
 /// @param residual What the predecoder left, one per model row.
-/// @param predecoded The predecoder's estimate, one per decoder column.
-/// @throws std::invalid_argument as solve_window() does, or if @p residual
-/// or @p predecoded has the wrong length.
+/// @param delta The detector flips the predecoder commits, one per row.
+/// @param frame The observables the predecoder commits, one per observable.
+/// @throws std::invalid_argument as solve_window() does, or if @p residual,
+/// @p delta or @p frame has the wrong length.
 void solve_predecoded_window(const decoding_window &window, decoder *dec,
                              const std::vector<std::uint8_t> &detectors,
                              const std::vector<std::uint8_t> &residual,
-                             const std::vector<std::uint8_t> &predecoded,
+                             const std::vector<std::uint8_t> &delta,
+                             const std::vector<std::uint8_t> &frame,
                              window_workspace &ws);
 
 } // namespace cudaq::qec

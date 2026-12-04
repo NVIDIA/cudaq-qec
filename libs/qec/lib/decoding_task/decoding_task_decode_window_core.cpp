@@ -239,7 +239,7 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
 
 // The window is checked as one from ingest is. Its receives are already
 // applied, so it must hold every row of its variant, and, if it was
-// predecoded, an estimate and a residual of the variant's size.
+// predecoded, a residual, a delta and a frame of the variant's size.
 const window_fire &decode_window_core::fire(std::size_t slot,
                                             const predecode_result &received) {
   std::size_t v = 0;
@@ -253,15 +253,20 @@ const window_fire &decode_window_core::fire(std::size_t slot,
     fail("window " + std::to_string(received.k) + " holds " +
          std::to_string(received.detectors.size()) + " rows, not the " +
          std::to_string(all) + " of its variant after its receives");
-  if (!received.estimate.empty() &&
-      (received.estimate.size() != variants_[v].window->model.h.num_cols() ||
-       received.residual.size() != all))
-    fail("window " + std::to_string(received.k) + "'s predecode result holds " +
-         std::to_string(received.estimate.size()) + " estimates and " +
-         std::to_string(received.residual.size()) +
-         " residual rows, not its variant's " +
-         std::to_string(variants_[v].window->model.h.num_cols()) +
-         " decoder columns and " + std::to_string(all) + " rows");
+  // A predecoded window has a residual, with what its predecoder commits.
+  if (!received.residual.empty() || !received.delta.empty() ||
+      !received.frame.empty()) {
+    const auto observables = variants_[v].window->model.o.num_rows();
+    if (received.residual.size() != all || received.delta.size() != all ||
+        received.frame.size() != observables)
+      fail("window " + std::to_string(received.k) +
+           "'s predecode result holds " +
+           std::to_string(received.residual.size()) + " residual rows, " +
+           std::to_string(received.delta.size()) + " delta rows and " +
+           std::to_string(received.frame.size()) +
+           " observables, not its variant's " + std::to_string(all) +
+           " rows and " + std::to_string(observables) + " observables");
+  } // end - if(predecoded)
   return decode(
       slot, v, received.k, received.rounds, received.first_row,
       [&](std::vector<std::uint8_t> &d) {
@@ -314,13 +319,19 @@ decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
   out.failure.clear();
   fill(d);
 
-  if (predecoded && !predecoded->estimate.empty())
+  // What the estimate must explain: what a predecoder left, else the
+  // detectors.
+  const auto *explains = &d;
+  if (predecoded && !predecoded->residual.empty()) {
     solve_predecoded_window(w, variant.decoders[set].get(), d,
-                            predecoded->residual, predecoded->estimate, ws);
-  else
+                            predecoded->residual, predecoded->delta,
+                            predecoded->frame, ws);
+    explains = &predecoded->residual;
+  } else {
     solve_window(w, variant.decoders[set].get(), d, ws);
+  }
   if (verify_ == verify_residual_mode::fail && !ws.solution.satisfied) {
-    while (ws.explained[missed] == (d[missed] & 1))
+    while (ws.explained[missed] == ((*explains)[missed] & 1))
       ++missed;
     // Reported, not thrown: the caller decides how the failure surfaces.
     out.failure =

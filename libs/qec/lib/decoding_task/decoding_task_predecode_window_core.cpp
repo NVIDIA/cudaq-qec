@@ -16,14 +16,15 @@
 
 namespace cudaq::qec {
 
-// A predecoder is built as a window's inner decoder is. Almost every
-// window of a shot is the bulk, so a fire's variant lookup tries it first.
+// A fault-column predecoder is built as a window's inner decoder is, and a
+// model one with the window's observables. Almost every window of a shot
+// is the bulk, so a fire's variant lookup tries it first.
 predecode_window_core::predecode_window_core(
     const data_artifact_store &store,
     std::shared_ptr<const experiment_template> context, window_request request,
     const std::string &decoder_name, const cudaqx::heterogeneous_map &params,
-    predecode_variants which, std::size_t slots)
-    : context_(std::move(context)), request_(std::move(request)) {
+    predecode_form form, predecode_variants which, std::size_t slots)
+    : context_(std::move(context)), request_(std::move(request)), form_(form) {
   std::size_t imported = 0;
   if (slots == 0)
     throw std::invalid_argument("predecode_window: no slot to fire from");
@@ -37,11 +38,17 @@ predecode_window_core::predecode_window_core(
     v.key = key;
     v.window = window;
     for (std::size_t s = 0; predecoded && s < (key.bulk() ? slots : 1); ++s) {
-      v.decoders.push_back(make_window_decoder(*window, decoder_name, params));
+      v.decoders.push_back(
+          form_ == predecode_form::model
+              ? make_window_model_predecoder(*window, decoder_name, params)
+              : make_window_decoder(*window, decoder_name, params));
       v.syndromes.emplace_back(rows, 0);
+      if (form_ == predecode_form::parity_check)
+        v.fired.emplace_back().reserve(columns);
     }
+    if (predecoded && form_ == predecode_form::model)
+      v.reach = predecode_reach(*window);
     max_rows_ = std::max(max_rows_, rows);
-    max_columns_ = std::max(max_columns_, columns);
     imported = std::max(imported, rows - window->num_own_rows);
   } // end - for(key)
   std::stable_partition(variants_.begin(), variants_.end(),
@@ -112,11 +119,17 @@ void predecode_window_core::fire(
   apply_receives(w, window, receives, result.detectors);
   if (variant.decoders.empty()) {
     result.residual.clear();
-    result.estimate.clear();
-    return;
+    result.delta.clear();
+    result.frame.clear();
+  } else if (form_ == predecode_form::model) {
+    predecode_window_model(w, variant.decoders[set].get(), result.detectors,
+                           variant.reach, variant.syndromes[set],
+                           result.residual, result.delta, result.frame);
+  } else {
+    predecode_window(w, variant.decoders[set].get(), result.detectors,
+                     variant.syndromes[set], variant.fired[set],
+                     result.residual, result.delta, result.frame);
   }
-  predecode_window(w, variant.decoders[set].get(), result.detectors,
-                   variant.syndromes[set], result.residual, result.estimate);
 } // end - fire()
 
 } // namespace cudaq::qec

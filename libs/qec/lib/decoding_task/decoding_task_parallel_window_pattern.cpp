@@ -72,7 +72,14 @@ decoding::config::decoder_schema parallel_window_params() {
   schema.params.push_back({"predecoder_params", param_kind::discriminated,
                            false, "", "predecoder",
                            /*materialize_empty=*/false});
+  schema.params.push_back({"predecoder_params_a", param_kind::discriminated,
+                           false, "", "predecoder",
+                           /*materialize_empty=*/false});
+  schema.params.push_back({"predecoder_params_b", param_kind::discriminated,
+                           false, "", "predecoder",
+                           /*materialize_empty=*/false});
   schema.params.push_back({"residual_from", param_kind::string});
+  schema.params.push_back({"predecoder_reach", param_kind::string});
   schema.params.push_back({"predecoder_variants", param_kind::string});
   schema.params.push_back({"predecoder_max_in_flight", param_kind::uint64});
   schema.validate = [](const cudaqx::heterogeneous_map &p) {
@@ -98,16 +105,17 @@ decoding::config::decoder_schema parallel_window_params() {
                                  "crossing fault's own prior");
     }
     verify_residual_of(p, "parallel_window");
-    // A predecoder must declare residual_from, as on a predecode_window
-    // node.
+    // A predecoder must declare residual_from, which the predecode_window
+    // nodes it is passed to check.
     if (p.contains("predecoder") && !p.contains("residual_from"))
       throw std::runtime_error("parallel_window: a predecoder must declare "
-                               "residual_from: parity_check, for one that "
-                               "returns fault columns");
-    for (const auto *key : {"predecoder_params", "residual_from",
-                            "predecoder_variants", "predecoder_max_in_flight"})
+                               "residual_from, which says what it returns");
+    for (const auto *key :
+         {"predecoder_params", "predecoder_params_a", "predecoder_params_b",
+          "residual_from", "predecoder_reach", "predecoder_variants",
+          "predecoder_max_in_flight"})
       check_needs_predecoder(p, key);
-    check_choice(p, "residual_from", {"parity_check"});
+    check_choice(p, "predecoder_reach", {"commit", "window"});
     check_choice(p, "predecoder_variants", {"all", "bulk"});
   };
   return schema;
@@ -226,6 +234,19 @@ parallel_window_requests(const cudaqx::heterogeneous_map &checked,
   }
   a.output.disposition = port_disposition::open;
   a.sends = {{"forward", std::nullopt, {}}, {"backward", std::nullopt, {}}};
+  // A predecoder that may change any row of A's window changes rows of its
+  // buffers, which are B's: A hands B the whole of each. B's windows hold
+  // them only when the gap is at least a buffer long.
+  if (params.get<std::string>("predecoder_reach", "commit") == "window") {
+    if (c_b < b)
+      throw std::invalid_argument(
+          "parallel_window: predecoder_reach window needs gap_rounds of at "
+          "least buffer_rounds; got " +
+          std::to_string(c_b) + " and " + std::to_string(b));
+    a.sends = {{"forward", send_mode::delta, {{c_a, c_a + b}}},
+               {"backward", std::nullopt, {}},
+               {"lead", send_mode::delta, {{-b, 0}}}};
+  }
   a.columns = columns;
 
   bb.period = c_a + c_b;
@@ -294,6 +315,9 @@ lower_parallel_window(task_graph_node_config cfg,
   const auto [request_a, request_b] =
       parallel_window_requests(cfg.node_params, context);
   const bool predecoded = cfg.node_params.contains("predecoder");
+  // Whether A hands B both of its buffers; see parallel_window_requests().
+  const bool wide = cfg.node_params.get<std::string>("predecoder_reach",
+                                                     "commit") == "window";
   // The first node of each layer: the one its window port and receives feed.
   const std::string a_first = predecoded ? a_pre : a;
   const std::string b_first = predecoded ? b_pre : b;
@@ -372,7 +396,8 @@ lower_parallel_window(task_graph_node_config cfg,
   b_cfg.id = b;
   // B's receives go to the first node of its layer.
   (predecoded ? b_pre_cfg : b_cfg)
-      .node_params.insert("num_receives", std::size_t{2});
+      .node_params.insert("num_receives",
+                          wide ? std::size_t{3} : std::size_t{2});
   sum_cfg.id = sum;
   sum_cfg.kind = "xor";
   sum_cfg.node_params.insert("num_inputs", std::size_t{2});
@@ -383,11 +408,14 @@ lower_parallel_window(task_graph_node_config cfg,
     for (auto *pre : {&a_pre_cfg, &b_pre_cfg}) {
       pre->kind = "predecode_window";
       pre->decoder_type = cfg.node_params.get<std::string>("predecoder");
+      // A layer's own parameters stand in for the shared ones.
       pre->params = cfg.node_params.get<cudaqx::heterogeneous_map>(
-          "predecoder_params", {});
+          pre == &a_pre_cfg ? "predecoder_params_a" : "predecoder_params_b",
+          cfg.node_params.get<cudaqx::heterogeneous_map>("predecoder_params",
+                                                         {}));
       // The entry's device arrives among the inner decoder's parameters,
-      // and predecoder_params cannot name one, so the predecoder takes it:
-      // a layer's two nodes share a device.
+      // and the predecoder's parameters cannot name one, so the predecoder
+      // takes it: a layer's two nodes share a device.
       if (cfg.params.contains("cuda_device_id"))
         pre->params.insert("cuda_device_id",
                            cfg.params.get<int>("cuda_device_id"));
@@ -415,6 +443,8 @@ lower_parallel_window(task_graph_node_config cfg,
   }
   edges.push_back({a, "forward", b_first, "receive_0", -1});
   edges.push_back({a, "backward", b_first, "receive_1"});
+  if (wide)
+    edges.push_back({a, "lead", b_first, "receive_2"});
   edges.push_back({a, "output", sum, "in_0"});
   edges.push_back({b, "output", sum, "in_1"});
   if (wire_logical) {

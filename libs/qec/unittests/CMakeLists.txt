@@ -401,12 +401,16 @@ if(CUDAQ_QEC_TRT_DECODER_ENABLED AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64)|(A
       set(_trt_uint8_identity_onnx "${_trt_generated_onnx_dir}/trt_uint8_identity.onnx")
       set(_trt_uint8_to_float_onnx "${_trt_generated_onnx_dir}/trt_uint8_to_float.onnx")
       set(_trt_predecoder_identity_onnx "${_trt_generated_onnx_dir}/trt_predecoder_identity.onnx")
+      set(_trt_window_predecoder_a_onnx "${_trt_generated_onnx_dir}/trt_window_predecoder_a.onnx")
+      set(_trt_window_predecoder_b_onnx "${_trt_generated_onnx_dir}/trt_window_predecoder_b.onnx")
       add_custom_command(
         OUTPUT
           "${_trt_dynamic_identity_onnx}"
           "${_trt_uint8_identity_onnx}"
           "${_trt_uint8_to_float_onnx}"
           "${_trt_predecoder_identity_onnx}"
+          "${_trt_window_predecoder_a_onnx}"
+          "${_trt_window_predecoder_b_onnx}"
         COMMAND ${Python_EXECUTABLE}
           "${CMAKE_CURRENT_SOURCE_DIR}/decoders/trt_decoder/generate_trt_decoder_onnx.py"
           --out-dir "${_trt_generated_onnx_dir}"
@@ -417,13 +421,22 @@ if(CUDAQ_QEC_TRT_DECODER_ENABLED AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64)|(A
           "${_trt_dynamic_identity_onnx}"
           "${_trt_uint8_identity_onnx}"
           "${_trt_uint8_to_float_onnx}"
-          "${_trt_predecoder_identity_onnx}")
+          "${_trt_predecoder_identity_onnx}"
+          "${_trt_window_predecoder_a_onnx}"
+          "${_trt_window_predecoder_b_onnx}")
       add_dependencies(test_trt_decoder generate_trt_decoder_onnx)
       target_compile_definitions(test_trt_decoder PRIVATE
         TRT_TEST_DYNAMIC_ONNX_PATH="${_trt_dynamic_identity_onnx}"
         TRT_TEST_UINT8_ONNX_PATH="${_trt_uint8_identity_onnx}"
         TRT_TEST_UINT8_TO_FLOAT_ONNX_PATH="${_trt_uint8_to_float_onnx}"
         TRT_TEST_PREDECODER_ONNX_PATH="${_trt_predecoder_identity_onnx}")
+      # test_decoding_window runs an engine as each layer's predecoder. It
+      # loads the plugin by name.
+      add_dependencies(test_decoding_window generate_trt_decoder_onnx
+                                            cudaq-qec-trt-decoder)
+      target_compile_definitions(test_decoding_window PRIVATE
+        TRT_TEST_WINDOW_A_ONNX_PATH="${_trt_window_predecoder_a_onnx}"
+        TRT_TEST_WINDOW_B_ONNX_PATH="${_trt_window_predecoder_b_onnx}")
     else()
       message(WARNING "Python package onnx not found. "
                       "Skipping generated TensorRT decoder ONNX fixtures.")

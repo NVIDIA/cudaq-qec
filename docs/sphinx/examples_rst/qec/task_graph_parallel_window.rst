@@ -170,14 +170,26 @@ and are left out here; see `What the pattern builds`_.
    * - Parameter
      - Meaning
    * - ``predecoder``
-     - The decoder that runs first on every window. Like ``inner``, it must
-       report the faults it finds.
+     - The decoder that runs first on every window.
    * - ``predecoder_params``
      - The predecoder's own parameters, as a nested mapping. The predecoder
        runs on the entry's ``cuda_device_id``, as the inner decoder does.
+   * - ``predecoder_params_a``, ``predecoder_params_b``
+     - Layer A's or layer B's predecoder parameters, in place of
+       ``predecoder_params``, for a predecoder that is built for one
+       layer's windows.
    * - ``residual_from``
      - What the predecoder returns. Required with ``predecoder``:
-       ``parity_check``, for a decoder that reports faults.
+       ``parity_check``, for a decoder that reports the faults it finds, or
+       ``model``, for one that reports the observables it flips and the
+       detectors it leaves.
+   * - ``predecoder_reach``
+     - The detectors of a window a ``model`` predecoder may change.
+       ``commit`` (default): those of the rounds the window corrects or
+       hands to the other layer. ``window``: any of them; layer A then also
+       hands layer B what changed in the rounds before and after the ones
+       it corrects, which needs ``gap_rounds`` of at least
+       ``buffer_rounds``.
    * - ``predecoder_variants``
      - ``all`` (default): predecode every window. ``bulk``: predecode only
        the windows of a shot's interior, which all share one model; the
@@ -187,7 +199,18 @@ and are left out here; see `What the pattern builds`_.
        ``max_in_flight``.
 
 A predecoder that does not converge on a window leaves that window to
-``inner`` unchanged.
+``inner`` unchanged, as does a ``model`` predecoder that changes a detector
+outside its reach.
+
+A TensorRT engine that returns observables and residual detectors
+(``engine_output_format: observables_and_residual_detectors``) is a
+``model`` predecoder. An engine takes one input shape, so each layer names
+its own, for the detectors of its interior windows:
+
+.. literalinclude:: ../../examples/qec/yaml/task_graph_parallel_window_trt_predecoder.yaml
+   :language: yaml
+   :start-at: nodes:
+   :end-before: edges:
 
 Building a graph in code
 ++++++++++++++++++++++++

@@ -112,9 +112,11 @@ std::size_t commitment_probe_rounds(const experiment_template &context,
 /// one finalizer, that every fault touching it is the finalizer's or
 /// committed elsewhere and delivered to the finalizer by a send covering
 /// the row, and that every detectable fault is committed exactly once
-/// (F1-F4); that sends match receives, none twice; and that no commit
-/// column has an ambiguous parallel column. A row that only unchecked_seams
-/// layers hold may have no finalizer.
+/// (F1-F4); that a window delivers every row of the rounds it commits,
+/// imports or sends to the row's finalizer, unless that is itself; that
+/// sends match receives, none twice; and that no commit column has an
+/// ambiguous parallel column. A row that only unchecked_seams layers hold
+/// may have no finalizer.
 /// @param store Where the layers' windows are built and read, once each, so
 /// the graph's nodes read the very windows checked; null to build them for
 /// the check alone. @p context must be the store's own template.

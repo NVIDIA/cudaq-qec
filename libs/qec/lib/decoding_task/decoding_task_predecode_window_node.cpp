@@ -38,7 +38,8 @@ predecode_window_node::predecode_window_node(
   auto &result = result_.get<predecode_result>();
   result.detectors.reserve(core_->max_rows());
   result.residual.reserve(core_->max_rows());
-  result.estimate.reserve(core_->max_columns());
+  result.delta.reserve(core_->max_rows());
+  result.frame.reserve(core_->num_observables());
 } // end - predecode_window_node()
 
 // Inputs are checked before the core fires, which checks the window and
@@ -148,7 +149,8 @@ predecode_window_node::streaming_output_buffer(std::size_t slot) const {
     return {};
   result.detectors.resize(core_->max_rows());
   result.residual.resize(core_->max_rows());
-  result.estimate.resize(core_->max_columns());
+  result.delta.resize(core_->max_rows());
+  result.frame.resize(core_->num_observables());
   return edge_value{std::move(result)};
 }
 
@@ -157,14 +159,20 @@ void predecode_window_node::reset_streaming_state() { published_ = false; }
 
 namespace {
 
-/// The one accepted spelling, shared by the schema's validate hook and the
-/// factory: a predecoder returns fault columns.
-void check_residual_from(const std::string &value, const std::string &where) {
-  if (value != "parity_check")
-    throw std::invalid_argument(where +
-                                ": residual_from must be 'parity_check' (the "
-                                "predecoder returns fault columns); got '" +
-                                value + "'");
+/// The spellings of what a predecoder returns, shared by the schema's
+/// validate hook and the factory; those of the `predecoder` kind.
+predecode_form parse_residual_from(const std::string &value,
+                                   const std::string &where) {
+  if (value == "parity_check")
+    return predecode_form::parity_check;
+  if (value == "model")
+    return predecode_form::model;
+  throw std::invalid_argument(
+      where +
+      ": residual_from must be 'parity_check' (the predecoder returns fault "
+      "columns) or 'model' (it returns observables with residual "
+      "detectors); got '" +
+      value + "'");
 }
 
 /// The `variants` @p value names: all when unset.
@@ -189,8 +197,8 @@ decoding::config::decoder_schema predecode_window_params() {
   schema.params.push_back({"variants", param_kind::string});
   schema.validate = [](const cudaqx::heterogeneous_map &p) {
     if (p.contains("residual_from"))
-      check_residual_from(p.get<std::string>("residual_from"),
-                          "predecode_window");
+      (void)parse_residual_from(p.get<std::string>("residual_from"),
+                                "predecode_window");
     (void)parse_variants(p.get<std::string>("variants", ""),
                          "predecode_window");
   };
@@ -217,9 +225,9 @@ const bool registered = [] {
         if (!p.contains("residual_from"))
           throw std::invalid_argument(
               where + ": a predecode_window node must declare residual_from: "
-                      "'parity_check', for a predecoder that returns fault "
-                      "columns");
-        check_residual_from(p.get<std::string>("residual_from"), where);
+                      "'parity_check' or 'model'");
+        const auto form =
+            parse_residual_from(p.get<std::string>("residual_from"), where);
         if (ctx.decoder_type.empty())
           throw std::invalid_argument(
               where + ": a predecode_window node needs a predecoder name");
@@ -231,7 +239,7 @@ const bool registered = [] {
         else
           core = std::make_shared<predecode_window_core>(
               *ctx.store, ctx.context, *ctx.layer, ctx.decoder_type,
-              ctx.decoder_params,
+              ctx.decoder_params, form,
               parse_variants(p.get<std::string>("variants", ""), where),
               ctx.copies);
         if (ctx.shared)
