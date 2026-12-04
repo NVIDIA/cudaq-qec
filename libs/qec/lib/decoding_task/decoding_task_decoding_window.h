@@ -276,6 +276,19 @@ struct edge_value_storage<window_rows> {
   }
 };
 
+/// One window of a layer after its receives, as a predecode_window node
+/// hands it to the layer's decode_window node by value: which window it is,
+/// as window_rows says it, and every row's detectors. It is the edge-value
+/// type "predecode_result", which an executor may copy into its joins.
+struct predecode_result {
+  std::int64_t k = 0;
+  round_range rounds;        ///< The window's rounds, clipped to the shot
+  variant_key variant;       ///< Its model among the layer's variants
+  std::size_t first_row = 0; ///< Its first round's first row in the shot
+  /// Its own rows after their deltas, then its imported rows.
+  std::vector<std::uint8_t> detectors;
+};
+
 /// A shot length past which a layer gains no variant: every key appears in
 /// some shot of [context.min_rounds(), variant_probe_rounds()).
 std::size_t variant_probe_rounds(const experiment_template &context,

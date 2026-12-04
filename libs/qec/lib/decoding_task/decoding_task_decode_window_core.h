@@ -10,9 +10,9 @@
 // name: the canonical workload, into a slot sized beforehand for every
 // variant. Fires into different slots may run at once. Sends carry their
 // rows' place in the shot, so a receive needs neither instance's model.
-// The checking and applying of a window's receives are functions declared
-// here, apart from the core, so that a node in front of it can take a
-// layer's receives in its place. Never included from a public header.
+// A layer with a predecode_window node hands the core its windows already
+// received; the checking and applying of receives is declared here for
+// both cores. Never included from a public header.
 
 #pragma once
 
@@ -75,8 +75,8 @@ inline window_send_value receive_of(const window_send_payload &payload) {
 /// Check that a window of @p variant, spanning @p rounds from shot row
 /// @p first_row, is window @p k of the layer @p request on @p context: its
 /// rounds are the request's zones at k's anchor, clipped to the shot, whose
-/// end a terminal variant gives. Allocates nothing for a window that
-/// passes.
+/// end a terminal variant gives. The decode_window and predecode_window
+/// cores both check a window so. Allocates nothing for a window that passes.
 /// @param span zone_span() of @p request, which a core finds once.
 /// @param kind The node kind the error names.
 /// @throws std::invalid_argument naming @p kind and what differs.
@@ -183,6 +183,14 @@ public:
   /// that another slot is decoding.
   const window_fire &fire(std::size_t slot, const window_rows &window,
                           std::span<const window_send_value *const> receives);
+
+  /// Fire the window @p received holds into @p slot, as fire() above does a
+  /// window and its receives: a predecode_window node has applied them, so
+  /// its detectors are decoded and committed as they stand.
+  /// @throws std::invalid_argument if the slot does not exist, or the
+  /// window is not this layer's window k, of one of its variants, holding
+  /// every row of that variant; std::logic_error as fire() above does.
+  const window_fire &fire(std::size_t slot, const predecode_result &received);
 
   /// Start a new shot: no slot holds a fire, so held() shows none of an
   /// earlier shot's windows.

@@ -35,10 +35,11 @@ first_guaranteed_receive(const window_request &consumer,
 
 /// Joins its inputs by index: input 0 is the window, required, and input
 /// 1 + i is receive_i's send, absent where its producer instance does not
-/// exist. Its only state across fires is the shot's index offset, which
-/// every instance of a shot shares, so an executor may run copies of it at
-/// once, each with its own core and decoders. Not thread-safe: one thread
-/// at a time calls every member of a copy.
+/// exist. A window from a predecode_window node has its receives applied,
+/// so the node then has none. Its only state across fires is the shot's
+/// index offset, which every instance of a shot shares, so an executor may
+/// run copies of it at once, each with its own core and decoders. Not
+/// thread-safe: one thread at a time calls every member of a copy.
 class decode_window_node final : public task_graph_node,
                                  public streaming_task_graph_node,
                                  public indexed_join_node {
@@ -76,7 +77,8 @@ public:
   /// Whether receive slot - 1 of instance @p k is guaranteed, from the
   /// first instance the build gave it, if any.
   bool input_guaranteed(std::size_t slot, std::int64_t k) const override;
-  /// Fire instance @p k: its window on inputs[0] and each receive's send,
+  /// Fire instance @p k: its window on inputs[0], as ingest hands it over
+  /// or as a predecode_window node received it, and each receive's send,
   /// or null. Publishes its frame update, commit zone and sends, and
   /// returns true; a solution verify_residual fail rejects publishes
   /// nothing and returns false, and fire_failure() says why.

@@ -1357,4 +1357,7 @@ void solve_window(const decoding_window &window, decoder *dec,
 // Ingest's windows travel on edges by value.
 CUDAQ_REGISTER_EDGE_VALUE_TYPE(window_rows, "window_rows")
 
+// A predecode_window node's results travel on edges by value.
+CUDAQ_REGISTER_EDGE_VALUE_TYPE(predecode_result, "predecode_result")
+
 } // namespace cudaq::qec

@@ -237,6 +237,28 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
                 });
 } // end - fire()
 
+// The window is checked as one from ingest is, and holds every row of its
+// variant: a predecode_window node applied its receives.
+const window_fire &decode_window_core::fire(std::size_t slot,
+                                            const predecode_result &received) {
+  std::size_t v = 0;
+  std::size_t all = 0;
+  check_slot(slot);
+  v = variant_index(received.variant, received.k);
+  check_layer_window(*context_, request_, span_, received.k, received.variant,
+                     received.rounds, received.first_row, "decode_window");
+  all = variants_[v].window->model.h.num_rows();
+  if (received.detectors.size() != all || received.rounds.empty())
+    fail("window " + std::to_string(received.k) + " holds " +
+         std::to_string(received.detectors.size()) + " rows, not the " +
+         std::to_string(all) + " of its variant after its receives");
+  return decode(slot, v, received.k, received.rounds, received.first_row,
+                [&](std::vector<std::uint8_t> &d) {
+                  std::copy(received.detectors.begin(),
+                            received.detectors.end(), d.begin());
+                });
+} // end - fire()
+
 // The slot is marked unfired while it is rewritten, so a decoder that fails,
 // or a solution that verify_residual fail rejects, leaves it empty rather
 // than torn. Whether H e = d is always known: solve_window() finds it as it
