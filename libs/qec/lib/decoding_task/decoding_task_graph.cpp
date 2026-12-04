@@ -430,11 +430,16 @@ void decoding_task_graph::impl::compile_wires() {
           "its consumer joins by index");
 
     validate_core_edge(nodes, e, fn, fs, tn, ts, output_type_at(fn, fs));
-    if (e.index_offset > 0)
+    // As in a YAML config: no shot holds an instance further back, and the
+    // scheduler's reach arithmetic on offsets stays within int64.
+    if (e.index_offset > 0 ||
+        e.index_offset < -experimental::window_round_limit)
       throw std::invalid_argument(
           "compile_wires: edge " + e.from_node + "." + e.from_output + " -> " +
           e.to_node + "." + e.to_input + " has index_offset " +
-          std::to_string(e.index_offset) + "; it must be zero or negative");
+          std::to_string(e.index_offset) +
+          "; it must be zero or negative, and no less than -" +
+          std::to_string(experimental::window_round_limit));
     if (e.index_offset != 0 && (tn < 0 || !nodes[tn]->indexed_join()))
       throw std::invalid_argument(
           "compile_wires: edge " + e.from_node + "." + e.from_output + " -> " +
@@ -1636,11 +1641,25 @@ void decoding_task_graph::impl::stage_delta(
                            std::to_string(coverage.begin_round) +
                            ", behind its frontier " +
                            std::to_string(stager.frontier));
-  if (stager.pending.size() == stager.capacity)
-    throw std::logic_error("decoding_task_graph: output '" +
-                           streaming_result_state.outputs[k].name +
-                           "' has more pending commit intervals than its "
-                           "stager was sized for");
+  if (stager.spare.empty()) {
+    // Every interval waits: a contributor ran further ahead of the frontier
+    // than the build allowed for, as one whose join table grew does. Add an
+    // interval, with room for all of them in `pending` and `spare` so
+    // folding and clear_pending() still allocate nothing, and say so once.
+    stager.spare.push_back(stager.intervals.size());
+    stager.intervals.push_back(
+        {0, 0, std::vector<uint8_t>(stager.bits.size())});
+    if (stager.pending.capacity() < stager.intervals.size())
+      stager.pending.reserve(2 * stager.intervals.size());
+    if (stager.spare.capacity() < stager.intervals.size())
+      stager.spare.reserve(2 * stager.intervals.size());
+    if (!stager.grew) {
+      stager.grew = true;
+      CUDA_QEC_WARN("decoding_task_graph: the stager of output '{}' grew past "
+                    "its {} preallocated commit intervals",
+                    streaming_result_state.outputs[k].name, stager.capacity);
+    }
+  } // end - if(stager.spare.empty())
   const auto at = std::upper_bound(
       stager.pending.begin(), stager.pending.end(), coverage.begin_round,
       [&](std::uint64_t begin, std::size_t entry) {
