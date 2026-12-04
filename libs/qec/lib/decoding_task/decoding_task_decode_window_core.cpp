@@ -68,23 +68,185 @@ decode_window_core::decode_window_core(
     f.fire.sends.resize(request_.sends.size());
 } // end - decode_window_core()
 
-// A send's row i lies at its window's first row plus the send's row, so it
-// is row (that) - (this window's first row) here: a delta must land on an
-// own row and a residual on an imported one, and every imported row must be
-// reached, since a window imports rows only when the instance that values
-// them exists. The window must be this layer's window k: its rounds are the
-// request's zones at k's anchor, clipped to the shot, whose end a terminal
-// variant gives. The window and every received row are checked before the
-// slot is touched, so a rejected fire changes nothing; the slot is marked
-// unfired while it is rewritten, so a decoder that fails, or a solution that
-// verify_residual fail rejects, leaves it empty rather than torn. Whether
-// H e = d is always known: solve_window() finds it as it commits.
+namespace {
+
+// Throws std::invalid_argument for @p what, naming the node kind @p kind.
+// The kind is a C string so that a check that passes builds no string.
+[[noreturn]] void reject(const char *kind, const std::string &what) {
+  throw std::invalid_argument(std::string(kind) + ": " + what);
+}
+
+// The shot row where the first round of window k of @p request starts. A
+// terminal window's key gives the shot's length. Any other window's rounds
+// come before the shot's suffix, whose rows do not depend on the length, so
+// the shortest length that keeps them there serves.
+std::size_t layer_first_row(const experiment_template &context,
+                            const window_request &request, std::int64_t k,
+                            const variant_key &variant, round_range rounds) {
+  const auto anchor = request.offset + k * request.period;
+  const auto begin =
+      static_cast<std::size_t>(std::max<std::int64_t>(0, rounds.begin));
+  std::size_t R = context.min_rounds();
+  if (variant.terminal)
+    R = static_cast<std::size_t>(anchor + *variant.terminal);
+  else if (context.repeats())
+    R = std::max(
+        R, static_cast<std::size_t>(std::max<std::int64_t>(0, rounds.end)) +
+               context.suffix_rounds());
+  return context.row_offset(begin, R);
+} // end - layer_first_row()
+
+} // namespace
+
+// The window must be the layer's window k: its rounds are the request's
+// zones at k's anchor, clipped to the shot, whose end a terminal variant
+// gives.
+void check_layer_window(const experiment_template &context,
+                        const window_request &request, round_range span,
+                        std::int64_t k, const variant_key &variant,
+                        round_range rounds, std::size_t first_row,
+                        const char *kind) {
+  const auto anchor = request.offset + k * request.period;
+  // A terminal variant ends the shot; any other ends past its span.
+  const auto expected =
+      clip_rounds(span, anchor,
+                  variant.terminal ? anchor + *variant.terminal
+                                   : std::numeric_limits<std::int64_t>::max());
+  std::size_t row = 0; // Where the window's first round starts in the shot
+  if (variant.position && *variant.position != k)
+    reject(kind, "window " + std::to_string(k) + " carries window " +
+                     std::to_string(*variant.position) + "'s variant");
+  row = layer_first_row(context, request, k, variant, rounds);
+  if (first_row != row)
+    reject(kind, "window " + std::to_string(k) + "'s first row is " +
+                     std::to_string(first_row) + ", not " +
+                     std::to_string(row) + ", where its round " +
+                     std::to_string(rounds.begin) + " starts");
+  if (rounds != expected)
+    reject(kind, "window " + std::to_string(k) + " spans rounds [" +
+                     std::to_string(rounds.begin) + ", " +
+                     std::to_string(rounds.end) +
+                     "), not this layer's window " + std::to_string(k) +
+                     "'s [" + std::to_string(expected.begin) + ", " +
+                     std::to_string(expected.end) + ")");
+} // end - check_layer_window()
+
+namespace {
+
+// The receiving row, in a window of @p all rows whose first is shot row
+// @p first_row, of row @p i of send @p r, or @p all when it lies before the
+// window's rows. A send's row i lies at its window's first row plus the
+// send's row.
+std::size_t receiving_row(const window_send_value &r, std::size_t i,
+                          std::size_t first_row, std::size_t all) {
+  const auto shot_row = r.first_row + r.send->rows[i];
+  return shot_row < first_row ? all : shot_row - first_row;
+}
+
+} // namespace
+
+// A delta must land on an own row and a residual on an imported one, and
+// every imported row must be reached, since a window imports rows only when
+// the instance that values them exists. Only a rejected window looks for
+// the row that was missed.
+void check_receives(const decoding_window &w, const window_rows &window,
+                    std::span<const window_send_value *const> receives,
+                    std::vector<std::uint8_t> &covered, const char *kind) {
+  const auto own = w.num_own_rows;
+  const auto all = w.model.h.num_rows();
+  std::size_t num_covered = 0; // Imported rows some residual reaches
+  if (window.detectors.size() != own || window.rounds.empty())
+    reject(kind, "window " + std::to_string(window.k) + " holds " +
+                     std::to_string(window.detectors.size()) +
+                     " rows, not the " + std::to_string(own) +
+                     " of its variant");
+  std::fill(covered.begin(), covered.begin() + (all - own), 0);
+  for (const auto *r : receives) {
+    if (!r || !r->send)
+      continue;
+    if (r->values.size() != r->send->rows.size())
+      reject(kind, "a send '" + r->send->id + "' to window " +
+                       std::to_string(window.k) + " has " +
+                       std::to_string(r->values.size()) + " values for " +
+                       std::to_string(r->send->rows.size()) + " rows");
+    for (std::size_t i = 0; i < r->values.size(); ++i) {
+      const auto t = receiving_row(*r, i, window.first_row, all);
+      const bool delta = r->send->mode == send_mode::delta;
+      if (delta ? t >= own : t < own || t >= all)
+        reject(kind, "send '" + r->send->id + "' reaches shot row " +
+                         std::to_string(r->first_row + r->send->rows[i]) +
+                         ", which window " + std::to_string(window.k) +
+                         " does not take as a " +
+                         (delta ? "delta" : "residual"));
+      if (!delta && !covered[t - own]) {
+        covered[t - own] = 1;
+        ++num_covered;
+      }
+    }
+  } // end - for(r)
+  if (num_covered != all - own) {
+    std::size_t i = 0;
+    while (covered[i])
+      ++i;
+    reject(kind, "window " + std::to_string(window.k) + " imports " +
+                     std::to_string(all - own) +
+                     " rows, but no residual reaches " + "its imported row " +
+                     std::to_string(i));
+  }
+} // end - check_receives()
+
+// The window's own rows are copied and its imported rows cleared, then each
+// receive lands on the rows of the shot it names: a delta flips a row and a
+// residual sets one.
+void apply_receives(const decoding_window &w, const window_rows &window,
+                    std::span<const window_send_value *const> receives,
+                    std::vector<std::uint8_t> &detectors) {
+  const auto own = w.num_own_rows;
+  const auto all = detectors.size();
+  std::copy(window.detectors.begin(), window.detectors.end(),
+            detectors.begin());
+  std::fill(detectors.begin() + own, detectors.end(), 0);
+  for (const auto *r : receives) {
+    if (!r || !r->send)
+      continue;
+    for (std::size_t i = 0; i < r->values.size(); ++i) {
+      const auto t = receiving_row(*r, i, window.first_row, all);
+      if (r->send->mode == send_mode::delta)
+        detectors[t] ^= r->values[i] & 1;
+      else
+        detectors[t] = r->values[i] & 1;
+    }
+  } // end - for(r)
+} // end - apply_receives()
+
+// The window and every received row are checked before the slot is
+// touched, so a rejected fire changes nothing.
 const window_fire &
 decode_window_core::fire(std::size_t slot, const window_rows &window,
                          std::span<const window_send_value *const> receives) {
   std::size_t v = 0;
-  std::size_t missed = 0;      // The first row H e does not explain
-  std::size_t num_covered = 0; // Imported rows some residual reaches
+  check_slot(slot);
+  v = variant_index(window.variant, window.k);
+  check_layer_window(*context_, request_, span_, window.k, window.variant,
+                     window.rounds, window.first_row, "decode_window");
+  check_receives(*variants_[v].window, window, receives, covered_[slot],
+                 "decode_window");
+  return decode(slot, v, window.k, window.rounds, window.first_row,
+                [&](std::vector<std::uint8_t> &d) {
+                  apply_receives(*variants_[v].window, window, receives, d);
+                });
+} // end - fire()
+
+// The slot is marked unfired while it is rewritten, so a decoder that fails,
+// or a solution that verify_residual fail rejects, leaves it empty rather
+// than torn. Whether H e = d is always known: solve_window() finds it as it
+// commits.
+template <typename Fill>
+const window_fire &
+decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
+                           round_range rounds, std::size_t first_row,
+                           Fill &&fill) {
+  std::size_t missed = 0; // The first row H e does not explain
   // Frees a prefix or terminal variant's decoder however the fire ends.
   struct free_on_exit {
     std::atomic<bool> *decoding = nullptr;
@@ -93,32 +255,6 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
         *decoding = false;
     }
   } claim;
-  check_slot(slot);
-  while (v < variants_.size() && !(variants_[v].key == window.variant))
-    ++v;
-  if (v == variants_.size())
-    fail("window " + std::to_string(window.k) +
-         "'s variant is none of this layer's");
-  const auto anchor = request_.offset + window.k * request_.period;
-  // A terminal variant ends the shot; any other ends past its span.
-  const auto rounds = clip_rounds(
-      span_, anchor,
-      window.variant.terminal ? anchor + *window.variant.terminal
-                              : std::numeric_limits<std::int64_t>::max());
-  if (window.variant.position && *window.variant.position != window.k)
-    fail("window " + std::to_string(window.k) + " carries window " +
-         std::to_string(*window.variant.position) + "'s variant");
-  if (window.first_row != first_row(window))
-    fail("window " + std::to_string(window.k) + "'s first row is " +
-         std::to_string(window.first_row) + ", not " +
-         std::to_string(first_row(window)) + ", where its round " +
-         std::to_string(window.rounds.begin) + " starts");
-  if (window.rounds != rounds)
-    fail("window " + std::to_string(window.k) + " spans rounds [" +
-         std::to_string(window.rounds.begin) + ", " +
-         std::to_string(window.rounds.end) + "), not this layer's window " +
-         std::to_string(window.k) + "'s [" + std::to_string(rounds.begin) +
-         ", " + std::to_string(rounds.end) + ")");
   auto &variant = variants_[v];
   // The bulk's buffers are this slot's; another variant has one set.
   const auto set = variant.key.bulk() ? slot : 0;
@@ -126,58 +262,13 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
   auto &d = variant.detectors[set];
   auto &ws = variant.workspaces[set];
   auto &out = fires_[slot].fire;
-  auto &covered = covered_[slot];
   const auto own = w.num_own_rows;
-  const auto all = d.size();
-  // The receiving row of row i of send r, or all when it lies before this
-  // window's rows.
-  const auto target = [&](const window_send_value &r, std::size_t i) {
-    const auto shot_row = r.first_row + r.send->rows[i];
-    return shot_row < window.first_row ? all : shot_row - window.first_row;
-  };
-
-  if (window.detectors.size() != own || window.rounds.empty())
-    fail("window " + std::to_string(window.k) + " holds " +
-         std::to_string(window.detectors.size()) + " rows, not the " +
-         std::to_string(own) + " of its variant");
-  std::fill(covered.begin(), covered.begin() + (all - own), 0);
-  for (const auto *r : receives) {
-    if (!r || !r->send)
-      continue;
-    if (r->values.size() != r->send->rows.size())
-      fail("a send '" + r->send->id + "' to window " +
-           std::to_string(window.k) + " has " +
-           std::to_string(r->values.size()) + " values for " +
-           std::to_string(r->send->rows.size()) + " rows");
-    for (std::size_t i = 0; i < r->values.size(); ++i) {
-      const auto t = target(*r, i);
-      const bool delta = r->send->mode == send_mode::delta;
-      if (delta ? t >= own : t < own || t >= all)
-        fail("send '" + r->send->id + "' reaches shot row " +
-             std::to_string(r->first_row + r->send->rows[i]) +
-             ", which window " + std::to_string(window.k) +
-             " does not take as a " + (delta ? "delta" : "residual"));
-      if (!delta && !covered[t - own]) {
-        covered[t - own] = 1;
-        ++num_covered;
-      }
-    }
-  } // end - for(r)
-  // Only a rejected fire looks for the row that was missed.
-  if (num_covered != all - own) {
-    std::size_t i = 0;
-    while (covered[i])
-      ++i;
-    fail("window " + std::to_string(window.k) + " imports " +
-         std::to_string(all - own) + " rows, but no residual reaches " +
-         "its imported row " + std::to_string(i));
-  }
+  const auto anchor = request_.offset + k * request_.period;
   // A prefix or terminal variant's one decoder is claimed before the slot
   // is touched, so a second fire of it leaves its slot as it was.
-  if (!window.variant.bulk()) {
+  if (!variant.key.bulk()) {
     if (decoding_[v].decoding.exchange(true))
-      throw std::logic_error("decode_window: window " +
-                             std::to_string(window.k) +
+      throw std::logic_error("decode_window: window " + std::to_string(k) +
                              "'s variant is decoding in another slot; a "
                              "window fires into one slot at a time");
     claim.decoding = &decoding_[v].decoding;
@@ -187,17 +278,7 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
 
   out.fired = false;
   out.failure.clear();
-  std::copy(window.detectors.begin(), window.detectors.end(), d.begin());
-  std::fill(d.begin() + own, d.end(), 0);
-  for (const auto *r : receives) {
-    if (!r || !r->send)
-      continue;
-    for (std::size_t i = 0; i < r->values.size(); ++i)
-      if (r->send->mode == send_mode::delta)
-        d[target(*r, i)] ^= r->values[i] & 1;
-      else
-        d[target(*r, i)] = r->values[i] & 1;
-  }
+  fill(d);
 
   solve_window(w, variant.decoders[set].get(), d, ws);
   if (verify_ == verify_residual_mode::fail && !ws.solution.satisfied) {
@@ -205,26 +286,25 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
       ++missed;
     // Reported, not thrown: the caller decides how the failure surfaces.
     out.failure =
-        "decode_window: window " + std::to_string(window.k) +
+        "decode_window: window " + std::to_string(k) +
         "'s solution does not satisfy its detectors (verify_residual: "
         "fail): H e first differs from d at its " +
         (missed < own ? "row " + std::to_string(missed) + ", shot row " +
-                            std::to_string(window.first_row + missed)
+                            std::to_string(first_row + missed)
                       : "imported row " + std::to_string(missed - own));
     return out;
   }
-  out.k = window.k;
+  out.k = k;
   out.fired = true;
   out.checked = verify_ != verify_residual_mode::none;
-  out.commit = {std::max(window.rounds.begin, anchor + request_.commit->begin),
-                std::min(window.rounds.end, anchor + request_.commit->end)};
+  out.commit = {std::max(rounds.begin, anchor + request_.commit->begin),
+                std::min(rounds.end, anchor + request_.commit->end)};
   out.detectors = d;
   out.solution = &ws.solution;
   for (std::size_t s = 0; s < out.sends.size(); ++s)
-    out.sends[s] = {ws.solution.outputs.sends[s], &w.sends[s],
-                    window.first_row};
+    out.sends[s] = {ws.solution.outputs.sends[s], &w.sends[s], first_row};
   return out;
-} // end - fire()
+} // end - decode()
 
 // A new shot: no slot holds a fire.
 void decode_window_core::reset() {
@@ -265,21 +345,16 @@ void decode_window_core::fail(const std::string &what) const {
   throw std::invalid_argument("decode_window: " + what);
 }
 
-// A terminal window's key gives the shot's length. Any other window's
-// rounds come before the shot's suffix, whose rows do not depend on the
-// length, so the shortest length that keeps them there serves.
-std::size_t decode_window_core::first_row(const window_rows &window) const {
-  const auto anchor = request_.offset + window.k * request_.period;
-  const auto begin =
-      static_cast<std::size_t>(std::max<std::int64_t>(0, window.rounds.begin));
-  std::size_t R = context_->min_rounds();
-  if (window.variant.terminal)
-    R = static_cast<std::size_t>(anchor + *window.variant.terminal);
-  else if (context_->repeats())
-    R = std::max(R, static_cast<std::size_t>(
-                        std::max<std::int64_t>(0, window.rounds.end)) +
-                        context_->suffix_rounds());
-  return context_->row_offset(begin, R);
+// Almost every window of a shot is the bulk, which the constructor put
+// first.
+std::size_t decode_window_core::variant_index(const variant_key &key,
+                                              std::int64_t k) const {
+  std::size_t v = 0;
+  while (v < variants_.size() && !(variants_[v].key == key))
+    ++v;
+  if (v == variants_.size())
+    fail("window " + std::to_string(k) + "'s variant is none of this layer's");
+  return v;
 }
 
 // Variants clip a send's rows differently near the shot's ends.
