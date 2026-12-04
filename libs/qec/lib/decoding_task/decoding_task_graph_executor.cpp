@@ -941,22 +941,30 @@ struct decoding_task_graph::impl::record_scheduler {
       instances.clear();
     std::fill(wire_last.begin(), wire_last.end(), no_index);
     std::fill(node_deliveries_seen.begin(), node_deliveries_seen.end(), 0);
-    stop = false;
-    idle_gate.clear_interrupt();
+    clear_stop_locked();
     error = nullptr;
   }
 
   // Begin a streaming session: records are numbered from zero and every node
   // waits for record zero first.
   void begin_session() {
-    auto lock = lock_runtime();
-    std::fill(node_turn.begin(), node_turn.end(), uint64_t{0});
-    next_record = 0;
-    session_done = false;
-    stop = false;
-    idle_gate.clear_interrupt();
-    error = nullptr;
-  }
+    bool warm_up = false;
+    {
+      auto lock = lock_runtime();
+      std::fill(node_turn.begin(), node_turn.end(), uint64_t{0});
+      next_record = 0;
+      clear_stop_locked();
+      error = nullptr;
+      session_open = true;
+      warm_up = parked != 0;
+    }
+    // A worker that failed in an earlier session rejoins.
+    wake.notify_all();
+    // Workers parked since the last session: wake them in one call, as a new
+    // pool phase did, so the first records find spinners. The rest park again.
+    if (warm_up)
+      park.notify_all();
+  } // end - begin_session()
 
   // ----- Event population --------------------------------------------------
 
@@ -2246,24 +2254,41 @@ struct decoding_task_graph::impl::record_scheduler {
       std::rethrow_exception(first_error);
   }
 
-  // Run an asynchronous session: worker zero only admits and retires records,
-  // every other worker executes node events until the dispatcher ends the
-  // session.
-  void run_session(int cuda_device_id) {
+  // Hold the pool for asynchronous sessions. Worker zero runs @p coordinator,
+  // which dispatches one session after another and must not throw; every
+  // other worker executes node events and parks between sessions. A session
+  // therefore ends, and the next begins, without waiting for any thread to
+  // be scheduled. The workers leave when the coordinator returns.
+  template <typename Coordinator>
+  void run_sessions(int cuda_device_id, Coordinator &&coordinator) {
     // Worker zero dispatches; the rest execute events.
     fire_cap = fire_cap_for(owner.parallel_pool->num_threads() - 1);
     spin_while_active = true;
+    workers_leave = false;
+    idle_gate.clear_interrupt();
     owner.parallel_pool->run_workers([&](std::size_t worker_id) {
-      if (worker_id == 0)
-        owner.dispatch_async_session();
-      else
-        execute_loop(cuda_device_id, [&] { return session_done; });
+      if (worker_id == 0) {
+        coordinator();
+        release_workers();
+      } else {
+        // A worker's failure ends its loop and stops its session: it runs
+        // the loop again in the next one, never between sessions.
+        while (!execute_loop(cuda_device_id, [&] { return workers_leave; })) {
+          auto lock = lock_runtime();
+          wake.wait(lock,
+                    [&] { return workers_leave || (session_open && !stop); });
+          if (workers_leave)
+            break;
+        }
+      }
     });
     spin_while_active = false;
-  }
+  } // end - run_sessions()
 
+  // Run events until @p until holds, which returns true; false after a
+  // stop or this worker's own failure.
   template <typename Until>
-  void execute_loop(int cuda_device_id, Until &&until) {
+  bool execute_loop(int cuda_device_id, Until &&until) {
     context *active_context = nullptr;
     std::size_t active_id = no_event;
     // The event this worker ran last, finished under the next lock it takes.
@@ -2286,8 +2311,12 @@ struct decoding_task_graph::impl::record_scheduler {
         {
           auto lock = carried.owns_lock() ? std::move(carried) : lock_runtime();
           if (done_context) {
-            finish_locked(*done_context, done_id);
-            done_context = nullptr;
+            // Its event leaves the running count first, so a failure while
+            // finishing it is not counted again.
+            context &finished = *std::exchange(done_context, nullptr);
+            if (running != 0)
+              --running;
+            finish_locked(finished, done_id);
           }
           while (id == no_event) {
             if (searching && (stop || until())) {
@@ -2296,13 +2325,18 @@ struct decoding_task_graph::impl::record_scheduler {
             }
             if (stop) {
               owes_change = false; // the stop woke every worker
-              if (running == 0)
-                return;
+              // A session's workers keep the pool and wait the stop out.
+              if (spin_while_active) {
+                if (until())
+                  return true;
+              } else if (running == 0) {
+                return false;
+              }
               wake.wait(lock);
               continue;
             }
             if (until())
-              return;
+              return true;
             std::tie(c, id) = select_ready_locked();
             if (searching) {
               idle_gate.end_search();
@@ -2330,6 +2364,8 @@ struct decoding_task_graph::impl::record_scheduler {
           selected.running = true;
           selected.queued = false;
           ++running;
+          active_context = c;
+          active_id = id;
           claim_locked(*c, selected);
           event = selected.event;
           // Spinners skip changes a search covered, and a parked worker wakes
@@ -2342,8 +2378,6 @@ struct decoding_task_graph::impl::record_scheduler {
             send_change_locked();
         }
 
-        active_context = c;
-        active_id = id;
         {
           NVTX_RANGE_INDEXED(event_label(event), event.index);
           carried = execute(*c, id, event);
@@ -2354,9 +2388,14 @@ struct decoding_task_graph::impl::record_scheduler {
         active_id = no_event;
       }
     } catch (...) {
-      fail(active_context, active_id, std::current_exception());
+      // The event this worker holds: running, or run and not yet finished.
+      if (active_context)
+        fail(active_context, active_id, std::current_exception());
+      else
+        fail(done_context, done_id, std::current_exception());
     }
-  }
+    return false;
+  } // end - execute_loop()
 
   // ----- Dispatcher support ------------------------------------------------
 
@@ -2407,24 +2446,39 @@ struct decoding_task_graph::impl::record_scheduler {
       wake.wait(lock);
   }
 
-  void end_session_locked() {
-    session_done = true;
+  // The workers keep the pool and find nothing left to run, so a session
+  // ends without waking one: a spinner runs out of time and parks.
+  void end_session_locked() { session_open = false; }
+
+  // End run_sessions(): send every worker out of the pool. Published as a
+  // change, so a spinner that ran out of time selects again, not parks.
+  void release_workers() {
+    auto lock = lock_runtime();
+    workers_leave = true;
     idle_gate.interrupt();
-    notify_workers();
+    idle_gate.publish();
+    park.notify_all();
+    wake.notify_all();
+  }
+
+  // Clear a stop, waking the workers that wait it out between sessions.
+  void clear_stop_locked() {
+    if (stop.exchange(false, std::memory_order_acq_rel))
+      wake.notify_all();
+    idle_gate.clear_interrupt();
   }
 
   // Publish a scheduler change; called under the runtime lock. In an
   // asynchronous session a spinner searches it, or, when none spins, one
-  // parked worker wakes once the lock is released; a stop, a session's end or
-  // a synchronous run wakes every worker at once. A worker's own change waits
+  // parked worker wakes once the lock is released; a stop or a synchronous
+  // run wakes every worker at once. A worker's own change waits
   // until it releases the lock or, if it carries the lock to its next pick,
   // until that pick (see execute_loop()), so an idle worker is not sent to
   // search for an event the publisher takes itself.
   void notify_workers() {
     if (!has_waiting_workers)
       return;
-    if (deferring_worker == this && spin_while_active && !stop &&
-        !session_done) {
+    if (deferring_worker == this && spin_while_active && !stop) {
       owes_change = true;
       return;
     }
@@ -2440,7 +2494,7 @@ struct decoding_task_graph::impl::record_scheduler {
   // notify_workers(), now.
   void send_change_locked() {
     idle_gate.publish();
-    if (stop || session_done || !spin_while_active) {
+    if (stop || !spin_while_active) {
       park.notify_all();
       wake.notify_all();
       return;
@@ -3032,7 +3086,8 @@ private:
   }
 
   // Finish event @p id, which ran to completion, freeing a fire's join
-  // entry. Called under the lock its worker takes to select the next event.
+  // entry. Called under the lock its worker takes to select the next event,
+  // once the event has left the running count.
   void finish_locked(context &c, std::size_t id) {
     if (id < c.slots.size() && c.slots[id].running &&
         c.slots[id].event.kind == graph_event_kind::streaming_indexed_fire) {
@@ -3044,8 +3099,6 @@ private:
         c.slots[id].running = false;
         unclaim_locked(c, c.slots[id]);
       }
-      if (running != 0)
-        --running;
       notify_workers();
       return;
     }
@@ -3053,8 +3106,6 @@ private:
     unclaim_locked(c, completed);
     completed.running = false;
     completed.self_done = true;
-    if (running != 0)
-      --running;
     if (completed.event.next_skipped == no_index &&
         (!completed.has_continuation || completed.replaying_delivery)) {
       const auto target = release_target(completed.event);
@@ -3205,7 +3256,9 @@ private:
       failed.running = false;
       unclaim_locked(*c, failed);
     }
-    if (running != 0)
+    // Only a worker holding an event is in the running count: one that
+    // failed without, as when binding its device, must not take another's.
+    if (c && running != 0)
       --running;
     notify_workers();
     // Wake a parked coordinator to end the session, whether or not the
@@ -3411,9 +3464,14 @@ public:
   uint64_t next_record = 0;
   // Written under the runtime lock; the async coordinator reads it without.
   std::atomic<bool> stop{false};
-  bool session_done = false;
-  // Workers spin before parking only inside an asynchronous session, where
-  // the dispatcher hands them records continuously.
+  // A session is running: between begin_session() and its dispatcher's
+  // return.
+  bool session_open = false;
+  // The coordinator has left run_sessions(): its workers leave the pool.
+  bool workers_leave = false;
+  // Workers spin before parking only while they hold the pool for
+  // asynchronous sessions, where the dispatcher hands them records
+  // continuously.
   bool spin_while_active = false;
   std::exception_ptr error;
 };
@@ -3773,9 +3831,17 @@ void decoding_task_graph::impl::retire_record_context(record_context &c) {
     state.completed.notify_all();
 }
 
+// One session on the pool the coordinator already holds.
 void decoding_task_graph::impl::run_async_session() {
   scheduler->begin_session();
-  scheduler->run_session(async_streaming.cuda_device_id);
+  dispatch_async_session();
+}
+
+// Hold the pool while the coordinator serves sessions on this thread.
+void decoding_task_graph::impl::hold_async_pool(
+    uint64_t &observed_epoch) noexcept {
+  scheduler->run_sessions(async_streaming.cuda_device_id,
+                          [&] { serve_async_sessions(observed_epoch); });
 }
 
 // Worker zero of an asynchronous session. Admits ring records into free

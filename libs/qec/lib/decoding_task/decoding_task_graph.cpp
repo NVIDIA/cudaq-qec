@@ -2400,6 +2400,8 @@ decoding_task_graph::run_async(const measurement_results &m) const {
                       pending_async_run{token, decoder_backed->run_async(m)});
   }
 
+  // An asynchronous graph's coordinator keeps the pool between sessions.
+  impl_->release_async_pool();
   // The coordinator starts unpinned. Resolve the graph device here so a node
   // disagreement throws synchronously, then let each persistent pool worker
   // pin itself before executing a ready node.
