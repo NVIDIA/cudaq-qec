@@ -191,6 +191,29 @@ public:
   }
 };
 
+/// @brief Optional access to an error result as the columns that fired.
+///
+/// A decoder built for error output returns one value per column of H, of
+/// which almost all are zero. Implement this separate capability to return
+/// the columns that are 1 as a list, for a caller that would otherwise scan
+/// the whole result. Keeping it separate leaves decoder's layout and virtual
+/// interface unchanged.
+class __attribute__((visibility("default"))) fired_column_provider {
+public:
+  virtual ~fired_column_provider() = default;
+
+  /// Decode @p syndrome as decode() does, and write the columns of H that
+  /// its error result sets to @p columns, each once, in any order. The
+  /// earlier contents of @p columns are discarded. A decoder that allocates
+  /// nothing in decode() allocates nothing here once @p columns has the
+  /// capacity.
+  /// @return Whether the decoder converged.
+  /// @throws as decode() does, and std::runtime_error if the decoder was
+  /// not built for error output.
+  virtual bool decode_fired_columns(const std::vector<float_t> &syndrome,
+                                    std::vector<std::uint32_t> &columns) = 0;
+};
+
 /// @brief Decoder results
 struct decoder_result {
   /// @brief Whether or not the decoder converged.

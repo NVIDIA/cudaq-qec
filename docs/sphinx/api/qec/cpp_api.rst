@@ -147,6 +147,9 @@ Decoder Interfaces
 .. doxygenstruct:: cudaq::qec::decoder_result
     :members:
 
+.. doxygenclass:: cudaq::qec::fired_column_provider
+    :members:
+
 .. _decoding_task_graph_cpp_api:
 
 Decoding Task Graph

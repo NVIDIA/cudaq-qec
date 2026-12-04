@@ -480,7 +480,7 @@ struct edge_correlations {
 /// one correlated mechanism: it is split into edges at construction, and each
 /// decode matches, lowers the weights the matched edges imply, matches again
 /// and restores them.
-class pymatching : public decoder {
+class pymatching : public decoder, public fired_column_provider {
 private:
   pm::UserGraph user_graph;
   pm::Mwpm *mwpm = nullptr;
@@ -520,6 +520,7 @@ private:
   std::vector<uint64_t> detection_events;
   std::vector<uint8_t> obs_scratch;
   std::vector<int64_t> edges_scratch;
+  std::vector<std::uint32_t> columns_scratch;
 
   // Set for the duration of decode(). See decode_exclusive_guard.
   std::atomic<bool> decode_active{false};
@@ -1068,6 +1069,7 @@ public:
     }
     detection_events.reserve(syndrome_size);
     edges_scratch.reserve(block_size * 2);
+    columns_scratch.reserve(block_size);
     obs_scratch.resize(get_inputs().num_observables());
 #if PERFORM_TIMING
     std::fill(decode_times.begin(), decode_times.end(), 0.0);
@@ -1095,24 +1097,10 @@ public:
     auto t0 = std::chrono::high_resolution_clock::now();
 #endif
 
-    detection_events.clear();
-    detection_events.reserve(syndrome.size());
-    for (size_t i = 0; i < syndrome.size(); i++)
-      if (cudaq::qec::convert_soft_to_hard(syndrome[i]))
-        detection_events.push_back(i);
+    find_detection_events(syndrome);
 #if PERFORM_TIMING
     auto t1 = std::chrono::high_resolution_clock::now();
 #endif
-    if (enable_correlations_) {
-      // First pass: matched edges lower the weight of the edges they share a
-      // mechanism with, and the decode below is the second pass. Sequenced
-      // here because PyMatching's correlated entry points allocate per call.
-      edges_scratch.clear();
-      pm::decode_detection_events_to_edges(*mwpm, detection_events,
-                                           edges_scratch);
-      mwpm->flooder.graph.reweight_for_edges(edges_scratch);
-      mwpm->search_flooder.graph.reweight_for_edges(edges_scratch);
-    }
     if (decode_to_observables) {
       if (mwpm->flooder.graph.num_observables < 64) {
         auto res = pm::decode_detection_events_for_up_to_64_observables(
@@ -1132,29 +1120,9 @@ public:
         }
       }
     } else {
-      // PyMatching appends to the edge list without clearing it first.
-      edges_scratch.clear();
-      pm::decode_detection_events_to_edges(*mwpm, detection_events,
-                                           edges_scratch);
-      // Loop over the edge pairs to reconstruct errors.
-      const auto &edges = edges_scratch;
-      assert(edges.size() % 2 == 0);
-      // A remnant edge names several columns, and a column named twice
-      // cancels, so flip rather than set.
-      const auto flip = [output](std::size_t col) {
-        output[col] = output[col] == float_t{0} ? float_t{1} : float_t{0};
-      };
-      for (size_t i = 0; i < edges.size(); i += 2) {
-        auto edge = make_canonical_edge(edges.at(i), edges.at(i + 1));
-        auto col_idx = error_column(edge);
-        if (col_idx < block_size) {
-          flip(col_idx);
-          continue;
-        }
-        for (auto at = remnant_report_offsets[col_idx - block_size];
-             at < remnant_report_offsets[col_idx - block_size + 1]; ++at)
-          flip(remnant_report_columns[at]);
-      }
+      match_columns(columns_scratch);
+      for (const auto col : columns_scratch)
+        output[col] = float_t{1};
     }
 #if PERFORM_TIMING
     auto t2 = std::chrono::high_resolution_clock::now();
@@ -1172,6 +1140,87 @@ public:
     return result;
   }
 
+  /// @brief Decode a syndrome to the columns of H that fired, as decode()
+  /// finds them for an error result.
+  /// @param syndrome Detector values, one per row of H.
+  /// @param columns Receives each column that fired once, in ascending
+  /// order; its earlier contents are discarded.
+  /// @return true: a matching either is found or throws.
+  /// @throws as decode() does, and std::runtime_error if this decoder
+  /// returns observables.
+  bool decode_fired_columns(const std::vector<float_t> &syndrome,
+                            std::vector<std::uint32_t> &columns) override {
+    if (decode_to_observables)
+      throw std::runtime_error("pymatching: decode_fired_columns needs a "
+                               "decoder built for error output");
+    check_syndrome_size(syndrome.size());
+    const decode_exclusive_guard guard(decode_active);
+    // After the claim, so the weights are restored before it is released.
+    const reweight_undo_guard undo_reweights(enable_correlations_ ? mwpm
+                                                                  : nullptr);
+    find_detection_events(syndrome);
+    match_columns(columns);
+    return true;
+  } // end - decode_fired_columns()
+
+private:
+  // List the detectors of @p syndrome that fired in detection_events and,
+  // with correlations, run the first pass on them. The caller holds the
+  // decode claim.
+  void find_detection_events(const std::vector<float_t> &syndrome) {
+    detection_events.clear();
+    detection_events.reserve(syndrome.size());
+    for (size_t i = 0; i < syndrome.size(); i++)
+      if (cudaq::qec::convert_soft_to_hard(syndrome[i]))
+        detection_events.push_back(i);
+    if (enable_correlations_) {
+      // First pass: matched edges lower the weight of the edges they share a
+      // mechanism with, and the caller's decode is the second pass. Sequenced
+      // here because PyMatching's correlated entry points allocate per call.
+      edges_scratch.clear();
+      pm::decode_detection_events_to_edges(*mwpm, detection_events,
+                                           edges_scratch);
+      mwpm->flooder.graph.reweight_for_edges(edges_scratch);
+      mwpm->search_flooder.graph.reweight_for_edges(edges_scratch);
+    }
+  } // end - find_detection_events()
+
+  // Match detection_events and write the columns of the matched edges to
+  // @p columns, ascending. A remnant edge names several columns, and a
+  // column named an even number of times cancels, so the names are sorted
+  // and each run of equal ones keeps one name if it is odd.
+  void match_columns(std::vector<std::uint32_t> &columns) {
+    std::size_t kept = 0;
+    // PyMatching appends to the edge list without clearing it first.
+    edges_scratch.clear();
+    columns.clear();
+    pm::decode_detection_events_to_edges(*mwpm, detection_events,
+                                         edges_scratch);
+    const auto &edges = edges_scratch;
+    assert(edges.size() % 2 == 0);
+    for (size_t i = 0; i < edges.size(); i += 2) {
+      auto edge = make_canonical_edge(edges.at(i), edges.at(i + 1));
+      auto col_idx = error_column(edge);
+      if (col_idx < block_size) {
+        columns.push_back(static_cast<std::uint32_t>(col_idx));
+        continue;
+      }
+      for (auto at = remnant_report_offsets[col_idx - block_size];
+           at < remnant_report_offsets[col_idx - block_size + 1]; ++at)
+        columns.push_back(
+            static_cast<std::uint32_t>(remnant_report_columns[at]));
+    } // end - for(edge)
+    std::sort(columns.begin(), columns.end());
+    for (std::size_t i = 0, j = 0; i < columns.size(); i = j) {
+      while (j < columns.size() && columns[j] == columns[i])
+        ++j;
+      if ((j - i) % 2 == 1)
+        columns[kept++] = columns[i];
+    }
+    columns.resize(kept);
+  } // end - match_columns()
+
+public:
   virtual ~pymatching() {
 #if PERFORM_TIMING
     for (int i = 0; i < NUM_TIMING_STEPS; i++) {

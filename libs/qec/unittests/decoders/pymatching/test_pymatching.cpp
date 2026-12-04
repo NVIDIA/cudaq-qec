@@ -1038,6 +1038,65 @@ TEST(PyMatchingDecoder, CorrelatedSplitAddsARemnantEdge) {
   EXPECT_EQ(observables->decode({1.0, 1.0, 0.0}).result, (float_vec{0.0}));
 }
 
+// An error result is also available as the list of columns that fired, each
+// once: the columns the dense result sets. A column that a remnant edge
+// names a second time cancels in the list as it does in the frame, and the
+// list's earlier contents are discarded. A decoder built for observables
+// has no columns to list.
+TEST(PyMatchingDecoder, FiredColumnsAreTheErrorResultsColumns) {
+  using cudaq::qec::decode_result_type;
+  const auto expect_same = [](cudaq::qec::decoder &dec,
+                              const float_vec &syndrome) {
+    auto *lister = dynamic_cast<cudaq::qec::fired_column_provider *>(&dec);
+    std::vector<std::uint32_t> fired{7, 7};
+    std::vector<std::uint32_t> want;
+    ASSERT_NE(lister, nullptr);
+    const auto dense = dec.decode(syndrome);
+    for (std::uint32_t c = 0; c < dense.result.size(); ++c)
+      if (dense.result[c] != 0.0)
+        want.push_back(c);
+    EXPECT_TRUE(lister->decode_fired_columns(syndrome, fired));
+    std::sort(fired.begin(), fired.end());
+    EXPECT_EQ(fired, want);
+  }; // end - expect_same()
+  // clang-format off
+  const std::vector<uint8_t> remnant_H = {1, 1,
+                                          1, 1,
+                                          0, 1};
+  // clang-format on
+  auto graphlike =
+      get_pymatching(decomposed_model(), decode_result_type::errors, false,
+                     {{"merge_strategy", std::string("smallest_weight")}});
+  auto correlated =
+      get_pymatching(correlated_model(), decode_result_type::errors, true);
+  auto remnant =
+      get_pymatching(make_inputs(3, 1, remnant_H, {0, 1}, {0.01, 0.1}),
+                     decode_result_type::errors, true);
+  auto observables =
+      get_pymatching(correlated_model(), decode_result_type::observables, true);
+  std::vector<std::uint32_t> fired;
+  for (const auto &syndrome : {float_vec{1, 1, 1, 1}, float_vec{1, 1, 0, 0},
+                               float_vec{0, 0, 1, 1}, float_vec{0, 0, 0, 0}}) {
+    expect_same(*graphlike, syndrome);
+    expect_same(*correlated, syndrome);
+  }
+  // All three detectors: c0 is named by its own edge and by the remnant.
+  for (const auto &syndrome :
+       {float_vec{0, 0, 1}, float_vec{1, 1, 1}, float_vec{1, 1, 0}})
+    expect_same(*remnant, syndrome);
+
+  auto *lister =
+      dynamic_cast<cudaq::qec::fired_column_provider *>(observables.get());
+  ASSERT_NE(lister, nullptr);
+  EXPECT_THROW(lister->decode_fired_columns({1, 1, 1, 1}, fired),
+               std::runtime_error);
+  EXPECT_THROW(graphlike->decode({1, 1}), std::invalid_argument);
+  EXPECT_THROW(
+      dynamic_cast<cudaq::qec::fired_column_provider *>(graphlike.get())
+          ->decode_fired_columns({1, 1}, fired),
+      std::invalid_argument);
+} // end - TEST(PyMatchingDecoder, FiredColumnsAreTheErrorResultsColumns)
+
 // Two wide columns may leave the same detectors. They share one remnant edge,
 // which an error frame reports through the first of them.
 //

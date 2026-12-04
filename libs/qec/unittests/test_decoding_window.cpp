@@ -2927,6 +2927,117 @@ TEST(DecodingWindow, TheDecodeStepAllocatesNothingPerShot) {
   expect_fresh(next_b, nullptr, b_detectors, b_ws);
 } // end - TEST(DecodingWindow, TheDecodeStepAllocatesNothingPerShot)
 
+// single_error_lut that also lists the columns that fired, counting the
+// decodes it is asked for each way. `extra`, when set, is added to its
+// next list.
+class listing_lut final : public decoder, public fired_column_provider {
+public:
+  static inline std::size_t dense_decodes = 0;
+  static inline std::size_t listed_decodes = 0;
+  static inline std::optional<std::uint32_t> extra;
+
+  listing_lut(decoder_init inputs, decoder_output_request output,
+              const cudaqx::heterogeneous_map &params)
+      : decoder(inputs, output),
+        inner_(get_decoder("single_error_lut", inputs, output, params)) {}
+
+  decoder_result decode(const std::vector<float_t> &syndrome) override {
+    ++dense_decodes;
+    return inner_->decode(syndrome);
+  }
+
+  bool decode_fired_columns(const std::vector<float_t> &syndrome,
+                            std::vector<std::uint32_t> &columns) override {
+    const auto result = inner_->decode(syndrome);
+    ++listed_decodes;
+    columns.clear();
+    for (std::uint32_t c = 0; c < result.result.size(); ++c)
+      if (convert_soft_to_hard(result.result[c]))
+        columns.push_back(c);
+    if (extra)
+      columns.push_back(*extra);
+    extra.reset();
+    return result.converged;
+  } // end - decode_fired_columns()
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      listing_lut,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<listing_lut>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+
+private:
+  std::unique_ptr<decoder> inner_;
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(listing_lut)
+
+// A decoder that lists the columns that fired is asked for the list and
+// not for its dense result, and the window's solution is the one the dense
+// result gives, shot after shot in one workspace. A column listed twice,
+// or one the window does not have, is rejected, and the workspace decodes
+// the next shot as a fresh one does.
+TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  // A bulk window with buffers on both sides.
+  const auto w = window_from_dem_chunks(tmpl, layered(2, 2, 3).a, 1, 20);
+  const auto c1 = w.commit_columns.begin;
+  const auto c2 = w.commit_columns.end - 1;
+  const auto dense = make_window_decoder(w, "single_error_lut");
+  const auto listing = make_window_decoder(w, "listing_lut");
+  const auto columns = static_cast<std::uint32_t>(w.model.h.num_cols());
+  auto dense_ws = make_window_workspace(w);
+  auto listing_ws = make_window_workspace(w);
+  // The detectors the faults @p fired flip together.
+  const auto detectors_of = [&](std::initializer_list<std::size_t> fired) {
+    std::vector<std::uint8_t> d(w.model.h.num_rows(), 0);
+    for (const auto c : fired)
+      for (auto p = w.model.h.ptr()[c]; p < w.model.h.ptr()[c + 1]; ++p)
+        d[w.model.h.indices()[p]] ^= 1;
+    return d;
+  };
+  const auto expect_alike = [&](const std::vector<std::uint8_t> &detectors) {
+    solve_window(w, dense.get(), detectors, dense_ws);
+    solve_window(w, listing.get(), detectors, listing_ws);
+    EXPECT_EQ(listing_ws.solution.estimate, dense_ws.solution.estimate);
+    EXPECT_EQ(listing_ws.solution.converged, dense_ws.solution.converged);
+    EXPECT_EQ(listing_ws.solution.satisfied, dense_ws.solution.satisfied);
+    EXPECT_EQ(listing_ws.solution.outputs.committed,
+              dense_ws.solution.outputs.committed);
+    EXPECT_EQ(listing_ws.solution.outputs.sends,
+              dense_ws.solution.outputs.sends);
+    EXPECT_EQ(listing_ws.solution.outputs.frame,
+              dense_ws.solution.outputs.frame);
+  }; // end - expect_alike()
+  ASSERT_GT(c1, 0u);
+  listing_lut::dense_decodes = 0;
+  listing_lut::listed_decodes = 0;
+  for (const auto &detectors :
+       {detectors_of({c1}), detectors_of({0}), detectors_of({}),
+        detectors_of({c2}), detectors_of({c1, c2})})
+    expect_alike(detectors);
+  EXPECT_EQ(listing_lut::dense_decodes, 0u);
+  EXPECT_EQ(listing_lut::listed_decodes, 5u);
+
+  listing_lut::extra = columns;
+  expect_error(
+      [&] { solve_window(w, listing.get(), detectors_of({c1}), listing_ws); },
+      "solve_window: the decoder listed column " + std::to_string(columns) +
+          " of a window with " + std::to_string(columns));
+  expect_alike(detectors_of({c2}));
+  listing_lut::extra = static_cast<std::uint32_t>(c1);
+  expect_error(
+      [&] { solve_window(w, listing.get(), detectors_of({c1}), listing_ws); },
+      "solve_window: the decoder listed column " + std::to_string(c1) +
+          " twice");
+  expect_alike(detectors_of({c2}));
+} // end - TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList)
+
 // ---------------------------------------------------------------------------
 // Ingest core
 // ---------------------------------------------------------------------------
