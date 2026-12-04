@@ -202,6 +202,9 @@ struct options {
   // pattern's accuracy test streams with; only async parallel-window rows
   // use more than 1.
   std::size_t max_in_flight = 4;
+  // A decoder that runs first on every parallel window; empty for none. It
+  // returns fault columns, and the window's decoder decodes what it leaves.
+  std::string predecoder;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
   cudaq::qec::decode_result_type output =
@@ -305,6 +308,9 @@ void print_usage(const char *argv0) {
       << "  --max_in_flight N          parallel-window copies of each layer\n"
       << "                             (default 4; async parallel-window\n"
       << "                             rows only)\n"
+      << "  --predecoder NAME          decoder that runs first on every\n"
+      << "                             parallel window, returning the faults\n"
+      << "                             it finds (default: none)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -480,6 +486,8 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
       opts.gap_rounds = std::stoull(val);
     } else if (arg == "--max_in_flight") {
       opts.max_in_flight = std::stoull(val);
+    } else if (arg == "--predecoder") {
+      opts.predecoder = val;
     } else if (arg == "--output") {
       if (val == "observables") {
         opts.output = cudaq::qec::decode_result_type::observables;
@@ -1853,6 +1861,10 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
       {"buffer_rounds", or_default(opts.buffer_rounds, d)},
       {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
       {"output", std::string("corrections")}};
+  if (!opts.predecoder.empty()) {
+    node.node_params.insert("predecoder", opts.predecoder);
+    node.node_params.insert("residual_from", std::string("parity_check"));
+  }
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},

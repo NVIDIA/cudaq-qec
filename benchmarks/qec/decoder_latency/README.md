@@ -140,6 +140,7 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
 - `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async parallel-window rows use it: a synchronous row decodes one window at a time whatever its value, and sliding-window rows always build one copy.
+- `--predecoder NAME`: a decoder that runs first on every parallel window and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none). Sliding-window rows ignore it.
 
 For example, to compare windowed decoding with monolithic pymatching on long shots:
 
