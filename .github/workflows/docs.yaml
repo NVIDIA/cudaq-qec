@@ -208,7 +208,7 @@ jobs:
           cd site
 
           # Mirror the newest release at the site root so that unversioned
-          # links (https://nvidia.github.io/cudaqx/...) keep working and
+          # links (https://nvidia.github.io/cudaq-qec/...) keep working and
           # always show the most recent release: remove everything except the
           # version directories and housekeeping files, then copy the newest
           # release's tree in.
