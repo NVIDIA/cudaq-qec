@@ -118,9 +118,10 @@ def _get_cuda_version() -> Optional[int]:
     return None
 
 
-def _check_package_installed(package_name) -> bool:
+def _check_package_installed(package_name, version='*') -> bool:
     """
-    Checks if a python package is installed globally or in user packages.
+    Checks if a python package is installed globally or in user packages,
+    with a version that matches the glob pattern `version`.
     """
 
     # ideally you would use `importlib.util.find_spec` to check for the file.
@@ -132,7 +133,8 @@ def _check_package_installed(package_name) -> bool:
         """
         Helper function to check if a package exists in a given directory.
         """
-        search_pattern = os.path.join(directory, f"{package_name}-*.dist-info")
+        search_pattern = os.path.join(directory,
+                                      f"{package_name}-{version}.dist-info")
         matches = glob.glob(search_pattern)
         if matches:
             _log(
@@ -182,11 +184,14 @@ def _infer_best_package() -> str:
     """
     Checks what packages should be installed, and handles potential conflicts.
     """
-    # Find the existing wheel installation
+    # Find the existing wheel installation. cudaq-qec 0.4 and older were binary
+    # wheels; later versions are this metapackage, which does not conflict.
     installed = []
-    for pkg in [package_name, f'{package_name}-cu12', f'{package_name}-cu13']:
+    for pkg, version in [(package_name, '0.[0-4].*'),
+                         (f'{package_name}-cu12', '*'),
+                         (f'{package_name}-cu13', '*')]:
         _log(f"Looking for existing installation of {pkg}.")
-        if _check_package_installed(pkg):
+        if _check_package_installed(pkg, version):
             installed.append(pkg)
 
     cuda_version = _get_cuda_version()
