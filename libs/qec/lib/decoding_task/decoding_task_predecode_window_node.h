@@ -5,10 +5,11 @@
 
 // Internal header: the predecode_window node, which stands in front of a
 // layer's decode_window node in a windowed graph. Its instance k fires once
-// its window and the sends its receives name are joined, and publishes the
-// received window for the decode_window node to decode. It commits nothing:
-// the layer's frame update and sends remain the decode_window node's. It
-// has no predecoder yet. Never included from a public header.
+// its window and the sends its receives name are joined, predecodes the
+// received window, and publishes it with what its predecoder found for the
+// decode_window node to finish. It commits nothing: the layer's frame
+// update and sends remain the decode_window node's. Never included from a
+// public header.
 
 #pragma once
 
@@ -48,7 +49,7 @@ public:
   /// first instance the build gave it, if any.
   bool input_guaranteed(std::size_t slot, std::int64_t k) const override;
   /// Fire instance @p k: its window on inputs[0] and each receive's send,
-  /// or null. Publishes the received window and returns true.
+  /// or null. Publishes the received window, predecoded, and returns true.
   /// @throws std::invalid_argument if there is not one input per port, the
   /// window is absent, or an input holds another type, or as
   /// predecode_window_core::fire() does. A fire that throws publishes
@@ -77,9 +78,9 @@ public:
   /// @throws std::logic_error: the node takes windows, not raw
   /// measurements.
   bool enqueue(const uint8_t *msyn, std::size_t len, round_type type) override;
-  /// The last fire's received window on `output`.
+  /// The last fire's predecode result on `output`.
   const edge_value *streaming_output(std::size_t slot) const override;
-  /// A copy buffer with room for the largest window of any variant.
+  /// A copy buffer with room for the largest result of any variant.
   edge_value streaming_output_buffer(std::size_t slot) const override;
   /// A received window carries no correction.
   const uint8_t *corrections() const override { return nullptr; }

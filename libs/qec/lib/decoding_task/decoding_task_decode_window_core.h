@@ -185,11 +185,13 @@ public:
                           std::span<const window_send_value *const> receives);
 
   /// Fire the window @p received holds into @p slot, as fire() above does a
-  /// window and its receives: a predecode_window node has applied them, so
-  /// its detectors are decoded and committed as they stand.
+  /// window and its receives: a predecode_window node has applied them,
+  /// and a window it predecoded is finished by solve_predecoded_window().
   /// @throws std::invalid_argument if the slot does not exist, or the
   /// window is not this layer's window k, of one of its variants, holding
-  /// every row of that variant; std::logic_error as fire() above does.
+  /// every row of that variant and, if predecoded, an estimate for every
+  /// decoder column and a residual for every row; std::logic_error as
+  /// fire() above does.
   const window_fire &fire(std::size_t slot, const predecode_result &received);
 
   /// Start a new shot: no slot holds a fire, so held() shows none of an
@@ -244,10 +246,13 @@ private:
   /// window and what it receives have been checked. @p fill writes its
   /// detectors, one per row of the variant's model, once the variant's
   /// decoder is claimed and the slot is marked unfired.
+  /// @param predecoded The window as a predecode_window node predecoded
+  /// it; null, or with no estimate, for a window that was not.
   template <typename Fill>
   const window_fire &decode(std::size_t slot, std::size_t v, std::int64_t k,
                             round_range rounds, std::size_t first_row,
-                            Fill &&fill);
+                            Fill &&fill,
+                            const predecode_result *predecoded = nullptr);
 
   std::shared_ptr<const experiment_template> context_;
   window_request request_;

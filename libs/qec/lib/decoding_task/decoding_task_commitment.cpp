@@ -774,8 +774,6 @@ name_receives_by_layer(std::vector<task_graph_edge> edges,
 
 // Shape first, so a mistake is named for what it is rather than as the
 // commitment failure it causes; then validate_commitment() per ingest node.
-// A layer is a chain of stages: the first reads a window port, each later
-// one reads the stage before it, and the last is its decode_window node.
 std::map<std::string, std::vector<window_layer>>
 validate_window_topology(const std::vector<task_graph_node_config> &nodes,
                          const std::vector<task_graph_edge> &edges,
@@ -847,7 +845,8 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
       const auto receive = receive_index(e.to_input);
       if (e.to_input == "input") {
         const auto ingest = ingests.find(e.from_node);
-        const bool staged = hands_on(e.from_node);
+        // Only a decode_window node reads a stage.
+        const bool staged = windows.count(id) && hands_on(e.from_node);
         if (!staged && (ingest == ingests.end() ||
                         !layer_request(*ingest->second, e.from_output)))
           reject_topology(what + " is fed by '" + e.from_node + "." +
@@ -912,8 +911,8 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
     }
     if (feeds != 1 || other != 0)
       reject_topology(kind_of(id) + " node '" + id +
-                      "' must feed the input of exactly one decode_window or "
-                      "predecode_window node; it feeds " +
+                      "' must feed the input of exactly one decode_window "
+                      "node; it feeds " +
                       std::to_string(feeds) +
                       (other != 0
                            ? " and " + std::to_string(other) + " other inputs"
@@ -930,11 +929,6 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
     for (const auto &stage : chain)
       behind[stage] = id;
   }
-  // Stages that feed only one another reach no layer.
-  for (const auto &[id, n] : stages)
-    if (hands_on(id) && !behind.count(id))
-      reject_topology(kind_of(id) + " node '" + id +
-                      "' leads to no decode_window node");
   const auto layer_edges = name_receives_by_layer(edges, behind);
 
   // Receives at index_offset 0 that close a cycle leave every window on it

@@ -145,13 +145,14 @@ name_receives_by_layer(std::vector<task_graph_edge> edges,
 /// nothing for a topology with no ingest, decode_window or predecode_window
 /// node. Every ingest node is fed by measurements alone and has a template.
 /// A layer is a chain of stages, each fed by the same instance of the one
-/// before: predecode_window nodes, if any, then its decode_window node. Its
-/// first stage is fed by one window port of an ingest node, which gives the
-/// layer, and each stage before the last feeds the next one's input alone.
-/// The first stage receives only from decode_window nodes, on ports below
-/// its num_receives, from its own or earlier instances, and later stages
-/// receive nothing; the receives from the same instance close no cycle, in
-/// which a window would wait on itself. Two ingest nodes are two shots: no
+/// before: a predecode_window node, if it has one, then its decode_window
+/// node. Its first stage is fed by one window port of an ingest node, which
+/// gives the layer, and a predecode_window node feeds the input of its
+/// layer's decode_window node alone. The first stage receives only from
+/// decode_window nodes, on ports below its num_receives, from its own or
+/// earlier instances, and a later stage receives nothing; the receives from
+/// the same instance close no cycle, in which a window would wait on
+/// itself. Two ingest nodes are two shots: no
 /// send joins their windows, and ones with different templates reach no
 /// common node. Each ingest node's layers and sends then pass
 /// validate_commitment(); one with unchecked_seams layers warns how many
@@ -174,7 +175,9 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
 /// the shot uses: one per copy for the bulk, as an asynchronous graph runs
 /// max_in_flight copies, and one for each prefix or terminal variant, which
 /// the copies share; with the sha256 of each variant and template, as the
-/// store records them. Lowers patterns and validates the windows as
+/// store records them. A stage before a layer's decode_window node is
+/// listed too, for each variant it predecodes. Lowers patterns and
+/// validates the windows as
 /// from_topology() does, but builds no node. Internal until cudaq-edem fixes
 /// what a window is; empty for a topology without windows.
 /// @throws std::invalid_argument as from_topology() does for the layout, or

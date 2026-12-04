@@ -1314,7 +1314,7 @@ void estimate_columns(const decoding_window &window, decoder &dec,
 } // end - estimate_columns()
 
 // Form H e from the workspace's fired columns, compare it with
-// @p detectors and commit: the end of a solve.
+// @p detectors and commit: the end of every solve.
 void close_solution(const decoding_window &window,
                     const std::vector<std::uint8_t> &detectors,
                     window_workspace &ws) {
@@ -1353,6 +1353,83 @@ void solve_window(const decoding_window &window, decoder *dec,
   }
   close_solution(window, detectors, ws);
 } // end - solve_window()
+
+// The estimate is hard, so the residual is the detectors with each found
+// column's rows flipped. The result is handed on with one value per column,
+// so it is taken as the decoder returns it.
+bool predecode_window(const decoding_window &window, decoder *dec,
+                      const std::vector<std::uint8_t> &detectors,
+                      std::vector<float_t> &syndrome,
+                      std::vector<std::uint8_t> &residual,
+                      std::vector<std::uint8_t> &estimate) {
+  const auto &h = window.model.h;
+  if (detectors.size() != h.num_rows() || syndrome.size() != h.num_rows())
+    throw std::invalid_argument("predecode_window: expected " +
+                                std::to_string(h.num_rows()) +
+                                " detectors and as much scratch, got " +
+                                std::to_string(detectors.size()) + " and " +
+                                std::to_string(syndrome.size()));
+  residual.clear();
+  estimate.clear();
+  if (!dec)
+    return false;
+  std::copy(detectors.begin(), detectors.end(), syndrome.begin());
+  const auto result = dec->decode(syndrome);
+  if (result.result.size() != h.num_cols())
+    throw std::invalid_argument("predecode_window: the decoder returned " +
+                                std::to_string(result.result.size()) +
+                                " columns for a window of " +
+                                std::to_string(h.num_cols()));
+  if (!result.converged)
+    return false;
+  estimate.assign(h.num_cols(), 0);
+  residual.assign(detectors.begin(), detectors.end());
+  for (std::size_t c = 0; c < h.num_cols(); ++c) {
+    if (!convert_soft_to_hard(result.result[c]))
+      continue;
+    estimate[c] = 1;
+    for (auto p = h.ptr()[c]; p < h.ptr()[c + 1]; ++p)
+      residual[h.indices()[p]] ^= 1;
+  }
+  return true;
+} // end - predecode_window()
+
+// The predecoder's estimate is XORed onto the inner decoder's, so the two
+// are checked and committed as one estimate. It has one value per column,
+// so the fired columns are listed again from the sum.
+void solve_predecoded_window(const decoding_window &window, decoder *dec,
+                             const std::vector<std::uint8_t> &detectors,
+                             const std::vector<std::uint8_t> &residual,
+                             const std::vector<std::uint8_t> &predecoded,
+                             window_workspace &ws) {
+  const auto &h = window.model.h;
+  auto &out = ws.solution;
+  if (detectors.size() != h.num_rows() || residual.size() != h.num_rows() ||
+      predecoded.size() != h.num_cols())
+    throw std::invalid_argument(
+        "solve_predecoded_window: expected " + std::to_string(h.num_rows()) +
+        " detectors, as many residual rows and " +
+        std::to_string(h.num_cols()) + " predecoded columns, got " +
+        std::to_string(detectors.size()) + ", " +
+        std::to_string(residual.size()) + " and " +
+        std::to_string(predecoded.size()));
+  check_workspace(window, ws, "solve_predecoded_window");
+  clear_estimate(ws);
+  out.converged = true;
+  // The empty estimate explains a zero residual.
+  if (dec && std::any_of(residual.begin(), residual.end(),
+                         [](std::uint8_t bit) { return bit & 1; })) {
+    std::copy(residual.begin(), residual.end(), ws.syndrome.begin());
+    estimate_columns(window, *dec, ws, "solve_predecoded_window");
+  }
+  ws.fired.clear();
+  for (std::size_t c = 0; c < h.num_cols(); ++c) {
+    out.estimate[c] ^= predecoded[c] & 1;
+    if (out.estimate[c])
+      ws.fired.push_back(static_cast<std::uint32_t>(c));
+  }
+  close_solution(window, detectors, ws);
+} // end - solve_predecoded_window()
 
 // Ingest's windows travel on edges by value.
 CUDAQ_REGISTER_EDGE_VALUE_TYPE(window_rows, "window_rows")

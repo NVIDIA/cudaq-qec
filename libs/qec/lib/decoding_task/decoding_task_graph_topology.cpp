@@ -991,6 +991,12 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
                  [&](const window_layer &layer) { return layer.node == node; })
           ->request;
     };
+    const auto stages_of = [&](const std::string &node) -> const auto & {
+      return std::find_if(
+                 layers.begin(), layers.end(),
+                 [&](const window_layer &layer) { return layer.node == node; })
+          ->stages;
+    };
     auto schedule = schedule_windows(context, layers, sends, num_rounds);
     out.templates[ingest] = store.template_sha256(*context);
     out.unfinalized_rows[ingest] = unfinalized_rows(*context, layers, schedule);
@@ -1003,16 +1009,31 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
                                          return d.node == window.node &&
                                                 d.variant == window.variant;
                                        });
-      if (!counted)
+      if (!counted) {
+        const auto sha256 = store.window_sha256(*context, layer_of(window.node),
+                                                window.variant);
+        // The copies a node builds of this variant's decoder.
+        const auto copies = [&](const task_graph_node_config &cfg) {
+          return options.async_streaming && window.variant.bulk()
+                     ? cfg.max_in_flight
+                     : std::size_t{1};
+        };
         out.decoders.push_back(
-            {window.node, window.variant,
-             options.async_streaming && window.variant.bulk()
-                 ? node->max_in_flight
-                 : std::size_t{1},
-             store.window_sha256(*context, layer_of(window.node),
-                                 window.variant)});
+            {window.node, window.variant, copies(*node), sha256});
+        // A stage before the node builds a predecoder for each variant it
+        // predecodes.
+        for (const auto &stage : stages_of(window.node)) {
+          const auto pre =
+              std::find_if(nodes.begin(), nodes.end(),
+                           [&](const auto &cfg) { return cfg.id == stage; });
+          if (window.variant.bulk() ||
+              pre->node_params.get<std::string>("variants", "all") != "bulk")
+            out.decoders.push_back(
+                {stage, window.variant, copies(*pre), sha256});
+        }
+      } // end - if(!counted)
       out.windows.push_back(std::move(window));
-    }
+    } // end - for(window)
   } // end - for(ingest, layers)
   std::sort(out.decoders.begin(), out.decoders.end(),
             [](const auto &a, const auto &b) {

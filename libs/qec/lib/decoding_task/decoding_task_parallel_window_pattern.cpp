@@ -6,7 +6,8 @@
 // The `parallel_window` pattern: written as one node, wired measurements ->
 // <id> -> output, it stands for the parallel-window graph of an ingest node,
 // two decode_window layers A and B, and their xor (plus a logical_readout
-// node when its template has a readout map). Its kind registers the
+// node when its template has a readout map, and a predecode_window node in
+// front of each layer when it names a predecoder). Its kind registers the
 // parameters, so configurations that use it parse and validate, and is
 // registered as a pattern: the graph builder lowers it into those nodes
 // before anything is built, and a configuration declares its layers'
@@ -43,8 +44,18 @@ void check_choice(const cudaqx::heterogeneous_map &p, const std::string &key,
                            "; got '" + value + "'");
 }
 
+/// Throws std::runtime_error if @p key is set without a predecoder.
+void check_needs_predecoder(const cudaqx::heterogeneous_map &p,
+                            const std::string &key) {
+  if (p.contains(key) && !p.contains("predecoder"))
+    throw std::runtime_error("parallel_window: " + key +
+                             " is for a predecoder; set predecoder");
+}
+
 /// A's commit and buffer zones are required; B's gap defaults to
-/// commit_rounds + 2 buffer_rounds. The rest pass through to the layers.
+/// commit_rounds + 2 buffer_rounds. `predecoder` names a decoder that runs
+/// first in each layer, and then needs `residual_from`. The rest pass
+/// through to the layers.
 decoding::config::decoder_schema parallel_window_params() {
   using decoding::config::param_kind;
   decoding::config::decoder_schema schema;
@@ -57,6 +68,13 @@ decoding::config::decoder_schema parallel_window_params() {
   schema.params.push_back({"merge_identical", param_kind::boolean});
   schema.params.push_back({"conflicting_parallel", param_kind::string});
   schema.params.push_back({"verify_residual", param_kind::string});
+  schema.params.push_back({"predecoder", param_kind::string});
+  schema.params.push_back({"predecoder_params", param_kind::discriminated,
+                           false, "", "predecoder",
+                           /*materialize_empty=*/false});
+  schema.params.push_back({"residual_from", param_kind::string});
+  schema.params.push_back({"predecoder_variants", param_kind::string});
+  schema.params.push_back({"predecoder_max_in_flight", param_kind::uint64});
   schema.validate = [](const cudaqx::heterogeneous_map &p) {
     // Whether `output` is required needs the template; the lowering checks.
     if (p.contains("output") &&
@@ -80,6 +98,17 @@ decoding::config::decoder_schema parallel_window_params() {
                                  "crossing fault's own prior");
     }
     verify_residual_of(p, "parallel_window");
+    // A predecoder must declare residual_from, as on a predecode_window
+    // node.
+    if (p.contains("predecoder") && !p.contains("residual_from"))
+      throw std::runtime_error("parallel_window: a predecoder must declare "
+                               "residual_from: parity_check, for one that "
+                               "returns fault columns");
+    for (const auto *key : {"predecoder_params", "residual_from",
+                            "predecoder_variants", "predecoder_max_in_flight"})
+      check_needs_predecoder(p, key);
+    check_choice(p, "residual_from", {"parity_check"});
+    check_choice(p, "predecoder_variants", {"all", "bulk"});
   };
   return schema;
 }
@@ -92,8 +121,10 @@ const bool registered = [] {
   spec.name = "parallel_window";
   spec.requires_decoder = true;
   spec.requires_dem = true;
-  spec.parameter_minimums = {
-      {"commit_rounds", 1}, {"buffer_rounds", 1}, {"gap_rounds", 1}};
+  spec.parameter_minimums = {{"commit_rounds", 1},
+                             {"buffer_rounds", 1},
+                             {"gap_rounds", 1},
+                             {"predecoder_max_in_flight", 1}};
   // A round count beyond the window round limit lies past any shot, and
   // within it the layers' rounds and period stay within int64.
   spec.parameter_maximums = {
@@ -208,7 +239,8 @@ parallel_window_requests(const cudaqx::heterogeneous_map &checked,
 
 // The parameters are checked first, as the builder checks every node's, so
 // a configuration built in code is held to the parsed one's rules. The
-// layers share the pattern's inner decoder recipe; each builds its own.
+// layers share the pattern's inner decoder recipe; each builds its own. A
+// predecoder's node is listed before its layer's, as from_topology() needs.
 node_pattern::wiring
 lower_parallel_window(task_graph_node_config cfg,
                       std::vector<task_graph_node_config> &out,
@@ -217,7 +249,8 @@ lower_parallel_window(task_graph_node_config cfg,
   const std::string what = "from_topology: parallel_window '" + id + "'";
   const std::string ingest = id + ".ingest", a = id + ".A", b = id + ".B",
                     sum = id + ".sum", readout = id + ".readout",
-                    logical = id + ".logical";
+                    logical = id + ".logical", a_pre = a + ".pre",
+                    b_pre = b + ".pre";
   const auto *schema = decoding::config::find_decoder_schema(
       task_graph_node_schema_name("parallel_window"));
   std::size_t inputs_seen = 0;
@@ -232,6 +265,8 @@ lower_parallel_window(task_graph_node_config cfg,
   task_graph_node_config sum_cfg;
   task_graph_node_config readout_cfg;
   task_graph_node_config logical_cfg;
+  task_graph_node_config a_pre_cfg;
+  task_graph_node_config b_pre_cfg;
   if (id.empty())
     throw std::invalid_argument("from_topology: every node needs an id");
   if (!schema)
@@ -258,6 +293,10 @@ lower_parallel_window(task_graph_node_config cfg,
   const experiment_template context(*cfg.dem);
   const auto [request_a, request_b] =
       parallel_window_requests(cfg.node_params, context);
+  const bool predecoded = cfg.node_params.contains("predecoder");
+  // The first node of each layer: the one its window port and receives feed.
+  const std::string a_first = predecoded ? a_pre : a;
+  const std::string b_first = predecoded ? b_pre : b;
 
   // The outer edges: exactly one into `input`, any number out of `output`.
   for (auto &e : edges) {
@@ -331,19 +370,45 @@ lower_parallel_window(task_graph_node_config cfg,
   }
   a_cfg.id = a;
   b_cfg.id = b;
-  b_cfg.node_params.insert("num_receives", std::size_t{2});
+  // B's receives go to the first node of its layer.
+  (predecoded ? b_pre_cfg : b_cfg)
+      .node_params.insert("num_receives", std::size_t{2});
   sum_cfg.id = sum;
   sum_cfg.kind = "xor";
   sum_cfg.node_params.insert("num_inputs", std::size_t{2});
   out.push_back(std::move(ingest_cfg));
+  if (predecoded) {
+    a_pre_cfg.id = a_pre;
+    b_pre_cfg.id = b_pre;
+    for (auto *pre : {&a_pre_cfg, &b_pre_cfg}) {
+      pre->kind = "predecode_window";
+      pre->decoder_type = cfg.node_params.get<std::string>("predecoder");
+      pre->params = cfg.node_params.get<cudaqx::heterogeneous_map>(
+          "predecoder_params", {});
+      pre->max_in_flight = cfg.node_params.get<std::size_t>(
+          "predecoder_max_in_flight", cfg.max_in_flight);
+      pre->node_params.insert(
+          "residual_from", cfg.node_params.get<std::string>("residual_from"));
+      if (cfg.node_params.contains("predecoder_variants"))
+        pre->node_params.insert("variants", cfg.node_params.get<std::string>(
+                                                "predecoder_variants"));
+    } // end - for(pre)
+    out.push_back(std::move(a_pre_cfg));
+  } // end - if(predecoded)
   out.push_back(std::move(a_cfg));
+  if (predecoded)
+    out.push_back(std::move(b_pre_cfg));
   out.push_back(std::move(b_cfg));
   out.push_back(std::move(sum_cfg));
 
-  edges.push_back({ingest, "A", a, "input"});
-  edges.push_back({ingest, "B", b, "input"});
-  edges.push_back({a, "forward", b, "receive_0", -1});
-  edges.push_back({a, "backward", b, "receive_1"});
+  edges.push_back({ingest, "A", a_first, "input"});
+  edges.push_back({ingest, "B", b_first, "input"});
+  if (predecoded) {
+    edges.push_back({a_pre, "output", a, "input"});
+    edges.push_back({b_pre, "output", b, "input"});
+  }
+  edges.push_back({a, "forward", b_first, "receive_0", -1});
+  edges.push_back({a, "backward", b_first, "receive_1"});
   edges.push_back({a, "output", sum, "in_0"});
   edges.push_back({b, "output", sum, "in_1"});
   if (wire_logical) {

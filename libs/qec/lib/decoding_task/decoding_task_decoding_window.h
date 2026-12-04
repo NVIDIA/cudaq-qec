@@ -278,8 +278,9 @@ struct edge_value_storage<window_rows> {
 
 /// One window of a layer after its receives, as a predecode_window node
 /// hands it to the layer's decode_window node by value: which window it is,
-/// as window_rows says it, and every row's detectors. It is the edge-value
-/// type "predecode_result", which an executor may copy into its joins.
+/// as window_rows says it, every row's detectors, and what its predecoder
+/// found. It is the edge-value type "predecode_result", which an executor
+/// may copy into its joins.
 struct predecode_result {
   std::int64_t k = 0;
   round_range rounds;        ///< The window's rounds, clipped to the shot
@@ -287,6 +288,11 @@ struct predecode_result {
   std::size_t first_row = 0; ///< Its first round's first row in the shot
   /// Its own rows after their deltas, then its imported rows.
   std::vector<std::uint8_t> detectors;
+  /// The predecoder's estimate e_p, one per decoder column; empty when the
+  /// window was not predecoded.
+  std::vector<std::uint8_t> estimate;
+  /// What e_p leaves of `detectors`, d XOR H e_p; empty as `estimate` is.
+  std::vector<std::uint8_t> residual;
 };
 
 /// A shot length past which a layer gains no variant: every key appears in
@@ -410,5 +416,35 @@ make_window_decoder(const decoding_window &window, const std::string &name,
 void solve_window(const decoding_window &window, decoder *dec,
                   const std::vector<std::uint8_t> &detectors,
                   window_workspace &ws);
+
+/// Predecode @p window's @p detectors with @p dec, from
+/// make_window_decoder(): its estimate, made hard, to @p estimate, one per
+/// decoder column, and what that leaves, d XOR H e_p, to @p residual. A
+/// null @p dec, or one that does not converge, predecodes nothing, and both
+/// are left empty. Allocates nothing beyond what the decoder's decode()
+/// does, once both have held a window.
+/// @param syndrome Scratch for the decoder's input, one per row.
+/// @return Whether the window was predecoded.
+/// @throws std::invalid_argument if @p detectors or @p syndrome has the
+/// wrong length, or the decoder returns the wrong number of columns.
+bool predecode_window(const decoding_window &window, decoder *dec,
+                      const std::vector<std::uint8_t> &detectors,
+                      std::vector<float_t> &syndrome,
+                      std::vector<std::uint8_t> &residual,
+                      std::vector<std::uint8_t> &estimate);
+
+/// Decode a window predecode_window() has predecoded, as solve_window()
+/// does one that it has not: @p dec decodes @p residual, the estimate is
+/// its result XOR @p predecoded, and that is committed against
+/// @p detectors. A zero residual is not decoded.
+/// @param residual What the predecoder left, one per model row.
+/// @param predecoded The predecoder's estimate, one per decoder column.
+/// @throws std::invalid_argument as solve_window() does, or if @p residual
+/// or @p predecoded has the wrong length.
+void solve_predecoded_window(const decoding_window &window, decoder *dec,
+                             const std::vector<std::uint8_t> &detectors,
+                             const std::vector<std::uint8_t> &residual,
+                             const std::vector<std::uint8_t> &predecoded,
+                             window_workspace &ws);
 
 } // namespace cudaq::qec

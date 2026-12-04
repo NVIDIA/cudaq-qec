@@ -237,8 +237,9 @@ decode_window_core::fire(std::size_t slot, const window_rows &window,
                 });
 } // end - fire()
 
-// The window is checked as one from ingest is, and holds every row of its
-// variant: a predecode_window node applied its receives.
+// The window is checked as one from ingest is. Its receives are already
+// applied, so it must hold every row of its variant, and, if it was
+// predecoded, an estimate and a residual of the variant's size.
 const window_fire &decode_window_core::fire(std::size_t slot,
                                             const predecode_result &received) {
   std::size_t v = 0;
@@ -252,11 +253,22 @@ const window_fire &decode_window_core::fire(std::size_t slot,
     fail("window " + std::to_string(received.k) + " holds " +
          std::to_string(received.detectors.size()) + " rows, not the " +
          std::to_string(all) + " of its variant after its receives");
-  return decode(slot, v, received.k, received.rounds, received.first_row,
-                [&](std::vector<std::uint8_t> &d) {
-                  std::copy(received.detectors.begin(),
-                            received.detectors.end(), d.begin());
-                });
+  if (!received.estimate.empty() &&
+      (received.estimate.size() != variants_[v].window->model.h.num_cols() ||
+       received.residual.size() != all))
+    fail("window " + std::to_string(received.k) + "'s predecode result holds " +
+         std::to_string(received.estimate.size()) + " estimates and " +
+         std::to_string(received.residual.size()) +
+         " residual rows, not its variant's " +
+         std::to_string(variants_[v].window->model.h.num_cols()) +
+         " decoder columns and " + std::to_string(all) + " rows");
+  return decode(
+      slot, v, received.k, received.rounds, received.first_row,
+      [&](std::vector<std::uint8_t> &d) {
+        std::copy(received.detectors.begin(), received.detectors.end(),
+                  d.begin());
+      },
+      &received);
 } // end - fire()
 
 // The slot is marked unfired while it is rewritten, so a decoder that fails,
@@ -267,7 +279,7 @@ template <typename Fill>
 const window_fire &
 decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
                            round_range rounds, std::size_t first_row,
-                           Fill &&fill) {
+                           Fill &&fill, const predecode_result *predecoded) {
   std::size_t missed = 0; // The first row H e does not explain
   // Frees a prefix or terminal variant's decoder however the fire ends.
   struct free_on_exit {
@@ -302,7 +314,11 @@ decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
   out.failure.clear();
   fill(d);
 
-  solve_window(w, variant.decoders[set].get(), d, ws);
+  if (predecoded && !predecoded->estimate.empty())
+    solve_predecoded_window(w, variant.decoders[set].get(), d,
+                            predecoded->residual, predecoded->estimate, ws);
+  else
+    solve_window(w, variant.decoders[set].get(), d, ws);
   if (verify_ == verify_residual_mode::fail && !ws.solution.satisfied) {
     while (ws.explained[missed] == (d[missed] & 1))
       ++missed;

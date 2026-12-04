@@ -134,6 +134,60 @@ Advanced options
        observables: ``reject`` (default) the configuration, or keep the
        ``most_likely``.
 
+Predecoding each window
+~~~~~~~~~~~~~~~~~~~~~~~
+
+A ``predecoder`` is a second decoder that runs first on every window. The
+window's ``inner`` decoder then decodes only the detectors the predecoder
+left unexplained, and is not run at all on a window the predecoder explains
+completely. The two results are combined before the window corrects its
+rounds, so the choice of predecoder does not change which rounds a window
+corrects.
+
+The pattern builds a ``predecode_window`` node for the predecoder in front of
+each layer's ``decode_window`` node. It takes the layer's windows from
+``ingest``, and for layer B the corrections A hands over, and passes each
+window on with what the predecoder found:
+
+.. image:: ../../../../assets/docs/task_graph_parallel_window_predecoder.svg
+   :alt: ingest feeds a predecode_window node in front of each layer:
+         A.pre, which feeds A, and B.pre, which feeds B. A hands corrections
+         to B.pre through its forward and backward ports, and an xor node,
+         sum, adds both layers' corrections for the corrections output.
+
+The nodes that read the logical value are the same as without a predecoder
+and are left out here; see `What the pattern builds`_.
+
+.. literalinclude:: ../../examples/qec/yaml/task_graph_parallel_window_predecoder.yaml
+   :language: yaml
+   :start-at: nodes:
+   :end-before: edges:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Parameter
+     - Meaning
+   * - ``predecoder``
+     - The decoder that runs first on every window. Like ``inner``, it must
+       report the faults it finds.
+   * - ``predecoder_params``
+     - The predecoder's own parameters, as a nested mapping.
+   * - ``residual_from``
+     - What the predecoder returns. Required with ``predecoder``:
+       ``parity_check``, for a decoder that reports faults.
+   * - ``predecoder_variants``
+     - ``all`` (default): predecode every window. ``bulk``: predecode only
+       the windows of a shot's interior, which all share one model; the
+       windows at a shot's start and end go to ``inner`` unchanged.
+   * - ``predecoder_max_in_flight``
+     - Windows of each layer the predecoder may work on at once. Default:
+       ``max_in_flight``.
+
+A predecoder that does not converge on a window leaves that window to
+``inner`` unchanged.
+
 Building a graph in code
 ++++++++++++++++++++++++
 

@@ -5,10 +5,10 @@
 
 // The `predecode_window` node and its kind: takes whichever window its
 // `input` carries, applies the deltas and residuals on its `receive_<i>`
-// inputs, and publishes the received window on `output`, which feeds the
-// `input` of its layer's decode_window node. Its kind builds it from the
-// store, template and layer a windowed topology resolves. It has no
-// predecoder yet, so it wraps no decoder.
+// inputs, predecodes it, and publishes the result on `output`, which feeds
+// the `input` of its layer's decode_window node. Its kind builds it from
+// the store, template and layer a windowed topology resolves, with the
+// predecoder its `inner:` block names.
 
 #include "decoding_task_predecode_window_node.h"
 #include "decoding_task_node_kind_registry.h"
@@ -19,8 +19,8 @@
 namespace cudaq::qec {
 
 // One copy of the node, in one slot of the core its copies share. The
-// result's detectors are reserved for the largest variant, so even the
-// first fire allocates nothing.
+// result is reserved for the largest variant, so even the first fire
+// allocates nothing beyond its predecoder.
 predecode_window_node::predecode_window_node(
     std::shared_ptr<predecode_window_core> core, std::size_t slot,
     std::size_t num_receives,
@@ -35,7 +35,10 @@ predecode_window_node::predecode_window_node(
   inputs_.push_back("input");
   for (std::size_t i = 0; i < num_receives; ++i)
     inputs_.push_back("receive_" + std::to_string(i));
-  result_.get<predecode_result>().detectors.reserve(core_->max_rows());
+  auto &result = result_.get<predecode_result>();
+  result.detectors.reserve(core_->max_rows());
+  result.residual.reserve(core_->max_rows());
+  result.estimate.reserve(core_->max_columns());
 } // end - predecode_window_node()
 
 // Inputs are checked before the core fires, which checks the window and
@@ -137,13 +140,15 @@ predecode_window_node::streaming_output(std::size_t slot) const {
   return published_ && slot == 0 ? &result_ : nullptr;
 }
 
-// Allocate a snapshot for the largest window of any variant.
+// Allocate a snapshot for the largest result of any variant.
 edge_value
 predecode_window_node::streaming_output_buffer(std::size_t slot) const {
   predecode_result result;
   if (slot != 0)
     return {};
   result.detectors.resize(core_->max_rows());
+  result.residual.resize(core_->max_rows());
+  result.estimate.resize(core_->max_columns());
   return edge_value{std::move(result)};
 }
 
@@ -152,29 +157,72 @@ void predecode_window_node::reset_streaming_state() { published_ = false; }
 
 namespace {
 
+/// The one accepted spelling, shared by the schema's validate hook and the
+/// factory: a predecoder returns fault columns.
+void check_residual_from(const std::string &value, const std::string &where) {
+  if (value != "parity_check")
+    throw std::invalid_argument(where +
+                                ": residual_from must be 'parity_check' (the "
+                                "predecoder returns fault columns); got '" +
+                                value + "'");
+}
+
+/// The `variants` @p value names: all when unset.
+predecode_variants parse_variants(const std::string &value,
+                                  const std::string &where) {
+  if (value.empty() || value == "all")
+    return predecode_variants::all;
+  if (value == "bulk")
+    return predecode_variants::bulk;
+  throw std::invalid_argument(where + ": variants must be all or bulk; got '" +
+                              value + "'");
+}
+
 /// num_receives creates the ports receive_0 ... receive_{n-1}. The windows
-/// received at once are bounded by the node's max_in_flight.
+/// predecoded at once are bounded by the node's max_in_flight.
 decoding::config::decoder_schema predecode_window_params() {
   using decoding::config::param_kind;
   decoding::config::decoder_schema schema;
   schema.params.push_back({"num_receives", param_kind::uint64});
+  schema.params.push_back(
+      {"residual_from", param_kind::string, /*required=*/true});
+  schema.params.push_back({"variants", param_kind::string});
+  schema.validate = [](const cudaqx::heterogeneous_map &p) {
+    if (p.contains("residual_from"))
+      check_residual_from(p.get<std::string>("residual_from"),
+                          "predecode_window");
+    (void)parse_variants(p.get<std::string>("variants", ""),
+                         "predecode_window");
+  };
   return schema;
-}
+} // end - predecode_window_params()
 
-// Its window comes from its input, so it reads no DEM; until it runs a
-// predecoder it wraps no decoder.
+// Its window comes from its input, so it reads no DEM; it wraps the
+// predecoder its `inner:` block names.
 const bool registered = [] {
   task_graph_node_kind_spec spec;
   spec.name = "predecode_window";
-  spec.requires_decoder = false;
+  spec.requires_decoder = true;
   spec.requires_dem = false;
   register_node_kind(
       std::move(spec), predecode_window_params(),
       [](node_build_context &ctx) -> std::unique_ptr<task_graph_node> {
+        const std::string where = "task graph node '" + ctx.id + "'";
+        const auto &p = *ctx.node_params;
         if (!ctx.store || !ctx.context || !ctx.layer)
-          throw std::logic_error("task graph node '" + ctx.id +
-                                 "': a predecode_window node is built only "
+          throw std::logic_error(where +
+                                 ": a predecode_window node is built only "
                                  "within a windowed topology");
+        // Declared, never inferred: required, with no default.
+        if (!p.contains("residual_from"))
+          throw std::invalid_argument(
+              where + ": a predecode_window node must declare residual_from: "
+                      "'parity_check', for a predecoder that returns fault "
+                      "columns");
+        check_residual_from(p.get<std::string>("residual_from"), where);
+        if (ctx.decoder_type.empty())
+          throw std::invalid_argument(
+              where + ": a predecode_window node needs a predecoder name");
         // The node's copies share one core, a slot each: the first copy
         // builds it.
         std::shared_ptr<predecode_window_core> core;
@@ -182,12 +230,14 @@ const bool registered = [] {
           core = std::static_pointer_cast<predecode_window_core>(*ctx.shared);
         else
           core = std::make_shared<predecode_window_core>(
-              *ctx.store, ctx.context, *ctx.layer, ctx.copies);
+              *ctx.store, ctx.context, *ctx.layer, ctx.decoder_type,
+              ctx.decoder_params,
+              parse_variants(p.get<std::string>("variants", ""), where),
+              ctx.copies);
         if (ctx.shared)
           *ctx.shared = core;
         return std::make_unique<predecode_window_node>(
-            core, ctx.copy,
-            ctx.node_params->get<std::size_t>("num_receives", 0),
+            core, ctx.copy, p.get<std::size_t>("num_receives", 0),
             ctx.guaranteed_receives);
       });
   return true;
