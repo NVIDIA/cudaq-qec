@@ -352,6 +352,13 @@ def column_of(placed, fault):
                 if fault in faults)
 
 
+def spare_fault(data):
+    """A fault of the program that no window holds yet: a committed column
+    that gives its fault away needs another to stand for."""
+    data["program"]["fault_count"] += 1
+    return data["program"]["fault_count"] - 1
+
+
 def test_a_window_may_not_hold_a_fault_that_a_window_it_depends_on_commits():
     data = two_layers()
     # The layer B windows also hold, as a column that flips no row, a data
@@ -371,7 +378,8 @@ def test_a_column_that_a_window_holds_in_part_is_refused():
     # second window holds as a boundary column, also stands for a data flip
     # of round 1, which the second window does not hold.
     first = data["placed"][0]
-    first["faults"][column_of(first, FAULTS)].remove(FAULTS)
+    column = column_of(first, FAULTS)
+    first["faults"][column] = [spare_fault(data)]
     first["faults"][column_of(first, 2 * FAULTS + DISTANCE)].append(FAULTS)
     with pytest.raises(ValueError,
                        match="placed window 0 flips a row of placed window 1, "
@@ -469,6 +477,24 @@ def test_a_detector_that_no_window_reads_is_not_settled():
     data["placed"][0]["detectors"].append(2)
     graph = wt.WindowTaskGraph(wt.WindowRegistry.from_data(data), lookup)
     assert graph.depends == (frozenset(),)
+
+
+def test_a_column_may_stand_for_something_outside_the_program():
+    """A column that is not committed may name no fault of the program."""
+    data = copy.deepcopy(two_layers())
+    before = wt.WindowTaskGraph(wt.WindowRegistry.from_data(data), lookup)
+    window = data["windows"][0]
+    # On a buffer row, which the window does not settle anyway.
+    row = next(row for row in reversed(window["checks"])
+               if any(column >= window["committed"] for column in row))
+    row.append(len(window["priors"]))
+    window["priors"].append(0.01)
+    data["placed"][0]["faults"].append([])
+    registry = wt.WindowRegistry.from_data(data)
+    assert registry.placed[0].faults[-1] == frozenset()
+    graph = wt.WindowTaskGraph(registry, lookup)
+    assert graph.depends == before.depends
+    assert graph.unsettled.tolist() == before.unsettled.tolist()
 
 
 def test_the_program_gives_two_tasks_and_each_placed_window_three():
@@ -748,6 +774,9 @@ REFUSED = [
     # one of the two would go unchecked.
     (lambda data: data["placed"][0]["faults"][0].append(data["placed"][0][
         "faults"][-1][0]), "placed window 0 has a fault in two of its columns"),
+    # Only a column that is not committed may stand for no fault.
+    (change((("placed", 0, "faults", 0), [])),
+     "placed window 0 has a committed column that names no fault"),
     (lambda data: data["placed"][0].__setitem__("measurements", [0]),
      "placed window 0 has measurements, but the registry has no detector "
      "maps"),
@@ -756,7 +785,8 @@ REFUSED = [
     # The first window no longer commits the check flip of round 2, which the
     # second still holds.
     (lambda data: data["placed"][0]["faults"].__setitem__(
-        column_of(data["placed"][0], 2 * FAULTS + DISTANCE), []),
+        column_of(data["placed"][0], 2 * FAULTS + DISTANCE),
+        [spare_fault(data)]),
      f"placed window 1 holds fault {2 * FAULTS + DISTANCE} as a column, "
      "but no placed window commits it"),
 ]

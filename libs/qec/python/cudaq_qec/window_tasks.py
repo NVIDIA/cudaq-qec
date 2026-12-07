@@ -16,6 +16,8 @@ The three things are kept apart:
 * The registry holds the distinct windows and their placements. A placed
   window says which program detector each row is, which program observables
   each row of ``L`` flips, and which program faults each column stands for.
+  A column that is not committed may stand for no fault of the program,
+  but for what the window does not know, such as an unknown neighbor.
   The registry also has the program's measurement maps: each detector, and
   the raw value of each observable, as a parity of the measurements. It may
   have a detector map per window as well: each row of the window as a parity
@@ -471,6 +473,11 @@ class WindowRegistry:
             if len({fault for column in faults for fault in column
                    }) != sum(map(len, faults)):
                 raise ValueError(f"{what} has a fault in two of its columns")
+            # A column that is not committed may name no fault: it stands
+            # for something outside the program, with the prior it has.
+            if any(not column for column in faults[:window.committed]):
+                raise ValueError(f"{what} has a committed column that names "
+                                 "no fault of the program")
             measurements = None
             if detector_maps is None:
                 if "measurements" in entry:
