@@ -141,6 +141,36 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--gap_rounds N` (default: three times the distance)
 - `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async parallel-window rows use it: a synchronous row decodes one window at a time whatever its value, and sliding-window rows always build one copy.
 - `--predecoder NAME`: a decoder that runs first on every parallel window and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none). Sliding-window rows ignore it.
+- `--pattern_param PATH=VALUE` (repeatable): any parameter of the `parallel_window` pattern, typed as the pattern's schema declares it. A dotted path names a parameter inside a nested section, such as a predecoder's own parameters. It is applied last, so it overrides the layout options above and `--predecoder`; a parameter the schema does not have is refused. Sliding-window rows ignore it.
+
+`--predecoder NAME` is short for `--pattern_param predecoder=NAME --pattern_param residual_from=parity_check`. Everything else about a predecoder goes through `--pattern_param`. For example, pymatching as the predecoder needs a merge strategy of its own:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async \
+  --distances 7 --rounds 100 \
+  --mode stream --round_interval_us 1 \
+  --predecoder pymatching \
+  --pattern_param predecoder_params.merge_strategy=smallest_weight
+```
+
+A TensorRT engine that returns observables and residual detectors takes one input shape, so each layer names its own engine and only the windows of a shot's interior are predecoded:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async \
+  --distances 7 --rounds 100 \
+  --mode stream --round_interval_us 1 \
+  --pattern_param predecoder=trt_decoder \
+  --pattern_param residual_from=model \
+  --pattern_param predecoder_variants=bulk \
+  --pattern_param predecoder_params_a.onnx_load_path=layer_a.onnx \
+  --pattern_param predecoder_params_a.engine_output_format=observables_and_residual_detectors \
+  --pattern_param predecoder_params_b.onnx_load_path=layer_b.onnx \
+  --pattern_param predecoder_params_b.engine_output_format=observables_and_residual_detectors
+```
 
 For example, to compare windowed decoding with monolithic pymatching on long shots:
 

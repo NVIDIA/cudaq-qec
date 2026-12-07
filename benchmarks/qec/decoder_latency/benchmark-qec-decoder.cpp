@@ -37,8 +37,16 @@
 //   benchmark-qec-decoder --decoders <decoder> --param num_threads=4 \
 //     --decoder_instances 4 --instance_core_base 8 --instance_core_width 4
 //
+//   benchmark-qec-decoder --decoders pymatching --mode stream \
+//     --executions parallel-window-async \
+//     --pattern_param predecoder=pymatching \
+//     --pattern_param residual_from=parity_check \
+//     --pattern_param predecoder_params.merge_strategy=smallest_weight
+//
 // Values for --param are auto-typed: "true"/"false" -> bool,
-// digits -> uint64, decimal -> double, otherwise -> string.
+// digits -> uint64, decimal -> double, otherwise -> string. Values for
+// --pattern_param take the type the parallel_window pattern's schema declares
+// for them; a dotted path names a parameter inside a nested section.
 
 #include "benchmark_instance_pool.h"
 #include "stim.h"
@@ -55,6 +63,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -205,6 +214,9 @@ struct options {
   // A decoder that runs first on every parallel window; empty for none. It
   // returns fault columns, and the window's decoder decodes what it leaves.
   std::string predecoder;
+  // --pattern_param values, PATH -> text: parameters of the parallel_window
+  // pattern, applied after the layout options and --predecoder.
+  std::map<std::string, std::string> pattern_params;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
   cudaq::qec::decode_result_type output =
@@ -311,6 +323,10 @@ void print_usage(const char *argv0) {
       << "  --predecoder NAME          decoder that runs first on every\n"
       << "                             parallel window, returning the faults\n"
       << "                             it finds (default: none)\n"
+      << "  --pattern_param PATH=VALUE any parallel_window parameter, typed\n"
+      << "                             by the pattern's schema; a.b names b\n"
+      << "                             in section a (repeatable; overrides\n"
+      << "                             the layout options and --predecoder)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -516,6 +532,20 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
         return false;
       }
       opts.extra_params.push_back({val.substr(0, eq), val.substr(eq + 1)});
+    } else if (arg == "--pattern_param") {
+      const auto eq = val.find('=');
+      if (eq == std::string::npos || eq == 0) {
+        std::cerr << "error: --pattern_param requires PATH=VALUE format\n";
+        exit_code = 1;
+        return false;
+      }
+      if (!opts.pattern_params.emplace(val.substr(0, eq), val.substr(eq + 1))
+               .second) {
+        std::cerr << "error: --pattern_param " << val.substr(0, eq)
+                  << " is given twice\n";
+        exit_code = 1;
+        return false;
+      }
     } else {
       std::cerr << "error: unknown option " << typed << "\n";
       print_usage(argv[0]);
@@ -1184,6 +1214,126 @@ void insert_typed(cudaqx::heterogeneous_map &m, const std::string &key,
   }
   m.insert(key, val);
 }
+
+// Refuse a --pattern_param value: @p path was given @p text where
+// @p expected is wanted.
+[[noreturn]] void reject_pattern_param(const std::string &path,
+                                       const std::string &text,
+                                       const std::string &expected) {
+  throw std::invalid_argument("--pattern_param " + path + "=" + text +
+                              ": expected " + expected);
+}
+
+// Insert @p text under @p spec's key in @p params as the kind stores it.
+// @p path names the parameter in a message.
+// Throws std::invalid_argument for text the kind cannot hold, for a list
+// kind, and for a section, which has no value of its own.
+void insert_as_kind(cudaqx::heterogeneous_map &params,
+                    const cudaq::qec::decoding::config::param_spec &spec,
+                    const std::string &path, const std::string &text) {
+  namespace cfg = cudaq::qec::decoding::config;
+  std::size_t used = 0;
+  switch (spec.kind) {
+  case cfg::param_kind::boolean:
+    if (text != "true" && text != "false")
+      reject_pattern_param(path, text, "true or false");
+    params.insert(spec.key, text == "true");
+    return;
+  case cfg::param_kind::string:
+    params.insert(spec.key, text);
+    return;
+  case cfg::param_kind::int32:
+  case cfg::param_kind::uint64:
+  case cfg::param_kind::f64:
+    break;
+  case cfg::param_kind::subschema:
+  case cfg::param_kind::discriminated:
+    reject_pattern_param(
+        path, text, "a parameter inside this section, as " + path + ".NAME");
+  default:
+    reject_pattern_param(path, text,
+                         "a single value; list parameters are not supported");
+  } // end - switch(kind)
+  // std::stoull would read a negative number as a large one.
+  if (spec.kind == cfg::param_kind::uint64 && text.starts_with('-'))
+    reject_pattern_param(path, text, "an unsigned integer");
+  try {
+    if (spec.kind == cfg::param_kind::int32)
+      params.insert(spec.key, std::stoi(text, &used));
+    else if (spec.kind == cfg::param_kind::uint64)
+      params.insert(spec.key,
+                    static_cast<std::size_t>(std::stoull(text, &used)));
+    else
+      params.insert(spec.key, std::stod(text, &used));
+  } catch (const std::logic_error &) {
+    // Not a number, or out of the kind's range.
+    used = text.size() + 1;
+  }
+  if (used != text.size())
+    reject_pattern_param(path, text, "a number");
+} // end - insert_as_kind()
+
+// Set @p leaves, PATH -> text, in @p params as @p schema types them. A path
+// a.b sets b in section a, whose own schema types it: the one its entry
+// names or, for a discriminated section, the one registered under the value
+// of its discriminator, which is read from @p params and so may be set by
+// another leaf or by the caller. A section replaces one already present.
+// With no schema, values are auto-typed as --param's are.
+// @p prefix is the path of @p params itself, for messages.
+// Throws std::invalid_argument for a parameter the schema does not have, a
+// section named as a value or a value as a section, and a discriminated
+// section whose discriminator is not set.
+void set_schema_params(
+    cudaqx::heterogeneous_map &params,
+    const cudaq::qec::decoding::config::decoder_schema *schema,
+    const std::map<std::string, std::string> &leaves,
+    const std::string &prefix = {}) {
+  namespace cfg = cudaq::qec::decoding::config;
+  std::map<std::string, std::map<std::string, std::string>> sections;
+  const auto spec_of = [schema, &prefix](const std::string &key) {
+    const auto found =
+        std::find_if(schema->params.begin(), schema->params.end(),
+                     [&key](const cfg::param_spec &s) { return s.key == key; });
+    if (found == schema->params.end())
+      throw std::invalid_argument("--pattern_param: " + schema->name +
+                                  " has no parameter '" + prefix + key + "'");
+    return *found;
+  };
+  // Values first, so a section may precede its discriminator on the command
+  // line.
+  for (const auto &[path, text] : leaves) {
+    const auto dot = path.find('.');
+    if (dot != std::string::npos)
+      sections[path.substr(0, dot)].emplace(path.substr(dot + 1), text);
+    else if (schema)
+      insert_as_kind(params, spec_of(path), prefix + path, text);
+    else
+      insert_typed(params, path, text);
+  }
+  for (const auto &[key, children] : sections) {
+    cudaqx::heterogeneous_map section;
+    std::string schema_name;
+    if (!schema)
+      throw std::invalid_argument("--pattern_param " + prefix + key +
+                                  ".*: no schema describes this section");
+    const auto spec = spec_of(key);
+    if (spec.kind == cfg::param_kind::subschema) {
+      schema_name = spec.subschema;
+    } else if (spec.kind == cfg::param_kind::discriminated) {
+      if (!params.contains(spec.discriminator))
+        throw std::invalid_argument("--pattern_param " + prefix + key +
+                                    ".* needs " + prefix + spec.discriminator);
+      schema_name = spec.discriminator_prefix +
+                    params.get<std::string>(spec.discriminator);
+    } else {
+      throw std::invalid_argument("--pattern_param " + prefix + key +
+                                  " is a value, not a section");
+    }
+    set_schema_params(section, cfg::find_decoder_schema(schema_name), children,
+                      prefix + key + ".");
+    params.insert(key, section);
+  } // end - for(section)
+} // end - set_schema_params()
 
 // True for a --param value that means numeric zero, the sentinel decoders use
 // for "size this yourself".
@@ -1865,6 +2015,10 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
     node.node_params.insert("predecoder", opts.predecoder);
     node.node_params.insert("residual_from", std::string("parity_check"));
   }
+  // Last, so that they override the layout options and --predecoder.
+  set_schema_params(node.node_params,
+                    cudaq::qec::task_graph_node_params_schema(node.kind),
+                    opts.pattern_params);
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},
