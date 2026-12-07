@@ -208,8 +208,8 @@ public:
   /// nothing in decode() allocates nothing here once @p columns has the
   /// capacity.
   /// @return Whether the decoder converged.
-  /// @throws as decode() does, and std::runtime_error if the decoder was
-  /// not built for error output.
+  /// @throws std::runtime_error if the decoder was not built for error
+  /// output, and whatever decode() throws.
   virtual bool decode_fired_columns(const std::vector<float_t> &syndrome,
                                     std::vector<std::uint32_t> &columns) = 0;
 };
