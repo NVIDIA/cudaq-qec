@@ -7,6 +7,7 @@
 #include "type_casters.h"
 #include "cudaq/qec/decoding_task_graph.h"
 #include "cudaq/qec/decoding_task_types.h"
+#include "cudaq/qec/window_export.h"
 
 #include <algorithm>
 #include <nanobind/nanobind.h>
@@ -413,6 +414,73 @@ void bindDecodingTaskGraph(nb::module_ &mod) {
            nb::rv_policy::reference_internal,
            "Empty when streaming is supported; otherwise the first "
            "build-time incompatibility.");
+
+  // The windows of a topology's schedule as plain lists, which
+  // cudaq_qec.window_export turns into a window registry.
+  mod.def(
+      "export_windows",
+      [](nb::list nodes, std::vector<task_graph_edge> edges,
+         std::size_t num_rounds) {
+        std::vector<task_graph_node_config> configs;
+        for (auto item : nodes)
+          configs.push_back(
+              std::move(nb::cast<task_graph_node_config &>(item)));
+        const auto exported = experimental::export_windows(
+            std::move(configs), std::move(edges), num_rounds);
+        nb::dict out;
+        out["num_rounds"] = exported.num_rounds;
+        out["num_detectors"] = exported.num_detectors;
+        out["num_faults"] = exported.num_faults;
+        out["num_measurements"] = exported.num_measurements;
+        out["num_observables"] = exported.num_observables;
+        out["detector_measurements"] = exported.detector_measurements;
+        out["detector_constants"] = exported.detector_constants;
+        out["observable_measurements"] = exported.observable_measurements;
+        out["observable_constants"] = exported.observable_constants;
+        out["fault_detectors"] = exported.fault_detectors;
+        out["fault_observables"] = exported.fault_observables;
+        out["fault_priors"] = exported.fault_priors;
+        nb::list windows;
+        for (const auto &w : exported.windows) {
+          nb::dict d;
+          nb::list inputs;
+          d["node"] = w.node;
+          d["k"] = w.k;
+          d["rounds"] = std::vector<std::int64_t>{w.first_round, w.end_round};
+          d["commit_rounds"] = std::vector<std::int64_t>{w.first_commit_round,
+                                                         w.end_commit_round};
+          d["checks"] = w.checks;
+          d["observables"] = w.observables;
+          d["priors"] = w.priors;
+          d["detectors"] = w.detectors;
+          d["faults"] = w.faults;
+          d["num_fault_columns"] = w.num_fault_columns;
+          d["num_virtual_outcome_columns"] = w.num_virtual_outcome_columns;
+          d["num_crossing_columns"] = w.num_crossing_columns;
+          d["num_logical_error_columns"] = w.num_logical_error_columns;
+          d["commit_columns"] = std::vector<std::size_t>{w.first_commit_column,
+                                                         w.end_commit_column};
+          d["crossing_faults"] = std::vector<std::size_t>{
+              w.first_crossing_fault, w.end_crossing_fault};
+          for (const auto &i : w.inputs) {
+            nb::dict input;
+            input["from_node"] = i.from_node;
+            input["k"] = i.k;
+            input["to_input"] = i.to_input;
+            input["exists"] = i.exists;
+            inputs.append(input);
+          }
+          d["inputs"] = inputs;
+          windows.append(d);
+        }
+        out["windows"] = windows;
+        return out;
+      },
+      nb::arg("nodes"), nb::arg("edges") = std::vector<task_graph_edge>{},
+      nb::arg("num_rounds"),
+      "The windows a topology decodes a shot of num_rounds rounds with, "
+      "each with its rows and columns in the shot's numbering. Consumes "
+      "the node configs.");
 }
 
 } // namespace cudaq::qec
