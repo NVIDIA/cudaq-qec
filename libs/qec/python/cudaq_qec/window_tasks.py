@@ -39,9 +39,12 @@ The three things are kept apart:
 
 A delta is a flip on the rows of the window that hands it off, and reaches
 another window through the program detectors they share. A placed window
-waits for the placed windows that commit a fault which flips one of its rows
-and is not among its columns. Those edges follow from the placements and are
-not stored. For example::
+settles a row if it commits every one of its columns that flips the row. It
+waits for the placed windows that commit a fault which flips a row it
+settles and is not among its columns. A row that it does not settle it can
+explain with a column it does not commit, such as one that stands for an
+unknown neighbor, so it need not wait for what flips that row. Those edges
+follow from the placements and are not stored. For example::
 
     registry = WindowRegistry.load("bundle/windows.json")
     graph = WindowTaskGraph(registry, "pymatching")
@@ -536,14 +539,19 @@ class WindowRegistry:
 def dependencies(registry: WindowRegistry) -> tuple[frozenset, ...]:
     """Per placed window, the placed windows whose deltas it adds.
 
-    A placed window depends on the placed windows that commit a fault which
-    flips one of its rows and is not among its columns. That is decided per
-    committed column of the other window that flips a program detector this
-    one reads: if this one holds every fault of that column, the column
-    creates no dependency, and if it holds none, it does. Raises
-    ``ValueError`` if it holds some but not all, if a placed window depends
-    on one that commits a fault it holds as a column, or if the dependencies
-    form a cycle.
+    A placed window settles a row if it commits every one of its columns
+    that flips the row. It depends on the placed windows that commit a fault
+    which flips a row it settles and is not among its columns. That is
+    decided per committed column of the other window that flips a program
+    detector this one settles: if this one holds every fault of that column,
+    the column creates no dependency, and if it holds none, it does. A row
+    that a window does not settle creates no dependency: the window can
+    explain it with a column it does not commit, and another window settles
+    it or it is unsettled (see :func:`unsettled`). Raises ``ValueError`` if
+    a window holds some but not all faults of a committed column of another
+    that flips one of its rows, if a placed window depends on one that
+    commits a fault it holds as a column, or if the dependencies form a
+    cycle.
     """
     # Per placed window, its committed columns as the program detectors they
     # flip and the program faults they stand for.
@@ -555,7 +563,10 @@ def dependencies(registry: WindowRegistry) -> tuple[frozenset, ...]:
                      for column in range(window.committed)])
     depends = []
     for index, placed in enumerate(registry.placed):
+        window = registry.windows[placed.window]
+        tentative = window.checks[:, window.committed:].any(axis=1)
         reads = frozenset(placed.detectors.tolist())
+        settles = frozenset(placed.detectors[~tentative].tolist())
         needed = set()
         for other, columns in enumerate(sent):
             if other == index:
@@ -564,13 +575,13 @@ def dependencies(registry: WindowRegistry) -> tuple[frozenset, ...]:
                 if not detectors & reads:
                     continue
                 kept = faults & placed.held
-                if not kept:
-                    needed.add(other)
-                elif kept != faults:
+                if kept and kept != faults:
                     raise ValueError(
                         f"a committed column of placed window {other} "
                         f"flips a row of placed window {index}, which "
                         "holds some but not all of its faults")
+                if not kept and detectors & settles:
+                    needed.add(other)
             if other in needed and registry.placed[
                     other].committed & placed.held:
                 raise ValueError(

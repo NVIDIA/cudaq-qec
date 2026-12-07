@@ -436,6 +436,35 @@ def test_windows_that_depend_on_each_other_in_a_cycle_are_refused():
         wt.dependencies(wt.WindowRegistry(windows, placed, 2, 2, 0))
 
 
+def test_a_window_waits_only_for_what_flips_a_row_it_settles():
+    data = tiny([[0, 1]])
+    # A second window reads detector 1 and commits fault 1, which flips it.
+    # The first window's fault flips detector 1 too, and the second does not
+    # hold it. Both settle detector 1, so each would wait for the other.
+    data["windows"].append({
+        "checks": [[0]],
+        "priors": [0.1],
+        "logical": [],
+        "committed": 1,
+    })
+    data["placed"].append({
+        "window": 1,
+        "detectors": [1],
+        "observables": [],
+        "faults": [[1]],
+    })
+    with pytest.raises(ValueError, match="cycle"):
+        wt.dependencies(wt.WindowRegistry.from_data(data))
+    # With a column that it does not commit and that stands for what came
+    # before it, the second window no longer settles detector 1 and waits
+    # for nothing. The first window still settles it and waits.
+    data["windows"][1].update(checks=[[0, 1]], priors=[0.1, 0.1])
+    data["placed"][1]["faults"].append([])
+    registry = wt.WindowRegistry.from_data(data)
+    assert wt.dependencies(registry) == (frozenset({1}), frozenset())
+    assert not len(wt.unsettled(registry))
+
+
 def test_windows_that_do_not_wait_may_leave_a_residual():
     data = tiny([[0, 1], [1, 0]])
     # Each window holds both faults and commits one of them. Each can
