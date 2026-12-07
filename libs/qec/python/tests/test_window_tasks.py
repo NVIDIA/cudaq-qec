@@ -62,7 +62,7 @@ def program_faults(data=True):
 
 
 def window(parts, past="rough", future="rough", data=True):
-    """One window as a compiler builds it, from ``(round kind, region)``,
+    """One window as a compiler builds it, from ``(round kind, zone)``,
     with the ``by-detector`` commit rule: its DEM, and what each of its
     rows, columns and logical rows is in terms of its parts. Without
     ``data``, data qubits do not fail: their faults keep their numbers but
@@ -81,9 +81,7 @@ def window(parts, past="rough", future="rough", data=True):
         (part, i) for part in range(opened, len(parts)) for i in range(CHECKS)
     ]
     row_of = {row: index for index, row in enumerate(rows)}
-    commit = [
-        part for part, (_, region) in enumerate(parts) if region == "commit"
-    ]
+    commit = [part for part, (_, zone) in enumerate(parts) if zone == "commit"]
     columns = {}
     for part, (kind, _) in enumerate(parts):
         # The part's elementary faults, numbered as the program numbers a
