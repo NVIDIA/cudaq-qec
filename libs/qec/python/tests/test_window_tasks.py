@@ -1006,3 +1006,103 @@ def test_a_layer_b_window_without_a_matching_is_not_explained():
     assert outcome.explained.tolist() == [True] * 3 + [False] + [True] * 2
     assert outcome.residual.tolist() == shot([({4 * CHECKS}, set(), 4)
                                              ])[1].tolist()
+
+
+# ---------------------------------------------------------------------------
+# The same registry on a DecodingTaskGraph.
+# ---------------------------------------------------------------------------
+
+
+def on_a_task_graph(registry, name="pymatching", **options):
+    if not hasattr(qec, "PlacedWindowConfig"):
+        pytest.skip("cudaq_qec is not built here")
+    return wt.task_graph_from_registry(registry, name, **options)
+
+
+def task_graph_flips(graph, measurements):
+    record = qec.MeasurementResults()
+    record.bits = np.asarray(measurements, dtype=np.uint8).tolist()
+    return list(graph.run(record).bits)
+
+
+@pytest.mark.parametrize("make", [two_layers, sliding])
+def test_a_decoding_task_graph_decodes_a_registry_as_the_tasks_do(make):
+    registry = wt.WindowRegistry.from_data(make())
+    graph = on_a_task_graph(registry)
+    reader = wt.WindowTaskGraph(registry, "pymatching")
+    faults = program_faults()
+    chosen = np.random.default_rng(3).choice(len(faults), size=(40, 2))
+    shots = [[fault] for fault in faults]
+    shots += [[faults[a], faults[b]] for a, b in chosen.tolist() if a != b]
+    for happened in shots:
+        measurements, _, _ = shot(happened)
+        outcome = reader.run(measurements)
+        assert task_graph_flips(graph, measurements) == outcome.flips.tolist()
+    # A single fault is corrected.
+    for fault in faults:
+        measurements, _, flips = shot([fault])
+        assert task_graph_flips(graph, measurements) == flips.tolist()
+
+
+def test_a_registry_becomes_one_node_per_placed_window():
+    registry = wt.WindowRegistry.from_data(two_layers())
+    if not hasattr(qec, "PlacedWindowConfig"):
+        pytest.skip("cudaq_qec is not built here")
+    nodes, edges = wt.topology_from_registry(registry, "pymatching")
+    depends = wt.dependencies(registry)
+    assert [node.kind for node in nodes] == ["decode_window"] * 6 + ["xor"]
+    # Nodes come in an order in which each follows the ones it waits for.
+    placed = [int(node.id.split("_")[1]) for node in nodes[:-1]]
+    assert sorted(placed) == list(range(6))
+    for at, index in enumerate(placed):
+        assert depends[index] <= set(placed[:at])
+    # A delta goes to each window that waits, and to no other.
+    deltas = {(edge.from_node, edge.to_node)
+              for edge in edges
+              if edge.from_output == "delta"}
+    assert deltas == {(f"placed_{sender}", f"placed_{index}")
+                      for index, senders in enumerate(depends)
+                      for sender in senders}
+    for node in nodes[:-1]:
+        index = int(node.id.split("_")[1])
+        held = node.placed_window
+        window = registry.windows[registry.placed[index].window]
+        assert held.committed == window.committed
+        assert len(held.receives) == len(depends[index])
+        for sender, rows in zip(sorted(depends[index]), held.receives):
+            theirs = registry.placed[sender].detectors.tolist()
+            mine = registry.placed[index].detectors.tolist()
+            assert rows == [mine.index(d) if d in mine else -1 for d in theirs]
+
+
+def test_a_task_graph_refuses_what_the_tasks_refuse():
+    data = tiny([[0, 1], [1, 0]])
+    data["windows"][0].update(checks=[[0, 1], [0, 1]], priors=[0.1, 0.1])
+    data["placed"][0]["faults"] = [[0], [1]]
+    data["placed"][1]["faults"] = [[1], [0]]
+    registry = wt.WindowRegistry.from_data(data)
+    with pytest.raises(ValueError, match="no placed window settles"):
+        wt.topology_from_registry(registry, "pymatching")
+    empty = wt.WindowRegistry([], [], 0, 0, 0)
+    with pytest.raises(ValueError, match="no measurement map|places no"):
+        wt.topology_from_registry(empty, "pymatching")
+
+
+def test_a_placed_window_that_does_not_fit_is_refused():
+    registry = wt.WindowRegistry.from_data(two_layers())
+    if not hasattr(qec, "PlacedWindowConfig"):
+        pytest.skip("cudaq_qec is not built here")
+    for change, message in (
+        (lambda held: setattr(held, "committed",
+                              len(held.priors) + 1), "commits"),
+        (lambda held: setattr(held, "constants", []), "constant of each"),
+        (lambda held: setattr(held, "receives", [[0]]), "num_receives"),
+        (lambda held: setattr(held, "checks", [[len(held.priors)]]),
+         "names column"),
+    ):
+        nodes, edges = wt.topology_from_registry(registry, "pymatching")
+        held = nodes[0].placed_window
+        change(held)
+        nodes[0].placed_window = held
+        with pytest.raises(Exception, match=message):
+            qec.DecodingTaskGraph.from_topology(nodes, edges)

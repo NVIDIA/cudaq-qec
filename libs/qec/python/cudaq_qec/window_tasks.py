@@ -74,7 +74,8 @@ import numpy as np
 
 __all__ = [
     "SCHEMA", "Outcome", "PlacedWindow", "Task", "Window", "WindowRegistry",
-    "WindowTaskGraph", "dependencies", "unsettled"
+    "WindowTaskGraph", "dependencies", "task_graph_from_registry",
+    "topology_from_registry", "unsettled"
 ]
 
 SCHEMA = "cudaq.logical.window-registry/v1"
@@ -921,3 +922,117 @@ class WindowTaskGraph:
                 deltas ^= delta
                 results[index] = delta
         return Outcome(flips, raw, detectors, detectors ^ deltas, explained)
+
+
+def topology_from_registry(registry: WindowRegistry,
+                           decoder: str,
+                           *,
+                           zero_residual: bool = True,
+                           verify_residual: str | None = None,
+                           **decoder_args):
+    """The registry as nodes and edges of a ``DecodingTaskGraph``.
+
+    Each placed window is a node of kind ``decode_window`` that holds the
+    window, the measurements each of its rows is the parity of, and, per
+    placed window it waits for (see :func:`dependencies`), which of its
+    rows each row of that window is. The node decodes with the cudaq-qec
+    decoder named ``decoder``, built from the window's checks and priors
+    with ``decoder_args``. Its ``delta`` output feeds the windows that wait
+    for it, and an ``xor`` node adds up what all of them commit, which is
+    the graph's output: the predicted flips of the program's observables.
+    ``verify_residual`` is the node parameter of that name; with ``"fail"``
+    a window whose estimate does not reproduce its syndrome raises.
+
+    Raises ``ValueError`` as :class:`WindowTaskGraph` does for a registry
+    that leaves a detector unsettled, unless ``zero_residual`` is false, and
+    if the registry has no measurement map for the program's detectors.
+    Returns ``(nodes, edges)`` for ``DecodingTaskGraph.from_topology``.
+    """
+    import cudaq_qec as qec
+
+    if registry.detector_map is None:
+        raise ValueError("the registry has no measurement map for the "
+                         "program's detectors")
+    if not registry.placed:
+        raise ValueError("the registry places no window")
+    depends = dependencies(registry)
+    left = unsettled(registry)
+    if zero_residual and len(left):
+        raise ValueError(
+            f"no placed window settles detector {left[0]} (a window must "
+            "read it and commit every one of its columns that flips it); "
+            "pass zero_residual=False to accept windows that leave a "
+            "residual")
+
+    def edge(start, output, end, port):
+        made = qec.task_graph_edge()
+        made.from_node, made.from_output = start, output
+        made.to_node, made.to_input = end, port
+        return made
+
+    nodes, edges, names = [], [], {}
+    order = [index for layer in _layers(depends) for index in layer]
+    for index in order:
+        placed = registry.placed[index]
+        window = registry.windows[placed.window]
+        senders = sorted(depends[index])
+        row_of = {
+            detector: row
+            for row, detector in enumerate(placed.detectors.tolist())
+        }
+        held = qec.PlacedWindowConfig()
+        held.checks = [np.flatnonzero(row).tolist() for row in window.checks]
+        held.priors = window.priors.tolist()
+        held.committed = window.committed
+        flips = (placed.observables @ window.logical) % 2
+        held.observables = [np.flatnonzero(row).tolist() for row in flips]
+        parities = [
+            registry.detector_map.row(detector)
+            for detector in placed.detectors.tolist()
+        ]
+        held.measurements = [found.tolist() for found, _ in parities]
+        held.constants = [int(constant) for _, constant in parities]
+        held.receives = [[
+            row_of.get(detector, -1)
+            for detector in registry.placed[sender].detectors.tolist()
+        ]
+                         for sender in senders]
+        node = qec.TaskGraphNodeConfig()
+        node.id = names[index] = f"placed_{index}"
+        node.kind = "decode_window"
+        node.placed_window = held
+        node.decoder_type = decoder
+        node.params = dict(decoder_args)
+        params = {"num_receives": len(senders)}
+        if verify_residual is not None:
+            params["verify_residual"] = verify_residual
+        node.node_params = params
+        nodes.append(node)
+        edges.append(edge("measurements", "output", node.id, "input"))
+        for port, sender in enumerate(senders):
+            edges.append(
+                edge(names[sender], "delta", node.id, f"receive_{port}"))
+    if len(nodes) == 1:
+        edges.append(edge(nodes[0].id, "output", "output", "input"))
+        return nodes, edges
+    total = qec.TaskGraphNodeConfig()
+    total.id = "flips"
+    total.kind = "xor"
+    total.node_params = {"num_inputs": len(order)}
+    for port, index in enumerate(order):
+        edges.append(edge(names[index], "output", total.id, f"in_{port}"))
+    edges.append(edge(total.id, "output", "output", "input"))
+    return nodes + [total], edges
+
+
+def task_graph_from_registry(registry: WindowRegistry, decoder: str, **options):
+    """A ``DecodingTaskGraph`` that decodes complete shots with the placed
+    windows of ``registry``; see :func:`topology_from_registry` for the
+    arguments. ``graph.run(measurements)`` returns the predicted flips of
+    the program's observables, as :attr:`Outcome.flips` has them. The graph
+    takes a whole shot at a time and does not stream.
+    """
+    import cudaq_qec as qec
+
+    nodes, edges = topology_from_registry(registry, decoder, **options)
+    return qec.DecodingTaskGraph.from_topology(nodes, edges)
