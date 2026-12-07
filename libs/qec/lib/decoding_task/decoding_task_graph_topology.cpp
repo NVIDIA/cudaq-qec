@@ -127,6 +127,27 @@ node_build_context prepare_node(task_graph_node_config &cfg,
   if (kind.requires_dem && !cfg.dem.has_value() && !has_flat)
     throw std::invalid_argument(where + " of kind '" + kind.name +
                                 "' needs a DEM: set dem or d_sparse/o_sparse");
+  // A placed window is the node's whole model: the node builds its decoder
+  // from the window's checks and priors.
+  if (cfg.placed_window) {
+    if (kind.name != "decode_window")
+      throw std::invalid_argument(where + " of kind '" + kind.name +
+                                  "' takes no placed window; only a "
+                                  "decode_window node does");
+    if (cfg.dem.has_value() || has_flat || !cfg.stim_dem.empty() ||
+        cfg.decoder_instance)
+      throw std::invalid_argument(
+          where + " has a placed window, which is its whole model; it takes "
+                  "no dem, flat matrices, stim_dem or built decoder");
+    if (cfg.decoder_type.empty())
+      throw std::invalid_argument(where + " of kind '" + kind.name +
+                                  "' needs an inner decoder name");
+    ctx.placed =
+        std::make_shared<const experimental::placed_window>(*cfg.placed_window);
+    ctx.decoder_type = cfg.decoder_type;
+    ctx.decoder_params = cfg.params;
+    return ctx;
+  }
   // A kind reading its template whole never has the shot expanded into
   // matrices.
   if (kind.takes_windows || kind.takes_template)

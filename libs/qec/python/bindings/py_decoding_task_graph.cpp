@@ -128,6 +128,26 @@ void bindDecodingTaskGraph(nb::module_ &mod) {
   // decoder_instance is deliberately not exposed: it is a unique_ptr to a
   // C++-constructed decoder, and `decoder_type` plus `params` names one from
   // the registry instead, which is what a config-driven caller has anyway.
+  nb::class_<experimental::placed_window>(
+      mod, "PlacedWindowConfig",
+      "A window built elsewhere and placed in a program, for\n"
+      "TaskGraphNodeConfig.placed_window of a node of kind 'decode_window'.\n"
+      "checks lists, per row, the columns that flip it; priors has one\n"
+      "probability per column; the first committed columns are the ones the\n"
+      "window answers for; observables lists, per observable of the\n"
+      "program, the committed columns that flip it; measurements and\n"
+      "constants give each row as a parity of the shot's measurements; and\n"
+      "receives lists, per receive port, the row of this window that each\n"
+      "row of the sending window is, or -1.")
+      .def(nb::init<>())
+      .def_rw("checks", &experimental::placed_window::checks)
+      .def_rw("priors", &experimental::placed_window::priors)
+      .def_rw("committed", &experimental::placed_window::committed)
+      .def_rw("observables", &experimental::placed_window::observables)
+      .def_rw("measurements", &experimental::placed_window::measurements)
+      .def_rw("constants", &experimental::placed_window::constants)
+      .def_rw("receives", &experimental::placed_window::receives);
+
   nb::class_<task_graph_node_config>(
       mod, "TaskGraphNodeConfig",
       "One node of a topology handed to DecodingTaskGraph.from_topology().\n\n"
@@ -143,6 +163,7 @@ void bindDecodingTaskGraph(nb::module_ &mod) {
       .def_rw("max_in_flight", &task_graph_node_config::max_in_flight)
       .def_rw("dem", &task_graph_node_config::dem)
       .def_rw("windows", &task_graph_node_config::windows)
+      .def_rw("placed_window", &task_graph_node_config::placed_window)
       .def_rw("d_sparse", &task_graph_node_config::d_sparse)
       .def_rw("o_sparse", &task_graph_node_config::o_sparse)
       .def_rw("h_sparse", &task_graph_node_config::h_sparse)
