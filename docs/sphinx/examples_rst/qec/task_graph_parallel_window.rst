@@ -202,6 +202,16 @@ A predecoder that does not converge on a window leaves that window to
 ``inner`` unchanged, as does a ``model`` predecoder that changes a detector
 outside its reach.
 
+``predecoder_reach: window`` needs some care. An A window is only part of
+the shot. Near its first and last rounds, some detectors fire because of
+faults outside the window. The predecoder cannot see those faults, so it may
+explain the detectors wrongly. With the default reach it is not allowed to
+change those rounds. With ``window`` it is, and its changes are kept. A
+predecoder built for whole shots, such as a network trained on complete
+experiments, should therefore leave the first and last few rounds of an A
+window alone. This does not apply to B windows: their neighbors have already
+corrected the rounds on either side.
+
 A TensorRT engine that returns observables and residual detectors
 (``engine_output_format: observables_and_residual_detectors``) is a
 ``model`` predecoder. An engine takes one input shape, so each layer names
