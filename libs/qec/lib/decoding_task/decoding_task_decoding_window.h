@@ -295,6 +295,15 @@ struct predecode_result {
   std::vector<std::uint8_t> residual;
 };
 
+/// A copy owns its rows' detectors and what its predecoder found.
+template <>
+struct edge_value_storage<predecode_result> {
+  static std::size_t bytes(const predecode_result &value) {
+    return sizeof(value) + value.detectors.size() + value.estimate.size() +
+           value.residual.size();
+  }
+};
+
 /// A shot length past which a layer gains no variant: every key appears in
 /// some shot of [context.min_rounds(), variant_probe_rounds()).
 std::size_t variant_probe_rounds(const experiment_template &context,

@@ -4263,6 +4263,19 @@ TEST(DecodeWindowCore, AMissingResidualIsRejected) {
                                       residual.values.end()));
 } // end - TEST(DecodeWindowCore, AMissingResidualIsRejected)
 
+// A graph reserves a predecode_result's copies by the bytes they own: the
+// detectors and the two vectors its predecoder fills.
+TEST(PredecodeWindowCore, AResultCountsTheVectorsItOwns) {
+  predecode_result result;
+  result.detectors.assign(20, 0);
+  result.estimate.assign(30, 0);
+  result.residual.assign(20, 0);
+  EXPECT_EQ(edge_value_storage<predecode_result>::bytes(result),
+            sizeof(result) + 70);
+  EXPECT_EQ(edge_value_storage<predecode_result>::bytes(predecode_result{}),
+            sizeof(predecode_result));
+}
+
 // A predecode_window core without a predecoder applies a window's receives
 // and hands its detectors on, and a decode_window core decodes what it is
 // handed as it decodes the window and its receives themselves. The core that
