@@ -15,6 +15,7 @@
 
 #include "decoding_task_parallel_window_pattern.h"
 #include "decoding_task_node_kind_registry.h"
+#include "decoding_task_predecode_window_node.h"
 #include "decoding_task_window_kind_params.h"
 #include "cudaq/qec/decoder_config_schema.h"
 #include <algorithm>
@@ -106,16 +107,28 @@ decoding::config::decoder_schema parallel_window_params() {
     }
     verify_residual_of(p, "parallel_window");
     // A predecoder must declare residual_from, which the predecode_window
-    // nodes it is passed to check.
+    // nodes it is passed to check: asked here, so a rejection names the
+    // pattern and not a node of its lowering.
     if (p.contains("predecoder") && !p.contains("residual_from"))
       throw std::runtime_error("parallel_window: a predecoder must declare "
                                "residual_from, which says what it returns");
+    const auto form =
+        p.contains("residual_from")
+            ? validate_residual_from(p.get<std::string>("residual_from"),
+                                     "parallel_window")
+            : predecode_form::model;
     for (const auto *key :
          {"predecoder_params", "predecoder_params_a", "predecoder_params_b",
           "residual_from", "predecoder_reach", "predecoder_variants",
           "predecoder_max_in_flight"})
       check_needs_predecoder(p, key);
     check_choice(p, "predecoder_reach", {"commit", "window"});
+    // A parity_check predecoder changes only what its window commits, so
+    // widening A's sends for it would cost a gap constraint for nothing.
+    if (form != predecode_form::model &&
+        p.get<std::string>("predecoder_reach", "commit") == "window")
+      throw std::runtime_error("parallel_window: predecoder_reach window is "
+                               "for a predecoder with residual_from model");
     check_choice(p, "predecoder_variants", {"all", "bulk"});
   };
   return schema;

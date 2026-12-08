@@ -157,10 +157,7 @@ predecode_window_node::streaming_output_buffer(std::size_t slot) const {
 // A new shot: nothing is published.
 void predecode_window_node::reset_streaming_state() { published_ = false; }
 
-namespace {
-
-/// The spellings of what a predecoder returns, shared by the schema's
-/// validate hook and the factory; those of the `predecoder` kind.
+// The spellings are those of the `predecoder` kind.
 predecode_form parse_residual_from(const std::string &value,
                                    const std::string &where) {
   if (value == "parity_check")
@@ -173,7 +170,19 @@ predecode_form parse_residual_from(const std::string &value,
       "columns) or 'model' (it returns observables with residual "
       "detectors); got '" +
       value + "'");
+} // end - parse_residual_from()
+
+// The factory's error, as the type a validate hook throws.
+predecode_form validate_residual_from(const std::string &value,
+                                      const std::string &where) {
+  try {
+    return parse_residual_from(value, where);
+  } catch (const std::invalid_argument &e) {
+    throw std::runtime_error(e.what());
+  }
 }
+
+namespace {
 
 /// The `variants` @p value names: all when unset.
 predecode_variants parse_variants(const std::string &value,
@@ -197,10 +206,15 @@ decoding::config::decoder_schema predecode_window_params() {
   schema.params.push_back({"variants", param_kind::string});
   schema.validate = [](const cudaqx::heterogeneous_map &p) {
     if (p.contains("residual_from"))
-      (void)parse_residual_from(p.get<std::string>("residual_from"),
-                                "predecode_window");
-    (void)parse_variants(p.get<std::string>("variants", ""),
-                         "predecode_window");
+      (void)validate_residual_from(p.get<std::string>("residual_from"),
+                                   "predecode_window");
+    // The factory's error, as the type a validate hook throws.
+    try {
+      (void)parse_variants(p.get<std::string>("variants", ""),
+                           "predecode_window");
+    } catch (const std::invalid_argument &e) {
+      throw std::runtime_error(e.what());
+    }
   };
   return schema;
 } // end - predecode_window_params()

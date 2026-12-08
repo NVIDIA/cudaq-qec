@@ -124,7 +124,8 @@ struct window_fire {
   const window_solution *solution = nullptr;
   std::vector<window_send_value> sends; ///< One per send of the request
   /// Empty unless verify_residual fail rejected the solution: then why,
-  /// naming the window and the first row where H e differs from d.
+  /// naming the window and the first row where H e differs from d, or for
+  /// a predecoded window from what its predecoder left.
   std::string failure;
   std::size_t variant = 0; ///< The variant's index in the core
   /// A prefix or terminal variant's fire count at this fire: its results

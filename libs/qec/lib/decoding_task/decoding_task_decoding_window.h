@@ -351,7 +351,9 @@ detector_error_model dense_model(const window_model &model);
 struct window_solution {
   std::vector<std::uint8_t> estimate; ///< e, one per model column
   bool converged = true;
-  bool satisfied = true; ///< H e = d over every row of the window
+  /// H e = d over every row of the window; for a predecoded window, d is
+  /// what its predecoder left.
+  bool satisfied = true;
   window_outputs outputs;
 };
 
@@ -485,7 +487,8 @@ std::vector<std::uint8_t> predecode_reach(const decoding_window &window);
 /// @param syndrome Scratch for the decoder's input, one per row.
 /// @return Whether the window was predecoded.
 /// @throws std::invalid_argument if a vector has the wrong length, or the
-/// decoder returns the wrong number of observables or residual detectors.
+/// decoder converges and returns the wrong number of observables or
+/// residual detectors.
 bool predecode_window_model(const decoding_window &window, decoder *dec,
                             const std::vector<std::uint8_t> &detectors,
                             const std::vector<std::uint8_t> &reach,

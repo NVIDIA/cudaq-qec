@@ -189,7 +189,8 @@ and are left out here; see `What the pattern builds`_.
        hands to the other layer. ``window``: any of them; layer A then also
        hands layer B what changed in the rounds before and after the ones
        it corrects, which needs ``gap_rounds`` of at least
-       ``buffer_rounds``.
+       ``buffer_rounds``. ``window`` is accepted only with
+       ``residual_from: model``.
    * - ``predecoder_variants``
      - ``all`` (default): predecode every window. ``bulk``: predecode only
        the windows of a shot's interior, which all share one model; the

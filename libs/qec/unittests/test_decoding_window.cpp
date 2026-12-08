@@ -4635,10 +4635,12 @@ TEST(PredecodeWindow, TheInnerDecoderFinishesWhatIsLeft) {
 // are exactly those of one whole fault column: it asks for the window's
 // columns, so it never uses one the window has cut or a virtual one. It
 // returns that column's observables as its result and the detectors left
-// as residual_detectors. Unless told otherwise it says it converged.
+// as residual_detectors. Unless told otherwise it says it converged and
+// returns both; told to return nothing, it returns neither.
 class whole_fault_oracle final : public decoder {
 public:
   static inline bool converges = true;
+  static inline bool returns_nothing = false;
 
   whole_fault_oracle(decoder_init inputs, decoder_output_request output,
                      const cudaqx::heterogeneous_map &params)
@@ -4658,6 +4660,8 @@ public:
     std::vector<std::uint32_t> fired;
     cudaqx::heterogeneous_map auxiliary;
     result.converged = converges;
+    if (returns_nothing)
+      return result;
     result.result.assign(get_inputs().num_observables(), 0.0);
     for (std::size_t r = 0; r < syndrome.size(); ++r)
       if (convert_soft_to_hard(syndrome[r])) {
@@ -4777,8 +4781,21 @@ TEST(PredecodeWindow, ModelPredecodeKeepsWhatIsInItsReach) {
   whole_fault_oracle::converges = false;
   EXPECT_FALSE(predecode_window_model(w, dec.get(), syndrome_of(w, {committed}),
                                       reach, syndrome, residual, delta, frame));
+  // One that did not converge need not have returned anything.
+  whole_fault_oracle::returns_nothing = true;
+  EXPECT_FALSE(predecode_window_model(w, dec.get(), syndrome_of(w, {committed}),
+                                      reach, syndrome, residual, delta, frame));
   whole_fault_oracle::converges = true;
   EXPECT_TRUE(residual.empty());
+  // One that converged must have.
+  expect_error(
+      [&] {
+        predecode_window_model(w, dec.get(), syndrome_of(w, {committed}), reach,
+                               syndrome, residual, delta, frame);
+      },
+      "predecode_window_model: the decoder returned 0 observables and no "
+      "residual detectors");
+  whole_fault_oracle::returns_nothing = false;
   EXPECT_FALSE(predecode_window_model(w, nullptr, syndrome_of(w, {committed}),
                                       reach, syndrome, residual, delta, frame));
 
@@ -4984,6 +5001,46 @@ TEST(DecodeWindowCore, VerifyResidualNamesAnImportedRow) {
                 "imported row 0");
   EXPECT_FALSE(b.held(0).fired);
 } // end - TEST(DecodeWindowCore, VerifyResidualNamesAnImportedRow)
+
+// A predecoded window's decoder must explain what the predecoder left,
+// not the detectors, and verify_residual fail says so: here the detectors
+// are quiet and the predecoder's residual has row 0 set, which a blind
+// decoder leaves.
+TEST(DecodeWindowCore, VerifyResidualNamesWhatAPredecoderLeft) {
+  const auto spec = arbitrary_memory_spec(5);
+  const auto request = parallel_graph(layered(2, 1, 3)).layers[0].request;
+  constexpr std::size_t R = 30;
+  data_artifact_store store;
+  const auto context = store.add_template(spec);
+  store.add_windows(context, request);
+  decode_window_core fail(store, context, request, "blind_decoder", {}, 1,
+                          verify_residual_mode::fail);
+  predecode_window_core pre(store, context, request, "blind_decoder", {},
+                            predecode_form::parity_check,
+                            predecode_variants::all, 1);
+  ingest_core ingest(context, {{request, 1}});
+  const std::vector<std::uint8_t> m(context->measurement_offset(R, R), 0);
+  const ingest_publication *p = nullptr;
+  predecode_result result;
+  for (std::size_t at = 0; !p; at += ingest.record_limit()) {
+    ASSERT_LT(at + ingest.record_limit(), m.size());
+    ingest.enqueue(m.data() + at, ingest.record_limit(), false);
+    p = ingest.poll();
+  }
+  ASSERT_NE(p->views[0], nullptr);
+  pre.fire(0, rows_of(*p->views[0]), {}, result);
+  ASSERT_FALSE(result.residual.empty());
+  // As if the predecoder had flipped row 0.
+  result.residual[0] = 1;
+  result.delta[0] = 1;
+  EXPECT_EQ(fail.fire(0, result).failure,
+            "decode_window: window " + std::to_string(result.k) +
+                "'s solution does not satisfy what its predecoder left "
+                "(verify_residual: fail): H e first differs from the "
+                "residual at its row 0, shot row " +
+                std::to_string(result.first_row));
+  EXPECT_FALSE(fail.held(0).fired);
+} // end - TEST(DecodeWindowCore, VerifyResidualNamesWhatAPredecoderLeft)
 
 // A node's verify_residual is read as its mode, none when unset; any other
 // spelling is rejected, naming the kind.
@@ -7769,20 +7826,33 @@ TEST(WindowedGraph, PatternChecksItsPredecoderParameters) {
   EXPECT_TRUE(has(message, "parallel_window: predecoder_variants is for a "
                            "predecoder; set predecoder"))
       << message;
-  // What residual_from may be is the predecode_window node's to say.
-  try {
+  // What residual_from may be is the predecode_window node's to say; the
+  // pattern asks it, so the rejection names the pattern, not a node of its
+  // lowering.
+  message = rejection(
+      with({{"predecoder", "single_error_lut"}, {"residual_from", "guess"}}));
+  EXPECT_TRUE(has(message, "parallel_window: residual_from must be "
+                           "'parity_check'") &&
+              has(message, "got 'guess'"))
+      << message;
+  {
+    // As the pattern's other parameter errors are.
     std::vector<task_graph_node_config> nodes;
-    nodes.push_back(pattern_node(wide_readout_spec(),
-                                 with({{"predecoder", "single_error_lut"},
-                                       {"residual_from", "guess"}})));
-    decoding_task_graph::from_topology(std::move(nodes), pattern_edges(), {});
-    ADD_FAILURE() << "built with residual_from guess";
-  } catch (const std::exception &e) {
-    message = e.what();
-    EXPECT_TRUE(has(message, "residual_from must be 'parity_check'") &&
-                has(message, "got 'guess'"))
-        << message;
+    auto edges = pattern_edges();
+    EXPECT_THROW(lower_parallel_window(
+                     pattern_node(wide_readout_spec(),
+                                  with({{"predecoder", "single_error_lut"},
+                                        {"residual_from", "guess"}})),
+                     nodes, edges),
+                 std::runtime_error);
   }
+  // Only a model predecoder has a reach to widen.
+  message = rejection(with({{"predecoder", "single_error_lut"},
+                            {"residual_from", "parity_check"},
+                            {"predecoder_reach", "window"}}));
+  EXPECT_TRUE(has(message, "parallel_window: predecoder_reach window is for "
+                           "a predecoder with residual_from model"))
+      << message;
   message = rejection(with({{"predecoder_reach", "window"}}));
   EXPECT_TRUE(has(message, "parallel_window: predecoder_reach is for a "
                            "predecoder; set predecoder"))

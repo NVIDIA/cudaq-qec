@@ -1479,6 +1479,10 @@ bool predecode_window_model(const decoding_window &window, decoder *dec,
   std::copy(detectors.begin(), detectors.end(), syndrome.begin());
   const auto result = dec->decode(syndrome);
   const auto *left = residual_detectors_of(result);
+  // Only a result the decoder converged on is read, so only that one is
+  // held to the window's sizes.
+  if (!result.converged)
+    return false;
   if (result.result.size() != observables || !left || left->size() != rows)
     throw std::invalid_argument(
         "predecode_window_model: the decoder returned " +
@@ -1486,8 +1490,6 @@ bool predecode_window_model(const decoding_window &window, decoder *dec,
         (left ? std::to_string(left->size()) : std::string("no")) +
         " residual detectors for a window of " + std::to_string(observables) +
         " and " + std::to_string(rows));
-  if (!result.converged)
-    return false;
   for (std::size_t r = 0; r < rows; ++r)
     if (!reach[r] && convert_soft_to_hard((*left)[r]) != (detectors[r] & 1))
       return false;

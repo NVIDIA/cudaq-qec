@@ -336,8 +336,12 @@ decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
     // Reported, not thrown: the caller decides how the failure surfaces.
     out.failure =
         "decode_window: window " + std::to_string(k) +
-        "'s solution does not satisfy its detectors (verify_residual: "
-        "fail): H e first differs from d at its " +
+        "'s solution does not satisfy " +
+        (explains == &d
+             ? "its detectors (verify_residual: fail): H e first differs "
+               "from d at its "
+             : "what its predecoder left (verify_residual: fail): H e first "
+               "differs from the residual at its ") +
         (missed < own ? "row " + std::to_string(missed) + ", shot row " +
                             std::to_string(first_row + missed)
                       : "imported row " + std::to_string(missed - own));
