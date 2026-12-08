@@ -1333,12 +1333,13 @@ struct decoding_task_graph::impl::record_scheduler {
       // order, so a value for one is filed here, under this publication's
       // lock, rather than by a delivery event. A delivery that has to wait
       // keeps its event: one the store holds back, one announcing a skipped
-      // index first, and any in a feedback group, whose laps its events
-      // order.
+      // index first, one behind an earlier root, and any on a backward wire
+      // or in a feedback group, whose laps its events order.
       if (!defer && !absent && index != no_index && indexed(consumer) &&
           (value || wire.id < 0) && event.next_skipped == no_index &&
-          owner.feedback_anchor[source] == no_event &&
-          owner.feedback_anchor[consumer] == no_event) {
+          !wire.loop_carried() && owner.feedback_anchor[source] == no_event &&
+          owner.feedback_anchor[consumer] == no_event &&
+          earlier_roots_done(c, root)) {
         // What push_locked() would give the delivery event.
         event.operation = std::max(c.first_operation, producer.event.operation);
         // The publishing copy's value, or the constant completion marker.
@@ -1354,12 +1355,15 @@ struct decoding_task_graph::impl::record_scheduler {
       // Direct children are stored in declared wire order. A later branch
       // waits only when its transitive descendants intersect an earlier
       // branch; disjoint fan-out remains immediately runnable. An indexed
-      // consumer accepts its inputs in any order, so it never waits.
+      // consumer accepts its inputs in any order, so it never waits. An
+      // earlier branch whose value was filed at publication is the fire that
+      // filing completed, if it stayed attached.
       for (std::size_t earlier = c.slots[parent].first_child;
            earlier != no_event && !defer && !indexed(consumer);
            earlier = c.slots[earlier].next_sibling) {
         const auto &candidate = c.slots[earlier];
-        if (candidate.event.kind != graph_event_kind::streaming_edge)
+        if (candidate.event.kind != graph_event_kind::streaming_edge &&
+            candidate.event.kind != graph_event_kind::streaming_indexed_fire)
           continue;
         if (branches_ordered(candidate.event.node, consumer) &&
             (blocker == no_event || candidate.sequence > blocker_sequence)) {
@@ -2920,11 +2924,18 @@ private:
   bool root_is_ready(const context &c, const graph_event &event,
                      const slot &candidate) const {
     // A replayed delivery is logically a child even in a root's slot.
-    if (event.root == no_event ||
-        (candidate.parent == no_event && !candidate.replaying_delivery))
+    if (candidate.parent == no_event && !candidate.replaying_delivery)
       return true;
-    for (std::size_t root = 0; root < event.root; ++root)
-      if (!c.root_done[root] && roots_overlap(c, root, event.root))
+    return earlier_roots_done(c, event.root);
+  }
+
+  // Whether every root before @p root that overlaps it has finished, so
+  // work below @p root may run. True for an event of no root.
+  bool earlier_roots_done(const context &c, std::size_t root) const {
+    if (root == no_event)
+      return true;
+    for (std::size_t earlier = 0; earlier < root; ++earlier)
+      if (!c.root_done[earlier] && roots_overlap(c, earlier, root))
         return false;
     return true;
   }

@@ -18605,7 +18605,11 @@ public:
                                   std::int64_t length = burst)
       : index_probe_node(id, "tag", 1 << 30, 0, -1, false,
                          active_pipeline_probe),
-        length_(length) {}
+        length_(length) {
+    if (length < 1)
+      throw std::invalid_argument(
+          "alternating_burst_node: a burst publishes at least one index");
+  }
 
   // Start the next run of indices.
   bool enqueue_edge_value(const edge_value &, std::size_t) override {
@@ -18613,7 +18617,9 @@ public:
     return true;
   }
   // Size delivery storage for the whole burst.
-  std::size_t max_publications_per_delivery() const override { return length_; }
+  std::size_t max_publications_per_delivery() const override {
+    return static_cast<std::size_t>(length_);
+  }
   // Number the publications across the shot.
   std::optional<std::int64_t> published_index(std::size_t) const override {
     return next_;
@@ -18656,9 +18662,10 @@ public:
 // sized for the one publication it declares, holds some deliveries back.
 class held_back_burst_node : public undeclared_burst_node {
 public:
-  // Eight times alternating_burst_node's: by then half the store is taken
-  // and later deliveries wait their turn with a snapshot each.
-  static constexpr std::int64_t burst = 64;
+  // More than half this graph's event store and within its replay queue:
+  // the fires T's values complete take half the store, so T's later
+  // deliveries wait their turn with a snapshot each, as J's do.
+  static constexpr std::int64_t burst = 128;
 
   explicit held_back_burst_node(const std::string &id)
       : undeclared_burst_node(id, burst) {}
@@ -18938,18 +18945,243 @@ TEST(DecodingTaskGraph, ABurstIntoAnIndexedJoinTakesNoSnapshots) {
 }
 
 // A burst long enough that the store holds deliveries back: those take
-// snapshots, and J, which fires once per value, runs its pool dry. The pool
-// grows rather than fail, every fire reads its own value, and J's FINAL
-// flush says so once over the two shots, by name.
+// snapshots, and both T's own pool and J's, which fires once per value, run
+// dry. Each pool grows rather than fail, every fire reads its own value, and
+// each node's FINAL flush says so once over the two shots, by name.
 TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
   ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
   const auto warnings =
       stream_burst_shots("test_held_back_burst", held_back_burst_node::burst);
-  ASSERT_EQ(warnings.size(), 1u) << ::testing::PrintToString(warnings);
-  EXPECT_NE(warnings[0].find("snapshots of node 'J' grew past"),
-            std::string::npos)
-      << warnings[0];
+  ASSERT_EQ(warnings.size(), 2u) << ::testing::PrintToString(warnings);
+  for (const std::string id : {"T", "J"})
+    EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(),
+                            [&](const std::string &warning) {
+                              return warning.find("snapshots of node '" + id +
+                                                  "' grew past") !=
+                                     std::string::npos;
+                            }),
+              1)
+        << id << ": " << ::testing::PrintToString(warnings);
 } // end - TEST(DeliverySnapshotsGrowAndSaySoOnce)
+
+// Where @p node's event for @p record first appears in @p events.
+static std::size_t
+event_position(const std::vector<std::pair<std::string, std::size_t>> &events,
+               const std::string &node, std::size_t record) {
+  const auto it =
+      std::find(events.begin(), events.end(), std::make_pair(node, record));
+  return static_cast<std::size_t>(it - events.begin());
+}
+
+// T feeds J, which joins by index, before it feeds R, which takes its
+// inputs by record; both reach K. T's value for J is filed as T publishes
+// it, and T's delivery to R still waits for the fire that filing completes
+// to drain: O counts J's completion of each record before R runs.
+TEST(DecodingTaskGraph, RecordOrderedSiblingWaitsForAFireFiledAtPublication) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(index_node("R", "tag"));
+  nodes.push_back(index_node("K", "join"));
+  // A record-ordered consumer keeps J's fire attached.
+  nodes.push_back(completion_observer("O"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "b", /*index_offset=*/-1},
+       {"T", "output", "J", "a"},
+       {"T", "output", "R", "input"},
+       {"J", "output", "K", "a"},
+       {"R", "output", "K", "b", /*index_offset=*/-1},
+       {"J", "done", "O", "input"},
+       {"K", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "O", k), events.size());
+    ASSERT_LT(event_position(events, "R", k), events.size());
+    EXPECT_LT(event_position(events, "O", k), event_position(events, "R", k));
+  }
+} // end - TEST(RecordOrderedSiblingWaitsForAFireFiledAtPublication)
+
+// P, declared after J, sends J a value over a backward wire that closes no
+// cycle. That delivery keeps its event, so the fire of J it completes waits
+// for P's fire to drain, K's fire included, as a lap of a feedback loop does.
+TEST(DecodingTaskGraph, BackwardWireOutsideACycleKeepsItsDelivery) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(index_node("P", "join_send"));
+  nodes.push_back(index_node("K", "join"));
+  // Record-ordered consumers keep the fires of J and K attached.
+  nodes.push_back(completion_observer("X"));
+  nodes.push_back(completion_observer("Y"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "a", /*index_offset=*/-1},
+       {"T", "output", "P", "b", /*index_offset=*/-1},
+       {"T", "output", "K", "b", /*index_offset=*/-1},
+       {"T", "output", "P", "a"},
+       {"P", "send", "J", "b", /*index_offset=*/-1},
+       {"P", "output", "K", "a"},
+       {"J", "done", "X", "input"},
+       {"K", "done", "Y", "input"},
+       {"J", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  // J[k + 1] reads T[k] and P[k], so P's fire k completes it.
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "K", k), events.size());
+    ASSERT_LT(event_position(events, "J", k + 1), events.size());
+    EXPECT_LT(event_position(events, "K", k),
+              event_position(events, "J", k + 1));
+  }
+} // end - TEST(BackwardWireOutsideACycleKeepsItsDelivery)
+
+// A `source` that reads the logical value, so it sets no record size.
+class logical_source_probe : public pipeline_probe_node {
+public:
+  explicit logical_source_probe(const std::string &id)
+      : pipeline_probe_node(id, "source", active_pipeline_probe) {}
+  // Take each record whole.
+  bool reads_logical() const override { return true; }
+};
+
+// A `source` that numbers its publications across the shot, so it can feed
+// an indexed join directly.
+class indexed_source_probe : public pipeline_probe_node {
+public:
+  explicit indexed_source_probe(const std::string &id)
+      : pipeline_probe_node(id, "source", active_pipeline_probe) {}
+  // Publish the record under the next index.
+  bool enqueue(const uint8_t *syndrome, std::size_t len,
+               round_type type) override {
+    published_ = next_++;
+    return pipeline_probe_node::enqueue(syndrome, len, type);
+  }
+  // The index of the record just taken.
+  std::optional<std::int64_t> published_index(std::size_t) const override {
+    return published_;
+  }
+  // Each shot numbers from 0.
+  void reset_streaming_state() override {
+    pipeline_probe_node::reset_streaming_state();
+    next_ = published_ = 0;
+  }
+
+private:
+  std::int64_t next_ = 0;
+  std::int64_t published_ = 0;
+};
+
+// A `join` that applies no corrections, so it may sit below a node that
+// reads the logical value.
+class silent_join_probe : public index_probe_node {
+public:
+  explicit silent_join_probe(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, false,
+                         active_pipeline_probe) {}
+  // Nothing to fold into an output.
+  std::size_t num_observables() const override { return 0; }
+};
+
+static const bool root_probe_kinds_registered = [] {
+  const auto add = []<typename Probe>(std::string name) {
+    task_graph_node_kind_spec kind;
+    kind.name = std::move(name);
+    kind.requires_decoder = false;
+    kind.requires_dem = false;
+    register_node_kind(std::move(kind), {}, [](node_build_context &ctx) {
+      return std::make_unique<Probe>(ctx.id);
+    });
+  };
+  add.operator()<logical_source_probe>("test_logical_source");
+  add.operator()<indexed_source_probe>("test_indexed_source");
+  add.operator()<silent_join_probe>("test_silent_join");
+  return true;
+}();
+
+// L and B both take the measurements and meet at J, which joins by index
+// and takes B's value directly. B's value waits for L's work, the earlier
+// root's, as its delivery event always did: J does not fire on it while
+// L's branch is still on its way to R.
+TEST(DecodingTaskGraph, LaterRootsIndexedValueWaitsForTheEarlierRoot) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered &&
+              root_probe_kinds_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(kind_node("L", "test_logical_source"));
+  nodes.push_back(kind_node("B", "test_indexed_source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("R", "tag"));
+  nodes.push_back(kind_node("J", "test_silent_join"));
+  // The logical output folds B's corrections with L's reading.
+  task_graph_node_config fold;
+  fold.id = "X";
+  fold.kind = "xor";
+  nodes.push_back(std::move(fold));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "L", "input"},
+       {"measurements", "output", "B", "input"},
+       {"L", "output", "T", "input"},
+       {"T", "output", "R", "input"},
+       {"B", "output", "J", "a"},
+       {"R", "output", "J", "b", /*index_offset=*/-1},
+       {"B", "output", "output", "input"},
+       {"B", "output", "X", "a"},
+       {"L", "output", "X", "b"},
+       {"X", "output", "output", "logical"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "R", k), events.size());
+    ASSERT_LT(event_position(events, "J", k), events.size());
+    EXPECT_LT(event_position(events, "R", k), event_position(events, "J", k));
+  }
+} // end - TEST(LaterRootsIndexedValueWaitsForTheEarlierRoot)
 
 // A value reports the bytes a copy of it takes: the built-in and window
 // payloads count their elements, a registered type counts what its
