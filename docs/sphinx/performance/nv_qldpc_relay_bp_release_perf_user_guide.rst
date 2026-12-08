@@ -14,7 +14,7 @@ released 0.8.1, 0.9.0 and 0.9.1 wheels. All three versions decode the same
 shots with the same options, on one GB200 GPU and on one Rubin GPU.
 
 From 0.8.1 to 0.9.1, ``decode()`` became **2.1-2.3x** faster on GB200 and
-**2.2-2.6x** faster on Rubin. ``decode_batch()`` became **3.5-4.6x** faster
+**2.3-2.6x** faster on Rubin. ``decode_batch()`` became **3.5-4.6x** faster
 on GB200 and **4.5-5.9x** faster on Rubin. The logical error rate did not
 change.
 
@@ -42,19 +42,23 @@ that finds no solution runs all 80 + 300 x 60 = 18,080 iterations.
     import cudaq_qec as qec
 
     # H, O, priors and the syndromes come from the circuit-level DEM of the code
-    decoder = qec.get_decoder(
-        "nv-qldpc-decoder", H, error_rate_vec=priors,
+    options = dict(
+        error_rate_vec=priors,
         use_sparsity=True, bp_method=3, composition=1, max_iterations=60,
         gamma0=0.125, gamma_dist=[-0.24, 0.66], clip_value=200.0,
         repeatable=True, proc_float="fp32",
         O=O, output="observables",           # 0.8.1 takes O alone
         srelay_config={"pre_iter": 80, "num_sets": 300,
                        "stopping_criterion": "FirstConv"},
-        opt_results={"num_iter": True},      # return the iteration count
-        bp_batch_size=32768)                 # for decode_batch() only
+        opt_results={"num_iter": True})      # return the iteration count
 
-    result = decoder.decode(syndrome)            # one shot per call
-    results = decoder.decode_batch(syndromes)    # 32,768 shots per call
+    # The study builds a separate decoder for each of the two calls.
+    serial = qec.get_decoder("nv-qldpc-decoder", H, **options)
+    result = serial.decode(syndrome)             # one shot per call
+
+    batched = qec.get_decoder("nv-qldpc-decoder", H, bp_batch_size=32768,
+                              **options)
+    results = batched.decode_batch(syndromes)    # 32,768 shots per call
 
 The time is the wall clock around the ``decode()`` or ``decode_batch()`` call
 in Python. One ``decode_batch()`` call gets 32,768 shots of the gross code or
@@ -236,6 +240,10 @@ On the hard syndrome on GB200, a BP iteration of one shot takes 1.13 µs in
 takes 3.59 µs against 13.05 µs. That is 3.5-3.6x on GB200 and 4.9-5.0x on
 Rubin. On sampled shots 0.9.1 returns 3.0-3.6x more decodes per second than
 0.9.0 on GB200 and 4.0-4.7x more on Rubin.
+
+The 0.9.1 release notes give 3.5-4.9x on GB200 and 4.7-5.6x on Rubin for the
+gross code. Those figures come from a different experiment with different
+settings. This study measures 3.0-3.5x and 4.0-4.7x for the gross code.
 
 A slow shot costs less in 0.9.1. A ``decode_batch()`` call returns when its
 slowest shot is done. For the gross code at ``p = 0.002`` on GB200, a 0.9.0
@@ -461,6 +469,13 @@ A second run of the same configuration on another GB200 node reproduced the
 ``decode_batch()`` throughput within 2 % and the ``decode()`` throughput within
 9 %. The hard-syndrome time per iteration does not depend on the priors or on
 the number of legs. Both changed it by less than 1 %.
+
+``repeatable=True`` does not always make decoding slower. The option changes
+the floating-point arithmetic, so a shot can take a different number of
+iterations, and a ``decode_batch()`` call returns when its slowest shot is
+done. Without ``repeatable``, the ``decode_batch()`` throughput of 0.8.1 and
+0.9.0 on GB200 changed by -27 % to +50 %, depending on the point. That of
+0.9.1 stayed within 1 %.
 
 The timed region includes the work of the Python binding on the input and on
 the returned results.
