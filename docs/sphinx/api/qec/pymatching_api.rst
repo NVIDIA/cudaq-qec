@@ -131,6 +131,10 @@
         way, or that has more than 64 set entries, is rejected at construction
         with ``std::invalid_argument`` (``ValueError`` in Python), as are
         missing ``error_rate_vec`` or ``O`` and any other ``merge_strategy``.
+      - The search for a split is exponential in the number of edges that
+        join a column's own detectors. It is limited to one million steps per
+        column, enough for 12 detectors with every pair and boundary edge, and
+        a column that needs more is rejected in the same way.
       - When several columns provide the same edge, the first one in ``H``
         supplies its observables.
       - An error-frame result names columns with one or two set entries only.
