@@ -29,7 +29,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://nvidia.github.io/cudaq-qec"
-Documentation = "https://nvidia.github.io/cudaq-qec/components/qec/introduction.html"
+Documentation = "https://nvidia.github.io/cudaq-qec/components/qec/index.html"
 Repository = "https://github.com/NVIDIA/cudaq-qec"
 
 [build-system]
