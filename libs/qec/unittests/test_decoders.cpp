@@ -1553,6 +1553,26 @@ sliding_window_init(const cudaqx::tensor<uint8_t> &pcm) {
                                   std::vector<double>(pcm.shape()[1], 0.1));
 }
 
+TEST(SlidingWindowDecoder, EmptyWindowThrowsInvalidArgument) {
+  // A single error column spanning rounds 0 and 1: with window_size = 1,
+  // step_size = 1 and no straddling, the first window contains no columns.
+  cudaqx::tensor<uint8_t> pcm({2, 1});
+  pcm.at({0, 0}) = 1;
+  pcm.at({1, 0}) = 1;
+
+  cudaqx::heterogeneous_map params;
+  params.insert("window_size", std::size_t{1});
+  params.insert("step_size", std::size_t{1});
+  params.insert("num_syndromes_per_round", std::size_t{1});
+  params.insert("straddle_start_round", false);
+  params.insert("straddle_end_round", false);
+  params.insert("inner_decoder_name", std::string("multi_error_lut"));
+
+  EXPECT_THROW(cudaq::qec::decoder::get("sliding_window",
+                                        sliding_window_init(pcm), params),
+               std::invalid_argument);
+}
+
 TEST(SlidingWindowDecoder, ForwardsCancellationTokenToInnerDecoders) {
   const std::size_t n_rounds = 4;
   const std::size_t n_errs_per_round = 3;
