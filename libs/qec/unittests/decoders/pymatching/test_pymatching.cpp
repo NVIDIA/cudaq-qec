@@ -847,6 +847,43 @@ TEST(PyMatchingDecoder, CorrelatedSplitTieKeepsFirstInSearchOrder) {
   EXPECT_EQ(result.result, (float_vec{0.0}));
 }
 
+// Two three-part splits with the same edge probabilities in a different
+// order: their summed logs differ in the last bit, and whichever is visited
+// second must not win on that.
+//
+//   c0  D0-D1   c1  D2-D3   c2  D4-D5    visited first
+//   c3  D0-D2   c4  D1-D4   c5  D3-D5
+//   c6  D0 D1 D2 D3 D4 D5   p = 0.1
+//
+// The split taken gains the hyperedge's probability on its edges, so with
+// every detector firing the error frame names its three columns.
+TEST(PyMatchingDecoder, CorrelatedSplitTieSurvivesRounding) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 0, 1, 0, 0, 1,
+                                      1, 0, 0, 0, 1, 0, 1,
+                                      0, 1, 0, 1, 0, 0, 1,
+                                      0, 1, 0, 0, 0, 1, 1,
+                                      0, 0, 1, 0, 1, 0, 1,
+                                      0, 0, 1, 0, 0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec(7, 0);
+  // Either order of the unequal rate: one rounds the first split's sum below
+  // the second's, the other above.
+  const std::vector<std::vector<double>> orders = {
+      {0.0001, 0.0001, 0.001, 0.001, 0.0001, 0.0001, 0.1},
+      {0.001, 0.0001, 0.0001, 0.0001, 0.0001, 0.001, 0.1}};
+
+  for (const auto &rates : orders) {
+    auto decoder = get_pymatching(make_inputs(6, 1, H_vec, O_vec, rates),
+                                  decode_result_type::errors, true);
+    const auto result = decoder->decode({1.0, 1.0, 1.0, 1.0, 1.0, 1.0});
+    ASSERT_TRUE(result.converged);
+    EXPECT_EQ(result.result, (float_vec{1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0}));
+  }
+}
+
 // A split is valid only if its parts' observables combine to the column's.
 //
 //   c0  D0-D1        p = 0.01
@@ -965,6 +1002,61 @@ TEST(PyMatchingDecoder, CorrelationsRejectInvalidModels) {
   EXPECT_NE(correlated_rejection(make_inputs(65, 1, wide_H, wide_O, {0.1}))
                 .find("at most 64"),
             std::string::npos);
+}
+
+// The split search is exponential in the edges that join a column's own
+// detectors, so it is given a budget: a column on 20 detectors with every pair
+// edge has 654,729,075 splits and is refused, not searched for minutes.
+TEST(PyMatchingDecoder, CorrelationsRejectASplitSearchOverBudget) {
+  const std::size_t num_detectors = 20;
+  const std::size_t num_pairs = num_detectors * (num_detectors - 1) / 2;
+  const std::size_t num_columns = num_pairs + 1;
+  std::vector<uint8_t> H_vec(num_detectors * num_columns, 0);
+  const std::vector<uint8_t> O_vec(num_columns, 0);
+  std::vector<double> rates(num_columns, 0.1);
+  std::size_t col = 0;
+
+  for (std::size_t a = 0; a < num_detectors; ++a)
+    for (std::size_t b = a + 1; b < num_detectors; ++b, ++col) {
+      H_vec[a * num_columns + col] = 1;
+      H_vec[b * num_columns + col] = 1;
+      // Later pairs are likelier, so each split found is beaten again.
+      rates[col] = 0.001 + 0.001 * static_cast<double>(col);
+    }
+  for (std::size_t d = 0; d < num_detectors; ++d)
+    H_vec[d * num_columns + num_pairs] = 1;
+
+  const auto message =
+      correlated_rejection(make_inputs(num_detectors, 1, H_vec, O_vec, rates));
+  EXPECT_NE(message.find("column 190"), std::string::npos) << message;
+  EXPECT_NE(message.find("split search"), std::string::npos) << message;
+}
+
+// The budget leaves room for a dense column of realistic width: eight
+// detectors with every pair and boundary edge.
+TEST(PyMatchingDecoder, CorrelationsSplitADenseColumnWithinBudget) {
+  const std::size_t num_detectors = 8;
+  const std::size_t num_pairs = num_detectors * (num_detectors - 1) / 2;
+  const std::size_t num_columns = num_pairs + num_detectors + 1;
+  std::vector<uint8_t> H_vec(num_detectors * num_columns, 0);
+  const std::vector<uint8_t> O_vec(num_columns, 0);
+  std::vector<double> rates(num_columns, 0.1);
+  std::size_t col = 0;
+
+  for (std::size_t a = 0; a < num_detectors; ++a)
+    for (std::size_t b = a + 1; b < num_detectors; ++b, ++col) {
+      H_vec[a * num_columns + col] = 1;
+      H_vec[b * num_columns + col] = 1;
+      rates[col] = 0.001 + 0.001 * static_cast<double>(col);
+    }
+  for (std::size_t d = 0; d < num_detectors; ++d, ++col) {
+    H_vec[d * num_columns + col] = 1;
+    H_vec[d * num_columns + num_columns - 1] = 1;
+  }
+
+  EXPECT_NO_THROW(
+      (void)get_pymatching(make_inputs(num_detectors, 1, H_vec, O_vec, rates),
+                           cudaq::qec::decode_result_type::errors, true));
 }
 
 // A split is only trusted once it reproduces the column's observables, so a

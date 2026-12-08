@@ -135,10 +135,14 @@
         may be an edge that no column provides: the decoder adds it with the
         observables that are left over, and columns that share such an edge
         must agree on them.
+      - **Search limit.** The search for a split is exponential in the number
+        of edges that join a column's own detectors. It is limited to one
+        million steps per column, enough for 12 detectors with every pair and
+        boundary edge.
       - **Rejected** at construction with ``std::invalid_argument``
         (``ValueError`` in Python): a missing requirement, a column with no
-        split or with more than 64 set entries, and columns that disagree on an
-        added edge.
+        split, with more than 64 set entries or whose search passes the limit,
+        and columns that disagree on an added edge.
       - **Error frames** name columns with one or two set entries; for an edge
         that several provide, the first in ``H``. An added edge is named as its
         column together with the columns of that column's other parts.

@@ -1,6 +1,6 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright (c) 2022 - 2026 NVIDIA CORPORATION &
+ * AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
  */
 
 #include "pymatching/sparse_blossom/driver/mwpm_decoding.h"
@@ -81,6 +81,18 @@ using edge_key = std::pair<int64_t, int64_t>;
 // Widest column enable_correlations will split: the search tracks placed
 // detectors in one 64-bit mask, as Stim's does.
 constexpr std::size_t max_hyperedge_detectors = 64;
+
+// Most branches the split search may visit for one column. A column on 12
+// detectors with every pair and boundary edge needs 315,516 and one on 14
+// needs 5,383,622, so this admits the first and refuses the second after
+// a few milliseconds of search.
+constexpr std::size_t max_split_search_steps = 1'000'000;
+
+// Two splits whose summed log probabilities differ by less than this
+// fraction of the sum are equally likely. Summing up to 64 logs in a
+// different order moves the sum by about 1e-14 of itself; splits that differ
+// by so little in the model are not worth telling apart.
+constexpr double split_tie_tolerance = 1e-12;
 
 /// @brief The detectors of one column of a CSC matrix, ascending.
 using index_span = std::span<const std::uint32_t>;
@@ -326,6 +338,8 @@ struct remnant_edge_record {
 struct hyperedge_split_scratch {
   hyperedge_split best;
   hyperedge_split current;
+  /// Branches visited for the current column.
+  std::size_t steps = 0;
   /// The observables still to cancel after each number of parts.
   std::vector<std::vector<std::size_t>> observables{max_hyperedge_detectors +
                                                     1};
@@ -342,8 +356,11 @@ struct hyperedge_split_scratch {
 //
 // Splits are visited in the order of Stim's global decomposition pass: the
 // lowest unplaced detector is paired with each later one in ascending order,
-// then tried alone as a boundary edge. Ties keep the first visited. `placed`
-// has bit i set once detectors[i] is in a part, and `depth` parts are placed.
+// then tried alone as a boundary edge. Ties, to within split_tie_tolerance,
+// keep the first visited. `placed` has bit i set once detectors[i] is in a
+// part, and `depth` parts are placed. The cost is exponential in the edges
+// that join the column's own detectors, so the search gives up once
+// scratch.steps passes max_split_search_steps.
 void find_hyperedge_split(const hyperedge_split_context &context,
                           std::size_t start, std::uint64_t placed,
                           std::span<const std::size_t> remaining_observables,
@@ -354,9 +371,13 @@ void find_hyperedge_split(const hyperedge_split_context &context,
   auto &next_observables = scratch.observables[depth];
   const double log_probability = current.log_probability;
 
+  if (++scratch.steps > max_split_search_steps)
+    return;
   // A further known edge only lowers the likelihood, so prune a branch that
-  // is no better than the best split; equality keeps the first of a tie.
-  if (best.found && log_probability <= best.log_probability)
+  // is no better than the best split; a tie keeps the first.
+  if (best.found && log_probability <= best.log_probability +
+                                           split_tie_tolerance *
+                                               std::abs(best.log_probability))
     return;
   while (start < num_detectors && ((placed >> start) & 1))
     ++start;
@@ -622,7 +643,8 @@ private:
 
   // Splits hyperedge column `col` into known edges, or failing that into
   // known edges and one remnant edge, and leaves the split in scratch.best.
-  // Throws if neither exists or the column is too wide for the search.
+  // Throws if neither exists, the column is too wide for the search, or the
+  // search runs out of steps.
   void split_hyperedge_column(std::size_t col, index_span col_rows,
                               const known_edge_index &known_edges,
                               const column_observable_lists &column_observables,
@@ -641,11 +663,21 @@ private:
           std::to_string(max_hyperedge_detectors));
     scratch.best.reset();
     scratch.current.reset();
+    scratch.steps = 0;
     find_hyperedge_split(context, 0, 0, observables, 0, scratch);
-    if (!scratch.best.found) {
+    if (!scratch.best.found && scratch.steps <= max_split_search_steps) {
       context.allow_remnant = true;
       find_hyperedge_split(context, 0, 0, observables, 0, scratch);
     }
+    // The two searches share one budget. A split found before it ran out is
+    // not known to be the best.
+    if (scratch.steps > max_split_search_steps)
+      throw std::invalid_argument(
+          "pymatching: the split search for column " + std::to_string(col) +
+          " of H, which has " + std::to_string(col_rows.size()) +
+          " detectors, exceeded " + std::to_string(max_split_search_steps) +
+          " steps. With enable_correlations, too many one- and two-detector "
+          "columns of H join the column's own detectors");
     if (!scratch.best.found)
       throw std::invalid_argument(
           "pymatching: column " + std::to_string(col) + " of H has " +
