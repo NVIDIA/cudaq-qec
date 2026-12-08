@@ -18601,17 +18601,19 @@ public:
   // to replay one subtree at a time.
   static constexpr std::int64_t burst = 8;
 
-  explicit alternating_burst_node(const std::string &id)
+  explicit alternating_burst_node(const std::string &id,
+                                  std::int64_t length = burst)
       : index_probe_node(id, "tag", 1 << 30, 0, -1, false,
-                         active_pipeline_probe) {}
+                         active_pipeline_probe),
+        length_(length) {}
 
   // Start the next run of indices.
   bool enqueue_edge_value(const edge_value &, std::size_t) override {
-    end_ = next_ + burst;
+    end_ = next_ + length_;
     return true;
   }
   // Size delivery storage for the whole burst.
-  std::size_t max_publications_per_delivery() const override { return burst; }
+  std::size_t max_publications_per_delivery() const override { return length_; }
   // Number the publications across the shot.
   std::optional<std::int64_t> published_index(std::size_t) const override {
     return next_;
@@ -18634,6 +18636,7 @@ public:
   }
 
 private:
+  std::int64_t length_ = burst; ///< indices each delivery publishes
   std::int64_t next_ = 0;
   std::int64_t end_ = 0;
   edge_value bits_[2] = {edge_value{logical_outcome{{0}, true}},
@@ -18647,6 +18650,18 @@ public:
   using alternating_burst_node::alternating_burst_node;
   // Declare one publication while publishing a burst.
   std::size_t max_publications_per_delivery() const override { return 1; }
+};
+
+// undeclared_burst_node with a burst long enough that the event store,
+// sized for the one publication it declares, holds some deliveries back.
+class held_back_burst_node : public undeclared_burst_node {
+public:
+  // Eight times alternating_burst_node's: by then half the store is taken
+  // and later deliveries wait their turn with a snapshot each.
+  static constexpr std::int64_t burst = 64;
+
+  explicit held_back_burst_node(const std::string &id)
+      : undeclared_burst_node(id, burst) {}
 };
 
 // A registered payload that owns heap storage and reports it, as a plugin's
@@ -18765,6 +18780,7 @@ static const bool snapshot_probe_kinds_registered = [] {
   add.operator()<bit_reader_join>("test_bit_reader_join");
   add.operator()<alternating_burst_node>("test_alternating_burst");
   add.operator()<undeclared_burst_node>("test_undeclared_burst");
+  add.operator()<held_back_burst_node>("test_held_back_burst");
   add.operator()<large_payload_join<window_send_payload>>(
       "test_window_send_join");
   add.operator()<large_payload_join<window_rows>>("test_window_rows_join");
@@ -18843,12 +18859,12 @@ TEST(DecodingTaskGraph, IndexedProducerPreallocatesFewSnapshotsPerRecord) {
 } // end - TEST(IndexedProducerPreallocatesFewSnapshotsPerRecord)
 
 // Streams two shots through A -> T -> J -> K, where T, of kind
-// @p burst_kind, publishes a burst of indices from each delivery, so J
-// fires many times in one record. With one worker, which takes events in
-// the order they were queued, every fire runs before K's deliveries do.
-// Every delivery must read its own value. Returns the snapshot warnings.
+// @p burst_kind, publishes a burst of @p burst indices from each delivery,
+// so J fires many times in one record, with one worker. Every fire must
+// read its own value. Returns the snapshot warnings.
 static std::vector<std::string>
-stream_burst_shots(const std::string &burst_kind) {
+stream_burst_shots(const std::string &burst_kind,
+                   std::int64_t burst = alternating_burst_node::burst) {
   namespace logging = cudaq::qec::detail;
   auto probe = std::make_shared<pipeline_probe>();
   active_pipeline_probe = probe;
@@ -18879,7 +18895,7 @@ stream_burst_shots(const std::string &burst_kind) {
   };
   logging::set_forwarder(std::move(config));
   // Two records of one burst each per shot.
-  constexpr std::size_t instances = 2 * alternating_burst_node::burst;
+  const auto instances = static_cast<std::size_t>(2 * burst);
   const uint8_t bit = 0;
   std::vector<std::size_t> expected;
   for (int shot = 0; shot < 2; ++shot) {
@@ -18912,22 +18928,27 @@ TEST(DecodingTaskGraph, ABurstFitsItsPreallocatedSnapshots) {
   EXPECT_TRUE(warnings.empty()) << warnings.front();
 }
 
-// A burst T does not declare runs dry both T's own pool and J's, which
-// fires once per value. Each pool grows rather than fail, every delivery
-// reads its own value, and each node's FINAL flush says so once, by name.
-TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+// J and K join by index, so each value for them is filed in its join as it
+// is published and takes no delivery snapshot: a burst T does not declare
+// runs no pool dry, and every fire reads its own value.
+TEST(DecodingTaskGraph, ABurstIntoAnIndexedJoinTakesNoSnapshots) {
   ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
   const auto warnings = stream_burst_shots("test_undeclared_burst");
-  ASSERT_EQ(warnings.size(), 2u) << ::testing::PrintToString(warnings);
-  for (const std::string id : {"T", "J"})
-    EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(),
-                            [&](const std::string &warning) {
-                              return warning.find("snapshots of node '" + id +
-                                                  "' grew past") !=
-                                     std::string::npos;
-                            }),
-              1)
-        << id << ": " << ::testing::PrintToString(warnings);
+  EXPECT_TRUE(warnings.empty()) << ::testing::PrintToString(warnings);
+}
+
+// A burst long enough that the store holds deliveries back: those take
+// snapshots, and J, which fires once per value, runs its pool dry. The pool
+// grows rather than fail, every fire reads its own value, and J's FINAL
+// flush says so once over the two shots, by name.
+TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings =
+      stream_burst_shots("test_held_back_burst", held_back_burst_node::burst);
+  ASSERT_EQ(warnings.size(), 1u) << ::testing::PrintToString(warnings);
+  EXPECT_NE(warnings[0].find("snapshots of node 'J' grew past"),
+            std::string::npos)
+      << warnings[0];
 } // end - TEST(DeliverySnapshotsGrowAndSaySoOnce)
 
 // A value reports the bytes a copy of it takes: the built-in and window

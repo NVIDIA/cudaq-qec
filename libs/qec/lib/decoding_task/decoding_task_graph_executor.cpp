@@ -1329,6 +1329,26 @@ struct decoding_task_graph::impl::record_scheduler {
            c.free_slots.size() <= c.slots.size() / 2 ||
            (producer.event.kind == graph_event_kind::streaming_flush &&
             indexed(source)));
+      // An indexed consumer's join copies each input and takes them in any
+      // order, so a value for one is filed here, under this publication's
+      // lock, rather than by a delivery event. A delivery that has to wait
+      // keeps its event: one the store holds back, one announcing a skipped
+      // index first, and any in a feedback group, whose laps its events
+      // order.
+      if (!defer && !absent && index != no_index && indexed(consumer) &&
+          (value || wire.id < 0) && event.next_skipped == no_index &&
+          owner.feedback_anchor[source] == no_event &&
+          owner.feedback_anchor[consumer] == no_event) {
+        // What push_locked() would give the delivery event.
+        event.operation = std::max(c.first_operation, producer.event.operation);
+        // The publishing copy's value, or the constant completion marker.
+        const auto from = static_cast<std::size_t>(wire.from_node);
+        const auto from_slot = static_cast<std::size_t>(wire.from_slot);
+        file_indexed_locked(
+            c, parent, event,
+            value ? value : &owner.node_outputs[from][from_slot], nullptr);
+        return;
+      }
       std::size_t blocker = no_event;
       std::size_t blocker_sequence = 0;
       // Direct children are stored in declared wire order. A later branch
@@ -1384,27 +1404,41 @@ struct decoding_task_graph::impl::record_scheduler {
         .capability->streaming_output(from_slot);
   }
 
-  // File one delivery under the consumer instance it addresses. The entry is
-  // complete once every input is present or known to be absent; the fire it
-  // queues belongs to the record whose delivery completed it.
-  // Files the delivery under the runtime lock and returns that lock, held.
+  // File one delivery event under the runtime lock and return that lock,
+  // held.
   runtime_lock deliver_indexed(context &c, std::size_t id,
                                const graph_event &event) {
-    const auto si = event.node;
-    const auto &node = owner.streaming_nodes[si];
     if (event.index == no_index)
       throw std::logic_error(
-          "decoding_task_graph: node " + std::to_string(node.node_index) +
+          "decoding_task_graph: node " +
+          std::to_string(owner.streaming_nodes[event.node].node_index) +
           " joins its inputs by index but received an unindexed value from "
           "node " +
           std::to_string(event.wire.from_node));
-    const auto k = event.index - event.wire.index_offset;
-    const auto slot = static_cast<std::size_t>(event.wire.to_slot);
     auto *buffer = c.slots[id].buffer;
     const auto *value = delivered_value(event, buffer);
     auto lock = lock_runtime();
+    file_indexed_locked(c, id, event, value, buffer);
+    return lock;
+  } // end - deliver_indexed()
+
+  // File @p value, or with none an absence, under the consumer instance
+  // @p event addresses. The entry is complete once every input is present or
+  // known to be absent; the fire it queues belongs to record @p c. @p parent
+  // is the event the filing is part of: the delivery, or the publication
+  // when the value is filed as it is published (see publish_wire_locked()).
+  // A fire that cannot detach becomes its child, and an instance that never
+  // exists is dropped on its behalf. @p buffer, the delivery's own copy of
+  // the value, is swapped into the join if there is one.
+  void file_indexed_locked(context &c, std::size_t parent,
+                           const graph_event &event, const edge_value *value,
+                           edge_value *buffer) {
+    const auto si = event.node;
+    const auto &node = owner.streaming_nodes[si];
+    const auto k = event.index - event.wire.index_offset;
+    const auto slot = static_cast<std::size_t>(event.wire.to_slot);
     if (k < 0 || is_dropped(si, k))
-      return lock; // instances are numbered from 0, and a dropped one stays so
+      return; // instances are numbered from 0, and a dropped one stays so
     auto &table = joins[si];
     std::size_t index = find_join_locked(si, k);
     const bool fresh = index == table.size();
@@ -1445,8 +1479,8 @@ struct decoding_task_graph::impl::record_scheduler {
         const bool absent = k + join_offsets[si][i] < 0;
         if (absent && join_required[si][i]) {
           release_join_locked(si, *entry);
-          drop_instance_locked(c, id, si, k, event.root);
-          return lock; // an instance without a required input does not exist
+          drop_instance_locked(c, parent, si, k, event.root);
+          return; // an instance without a required input does not exist
         }
         entry->state[i] = absent ? join_entry::absent : join_entry::missing;
         entry->pending += !absent;
@@ -1469,7 +1503,7 @@ struct decoding_task_graph::impl::record_scheduler {
             " input " + std::to_string(slot) + " of instance " +
             std::to_string(k) + " was delivered after it was known absent");
       if (!fresh || entry->pending != 0)
-        return lock;
+        return;
     } else {
       --entry->pending;
     }
@@ -1483,8 +1517,8 @@ struct decoding_task_graph::impl::record_scheduler {
       entry->state[slot] = join_entry::absent;
       if (join_required[si][slot]) {
         release_join_locked(si, *entry);
-        drop_instance_locked(c, id, si, k, event.root);
-        return lock;
+        drop_instance_locked(c, parent, si, k, event.root);
+        return;
       }
     }
     if (entry->pending != 0) {
@@ -1494,12 +1528,12 @@ struct decoding_task_graph::impl::record_scheduler {
         if (group.resolving)
           push_feedback_join_locked(group, {k, si, index});
       }
-      return lock;
+      return;
     }
-    queue_indexed_fire_locked(c, fire_parent(c, id), si, index, event.root);
+    queue_indexed_fire_locked(c, fire_parent(c, parent, si), si, index,
+                              event.root);
     notify_workers();
-    return lock;
-  } // end - deliver_indexed()
+  } // end - file_indexed_locked()
 
   bool is_dropped(std::size_t si, std::int64_t k) const {
     return dropped[si].contains(k);
@@ -1656,9 +1690,9 @@ struct decoding_task_graph::impl::record_scheduler {
     c.reserved_slots += slots;
   }
 
-  // The parent of a fire that delivery @p id completes in record @p c, of
-  // the node it delivers to. Its join entry holds copies of its inputs, so
-  // in an enqueue record no chunk limit cut, rounds admitted together
+  // The parent of a fire of node @p si that event @p id completes in record
+  // @p c by filing its last input. Its join entry holds copies of its inputs,
+  // so in an enqueue record no chunk limit cut, rounds admitted together
   // included, it needs none and ingest goes on while it decodes, as long as
   // the record's fires without a parent, each with the slots it holds until
   // its deliveries drain, fit in half the event store, and none of its
@@ -1668,8 +1702,8 @@ struct decoding_task_graph::impl::record_scheduler {
   // detaches like any other: each lap's fire then holds its own
   // reservation, and one that cannot detach waits for the outermost fire's
   // slot (see queue_indexed_fire_locked()), so laps never nest.
-  std::size_t fire_parent(const context &c, std::size_t id) const {
-    const auto si = c.slots[id].event.node;
+  std::size_t fire_parent(const context &c, std::size_t id,
+                          std::size_t si) const {
     const bool one_chunk = owner.record_bytes != 0 &&
                            c.len <= owner.record_bytes &&
                            c.one_chunk.load(std::memory_order_relaxed);
