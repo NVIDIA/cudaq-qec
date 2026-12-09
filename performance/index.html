@@ -539,6 +539,24 @@
 <li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_solutions_user_guide.html#see-also">See Also</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html">Relay BP Performance Across CUDA-Q QEC Releases</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#setup">Setup</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#throughput-at-p-0-003">Throughput at p = 0.003</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#what-changed-in-each-release">What Changed in Each Release</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#optimized-gpu-kernels-for-decode">0.9.0: Optimized GPU Kernels for <code class="docutils literal notranslate"><span class="pre">decode()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#less-host-side-work-in-a-decode-batch-call">0.9.0: Less Host-Side Work in a <code class="docutils literal notranslate"><span class="pre">decode_batch()</span></code> Call</a></li>
+<li class="toctree-l3"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#faster-decode-batch">0.9.1: Faster <code class="docutils literal notranslate"><span class="pre">decode_batch()</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#throughput-at-all-three-error-rates">Throughput at All Three Error Rates</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#time-per-bp-iteration">Time per BP Iteration</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#gb200-and-rubin">GB200 and Rubin</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#decoding-results-across-versions">Decoding Results Across Versions</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#reproducibility">Reproducibility</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#see-also">See Also</a></li>
+<li class="toctree-l2"><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#references">References</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="nv_qldpc_minllr_osd_user_guide.html">Improving BP+OSD Decoding With Min-LLR OSD Initialization</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="nv_qldpc_minllr_osd_user_guide.html#column-ordering-importance-and-sensitivity">Column Ordering Importance and Sensitivity</a></li>
 <li class="toctree-l2"><a class="reference internal" href="nv_qldpc_minllr_osd_user_guide.html#experiment">Experiment</a></li>
@@ -1022,6 +1040,10 @@ single GB200 with CUDA-Q QEC 0.7.0).</p></li>
 <li><p><a class="reference internal" href="nv_qldpc_relay_solutions_user_guide.html#relay-solutions-user-guide"><span class="std std-ref">Sweeping Relay BP Stopping Criteria</span></a> – how recording every
 Relay BP convergence replaces a per-<code class="docutils literal notranslate"><span class="pre">stop_nconv</span></code> sweep of full decode runs with one
 recording run plus offline post-processing, reproducing every RelayBP-N result exactly.</p></li>
+<li><p><a class="reference internal" href="nv_qldpc_relay_bp_release_perf_user_guide.html#relay-bp-release-perf-user-guide"><span class="std std-ref">Relay BP performance across releases</span></a> – how much
+faster Relay BP decoding became from CUDA-Q QEC 0.8.1 to 0.9.1 on bivariate-bicycle codes,
+<code class="docutils literal notranslate"><span class="pre">decode()</span></code> by <strong>2.1-2.6x</strong> and <code class="docutils literal notranslate"><span class="pre">decode_batch()</span></code> by <strong>3.5-5.9x</strong>, and which change in
+each release produced the gain (measured on a single GB200 and a single Rubin GPU).</p></li>
 <li><p><a class="reference internal" href="nv_qldpc_minllr_osd_user_guide.html#minllr-osd-user-guide"><span class="std std-ref">Min-LLR OSD initialization</span></a> – how
 <code class="docutils literal notranslate"><span class="pre">osd_init_method=&quot;min_llr&quot;</span></code> lets a 10-iteration BP+OSD decoder beat a 60-iteration
 one by up to <strong>~100x</strong> in logical error rate on joint-XYZ circuit-level DEMs of
