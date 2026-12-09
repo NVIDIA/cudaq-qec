@@ -2400,14 +2400,15 @@ decoding_task_graph::run_async(const measurement_results &m) const {
                       pending_async_run{token, decoder_backed->run_async(m)});
   }
 
-  // An asynchronous graph's coordinator keeps the pool between sessions.
-  impl_->release_async_pool();
   // The coordinator starts unpinned. Resolve the graph device here so a node
   // disagreement throws synchronously, then let each persistent pool worker
   // pin itself before executing a ready node.
   const int cuda_id = cuda_device_id().value_or(-1);
   return std::async(std::launch::async, [this, m, cuda_id, token] {
     const scoped_release rel{*token};
+    // An asynchronous graph's coordinator keeps the pool between sessions.
+    // Taken back here, under the token, so the caller does not wait for it.
+    impl_->release_async_pool();
     cudaq::qec::detail_affinity::CudaDeviceGuard dev(cuda_id);
     return impl_->run_dag_parallel(m, "run_async", cuda_id);
   });

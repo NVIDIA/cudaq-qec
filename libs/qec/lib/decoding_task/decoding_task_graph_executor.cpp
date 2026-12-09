@@ -2311,12 +2311,13 @@ struct decoding_task_graph::impl::record_scheduler {
         {
           auto lock = carried.owns_lock() ? std::move(carried) : lock_runtime();
           if (done_context) {
-            // Its event leaves the running count first, so a failure while
-            // finishing it is not counted again.
-            context &finished = *std::exchange(done_context, nullptr);
+            // Its event stays in the running count until it is finished: a
+            // failure while finishing it leaves the count in fail(), under
+            // the lock that records the failure.
+            finish_locked(*done_context, done_id);
             if (running != 0)
               --running;
-            finish_locked(finished, done_id);
+            done_context = nullptr;
           }
           while (id == no_event) {
             if (searching && (stop || until())) {
@@ -2389,10 +2390,12 @@ struct decoding_task_graph::impl::record_scheduler {
       }
     } catch (...) {
       // The event this worker holds: running, or run and not yet finished.
+      // finish_locked() may have recycled the latter's slot, so only its
+      // place in the running count is given up.
       if (active_context)
         fail(active_context, active_id, std::current_exception());
       else
-        fail(done_context, done_id, std::current_exception());
+        fail(done_context, no_event, std::current_exception());
     }
     return false;
   } // end - execute_loop()
@@ -3086,8 +3089,8 @@ private:
   }
 
   // Finish event @p id, which ran to completion, freeing a fire's join
-  // entry. Called under the lock its worker takes to select the next event,
-  // once the event has left the running count.
+  // entry. Called under the lock its worker takes to select the next event;
+  // the caller takes the event out of the running count afterwards.
   void finish_locked(context &c, std::size_t id) {
     if (id < c.slots.size() && c.slots[id].running &&
         c.slots[id].event.kind == graph_event_kind::streaming_indexed_fire) {
