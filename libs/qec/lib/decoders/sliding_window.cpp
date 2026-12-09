@@ -248,16 +248,18 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
         0, H_round.shape()[1], std::vector<std::uint32_t>{0}, {});
     auto window_params = inner_decoder_params;
     if (describe_windows) {
-      // A column that kept fewer detectors than it has in the full model
-      // crosses the window's edge. It still carries the observables of the
-      // whole mechanism, which is why the decoder needs to know it was cut.
+      // A column with a detector outside the window's rows crosses the
+      // window's edge. It still carries the observables of the whole
+      // mechanism, which is why the decoder needs to know it was cut. The
+      // full columns are sorted, so their ends say whether one is outside.
+      const std::size_t first_row = layout.round_start(start_round);
+      const std::size_t end_row = layout.round_start(end_round + 1);
       std::vector<std::size_t> truncated_columns;
-      for (std::size_t col = 0; col < H_round.shape()[1]; ++col) {
-        std::size_t kept = 0;
-        for (std::size_t row = 0; row < H_round.shape()[0]; ++row)
-          kept += H_round.at({row, col});
-        if (kept != full_columns[first_column + col].size())
-          truncated_columns.push_back(col);
+      for (std::size_t col = first_column; col <= last_column; ++col) {
+        const auto &rows = full_columns[col];
+        if (!rows.empty() &&
+            (rows.front() < first_row || rows.back() >= end_row))
+          truncated_columns.push_back(col - first_column);
       }
       window_params.insert("truncated_columns", truncated_columns);
       if (!observable_columns.empty())
