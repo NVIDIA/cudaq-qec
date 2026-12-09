@@ -138,7 +138,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12', '3.13']
+        python: ['3.11', '3.12', '3.13', '3.14']
         platform: ['amd64', 'arm64']
         cuda_version: ['12.6', '13.0']
         toolchain:
@@ -361,7 +361,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12', '3.13']
+        python: ['3.11', '3.12', '3.13', '3.14']
         platform: ['amd64', 'arm64']
         cuda_version: ['12.6'] # intentionally not 13.0 because this is CPU.
   
@@ -462,7 +462,7 @@ jobs:
           { arch: arm64, gpu: a100 },
           { arch: amd64, gpu: a100 },
         ]
-        python: ['3.11', '3.12', '3.13']
+        python: ['3.11', '3.12', '3.13', '3.14']
         cuda_version: ['12.6', '13.0']
   
     steps:

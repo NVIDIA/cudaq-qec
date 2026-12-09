@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 CURRENT_ARCH=$(uname -m)
-PYTHON_VERSIONS=("3.11" "3.12" "3.13")
+PYTHON_VERSIONS=("3.11" "3.12" "3.13" "3.14")
 TARGETS=("nvidia" "nvidia --option fp64" "qpp-cpu")
 
 # OpenBLAS can get bogged down on some machines if using too many threads.
