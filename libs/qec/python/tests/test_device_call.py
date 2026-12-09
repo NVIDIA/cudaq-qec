@@ -17,6 +17,19 @@ def kernel():
     qec.reset_decoder(0)
 
 
+@pytest.mark.parametrize("name, args", [
+    ("reset_decoder", (0,)),
+    ("enqueue_syndromes", (0, [True], 0)),
+    ("enqueue_syndromes_mapped", (0, [True], 0, 0)),
+    ("enqueue_syndromes_test", (0, [True], 0)),
+    ("get_corrections", (0, 1, False)),
+    ("get_logical_measurements", (0, 0, 1, False)),
+])
+def test_call_outside_kernel_raises(name, args):
+    with pytest.raises(RuntimeError, match="inside a @cudaq.kernel"):
+        getattr(qec.qec, name)(*args)
+
+
 def test_default_sim_target():
     # A default simulator target uses the simulation decoder
     cudaq.reset_target()
