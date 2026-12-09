@@ -83,6 +83,7 @@ set(DECODERS_SOURCES
   decoding_task/decoding_task_predecode_window_core.cpp
   decoding_task/decoding_task_predecode_window_node.cpp
   decoding_task/decoding_task_parallel_window_pattern.cpp
+  decoding_task/decoding_task_window_pattern_common.cpp
   decoder_init.cpp
   decoder_config_payload.cpp
   decoder_config_schema.cpp

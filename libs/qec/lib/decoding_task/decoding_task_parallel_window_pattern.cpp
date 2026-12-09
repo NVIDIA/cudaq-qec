@@ -16,34 +16,15 @@
 #include "decoding_task_parallel_window_pattern.h"
 #include "decoding_task_node_kind_registry.h"
 #include "decoding_task_predecode_window_node.h"
-#include "decoding_task_window_kind_params.h"
+#include "decoding_task_window_pattern_common.h"
 #include "cudaq/qec/decoder_config_schema.h"
 #include <algorithm>
-#include <initializer_list>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 
 namespace cudaq::qec {
 namespace {
-
-/// Throws std::runtime_error unless string parameter @p key, when set, is
-/// one of @p choices.
-void check_choice(const cudaqx::heterogeneous_map &p, const std::string &key,
-                  std::initializer_list<std::string_view> choices) {
-  std::string listed;
-  if (!p.contains(key))
-    return;
-  const auto value = p.get<std::string>(key);
-  for (const auto choice : choices) {
-    if (value == choice)
-      return;
-    listed += (listed.empty() ? "" : " or ") + std::string(choice);
-  }
-  throw std::runtime_error("parallel_window: " + key + " must be " + listed +
-                           "; got '" + value + "'");
-}
 
 /// Throws std::runtime_error if @p key is set without a predecoder.
 void check_needs_predecoder(const cudaqx::heterogeneous_map &p,
@@ -63,12 +44,7 @@ decoding::config::decoder_schema parallel_window_params() {
   schema.params.push_back({"commit_rounds", param_kind::uint64, true});
   schema.params.push_back({"buffer_rounds", param_kind::uint64, true});
   schema.params.push_back({"gap_rounds", param_kind::uint64});
-  schema.params.push_back({"boundary_prior", param_kind::f64});
-  schema.params.push_back({"output", param_kind::string});
-  schema.params.push_back({"input_boundary", param_kind::string});
-  schema.params.push_back({"merge_identical", param_kind::boolean});
-  schema.params.push_back({"conflicting_parallel", param_kind::string});
-  schema.params.push_back({"verify_residual", param_kind::string});
+  add_window_pattern_params(schema);
   schema.params.push_back({"predecoder", param_kind::string});
   schema.params.push_back({"predecoder_params", param_kind::discriminated,
                            false, "", "predecoder",
@@ -84,28 +60,7 @@ decoding::config::decoder_schema parallel_window_params() {
   schema.params.push_back({"predecoder_variants", param_kind::string});
   schema.params.push_back({"predecoder_max_in_flight", param_kind::uint64});
   schema.validate = [](const cudaqx::heterogeneous_map &p) {
-    // Whether `output` is required needs the template; the lowering checks.
-    if (p.contains("output") &&
-        p.get<std::string>("output") == "corrected_logical")
-      throw std::runtime_error(
-          "parallel_window: output: corrected_logical is replaced by output: "
-          "corrections_and_logical, which also wires the graph's logical "
-          "output; read it with get_logical_measurements()");
-    check_choice(p, "output", {"corrections", "corrections_and_logical"});
-    check_choice(p, "input_boundary", {"columns", "truncate"});
-    check_choice(p, "conflicting_parallel", {"reject", "most_likely"});
-    if (p.contains("boundary_prior")) {
-      const auto prior = p.get<double>("boundary_prior");
-      if (!(prior > 0.0 && prior < 1.0))
-        throw std::runtime_error("parallel_window: boundary_prior must be "
-                                 "strictly between 0 and 1");
-      if (p.contains("input_boundary") &&
-          p.get<std::string>("input_boundary") == "truncate")
-        throw std::runtime_error("parallel_window: boundary_prior is for "
-                                 "input_boundary columns; truncate keeps each "
-                                 "crossing fault's own prior");
-    }
-    verify_residual_of(p, "parallel_window");
+    check_window_pattern_params("parallel_window", p);
     // A predecoder must declare residual_from, which the predecode_window
     // nodes it is passed to check: asked here, so a rejection names the
     // pattern and not a node of its lowering.
@@ -122,14 +77,16 @@ decoding::config::decoder_schema parallel_window_params() {
           "residual_from", "predecoder_reach", "predecoder_variants",
           "predecoder_max_in_flight"})
       check_needs_predecoder(p, key);
-    check_choice(p, "predecoder_reach", {"commit", "window"});
+    check_pattern_choice("parallel_window", p, "predecoder_reach",
+                         {"commit", "window"});
     // A parity_check predecoder changes only what its window commits, so
     // widening A's sends for it would cost a gap constraint for nothing.
     if (form != predecode_form::model &&
         p.get<std::string>("predecoder_reach", "commit") == "window")
       throw std::runtime_error("parallel_window: predecoder_reach window is "
                                "for a predecoder with residual_from model");
-    check_choice(p, "predecoder_variants", {"all", "bulk"});
+    check_pattern_choice("parallel_window", p, "predecoder_variants",
+                         {"all", "bulk"});
   };
   return schema;
 }
@@ -164,36 +121,6 @@ const bool registered = [] {
   return true;
 }();
 
-// The largest chance, over the detectors faults cross into, that an odd
-// number of those faults fire: each detector combines the priors of the
-// faults that cross into it as merged columns do, p = p1 + p2 - 2 p1 p2, so
-// a detector crossed by one fault keeps that fault's prior. The shot holds
-// every pair of neighbouring phases, and a round's outgoing seam band holds
-// the next round's rows its faults touch.
-double crossing_prior(const experiment_template &t) {
-  const auto R = t.repeats() ? t.min_rounds() + 2 : t.min_rounds();
-  double largest = 0.0;
-  for (std::size_t r = 0; r + 1 < R; ++r) {
-    const auto &chunk = t.chunk(r, R);
-    const auto columns = chunk.H.to_nested_csc();
-    for (const auto &seam : chunk.seams) {
-      std::vector<double> odd(seam.num_rows(), 0.0);
-      if (seam.id != t.spec().seam.from_seam)
-        continue;
-      for (std::size_t c = 0; c < columns.size(); ++c)
-        for (const auto row : columns[c])
-          if (row >= seam.row_begin && row < seam.row_end) {
-            const auto p = chunk.error_rates[c];
-            auto &q = odd[row - seam.row_begin];
-            q = q + p - 2 * q * p;
-          }
-      for (const auto q : odd)
-        largest = std::max(largest, q);
-    } // end - for(seam)
-  } // end - for(r)
-  return largest;
-} // end - crossing_prior()
-
 } // namespace
 
 // The parameters are checked against the pattern's schema first, so the
@@ -218,33 +145,14 @@ parallel_window_requests(const cudaqx::heterogeneous_map &checked,
       static_cast<std::int64_t>(params.get<std::size_t>("buffer_rounds"));
   const auto c_b = static_cast<std::int64_t>(params.get<std::size_t>(
       "gap_rounds", static_cast<std::size_t>(c_a + 2 * b)));
-  const bool truncate =
-      params.get<std::string>("input_boundary", "columns") == "truncate";
   window_request a;
   window_request bb;
-  window_request::column_options columns;
-  columns.merge_identical = params.get<bool>("merge_identical", false);
-  columns.conflicting_parallel =
-      params.get<std::string>("conflicting_parallel", "reject") == "most_likely"
-          ? parallel_resolution::most_likely
-          : parallel_resolution::reject;
+  const auto columns = window_pattern_columns(params);
 
   a.period = c_a + c_b;
   a.commit = round_range{0, c_a};
   a.buffers = {{-b, 0}, {c_a, c_a + b}};
-  a.input.disposition = port_disposition::open;
-  if (truncate) {
-    a.input.boundary = input_boundary::truncate;
-  } else if (params.contains("boundary_prior")) {
-    a.input.prior = params.get<double>("boundary_prior");
-  } else {
-    a.input.prior = crossing_prior(context);
-    if (!(*a.input.prior > 0.0 && *a.input.prior < 1.0))
-      throw std::invalid_argument(
-          "parallel_window: no fault crosses into the next round with a "
-          "prior strictly between 0 and 1, so A's open input has no default "
-          "boundary_prior; set one");
-  }
+  set_open_input("parallel_window", params, context, a.input);
   a.output.disposition = port_disposition::open;
   a.sends = {{"forward", std::nullopt, {}}, {"backward", std::nullopt, {}}};
   // A predecoder that may change any row of A's window changes rows of its
@@ -282,23 +190,13 @@ lower_parallel_window(task_graph_node_config cfg,
   const std::string id = cfg.id;
   const std::string what = "from_topology: parallel_window '" + id + "'";
   const std::string ingest = id + ".ingest", a = id + ".A", b = id + ".B",
-                    sum = id + ".sum", readout = id + ".readout",
-                    logical = id + ".logical", a_pre = a + ".pre",
-                    b_pre = b + ".pre";
+                    sum = id + ".sum", a_pre = a + ".pre", b_pre = b + ".pre";
   const auto *schema = decoding::config::find_decoder_schema(
       task_graph_node_schema_name("parallel_window"));
-  std::size_t inputs_seen = 0;
-  std::pair<std::string, std::string> source; ///< What feeds P's input
-  bool feeds_output = false; ///< An edge from P reaches the graph's output
-  bool has_logical = false;  ///< The graph already has a logical output
-  bool wire_logical = false;
-  std::string output; ///< `output`, or its default without a readout map
   task_graph_node_config ingest_cfg;
   task_graph_node_config a_cfg;
   task_graph_node_config b_cfg;
   task_graph_node_config sum_cfg;
-  task_graph_node_config readout_cfg;
-  task_graph_node_config logical_cfg;
   task_graph_node_config a_pre_cfg;
   task_graph_node_config b_pre_cfg;
   if (id.empty())
@@ -335,63 +233,13 @@ lower_parallel_window(task_graph_node_config cfg,
   const std::string a_first = predecoded ? a_pre : a;
   const std::string b_first = predecoded ? b_pre : b;
 
-  // The outer edges: exactly one into `input`, any number out of `output`.
-  for (auto &e : edges) {
-    if (e.to_node == id) {
-      if (e.to_input != "input")
-        throw std::invalid_argument(what + " has no input '" + e.to_input +
-                                    "'");
-      source = {e.from_node, e.from_output};
-      e.to_node = ingest;
-      ++inputs_seen;
-    }
-    if (e.from_node == id) {
-      if (e.from_output != "output")
-        throw std::invalid_argument(what + " has no output '" + e.from_output +
-                                    "'");
-      e.from_node = sum;
-      feeds_output = feeds_output || e.to_node == "output";
-    }
-    has_logical = has_logical ||
-                  (e.to_node == "output" && e.to_input == logical_output_name);
-  }
-  if (inputs_seen != 1)
-    throw std::invalid_argument(what + " needs exactly one edge into 'input'");
-  // With a readout map, `output` says whether the graph also returns the
-  // logical measurements; without one there is nothing to choose.
-  if (cfg.node_params.contains("output"))
-    output = cfg.node_params.get<std::string>("output");
-  else if (context.has_readout())
-    throw std::invalid_argument(
-        what + " has a readout map (m2o_sparse), so it needs `output`: "
-               "corrections, or corrections_and_logical to also wire the "
-               "graph's logical output, which get_logical_measurements() "
-               "reads");
-  wire_logical = output == "corrections_and_logical";
-  if (wire_logical && !context.has_readout())
-    throw std::invalid_argument(
-        what + " has output: corrections_and_logical, but no phase of its "
-               "template has m2o_sparse to read the logical value from");
-  if (wire_logical && has_logical)
-    throw std::invalid_argument(
-        what + " has output: corrections_and_logical, but the graph names "
-               "its own output 'logical'");
-  if (wire_logical && !feeds_output)
-    throw std::invalid_argument(
-        what + " has output: corrections_and_logical, but no edge takes its "
-               "corrections to the graph's output");
+  const auto outer = move_pattern_edges(what, id, ingest, sum, edges);
+  const bool wire_logical =
+      pattern_wires_logical(what, cfg.node_params, context, outer);
 
-  if (wire_logical) {
-    readout_cfg.id = readout;
-    readout_cfg.kind = "logical_readout";
-    readout_cfg.dem = cfg.dem;
-    logical_cfg.id = logical;
-    logical_cfg.kind = "xor";
-    logical_cfg.node_params.insert("num_inputs", std::size_t{2});
-  }
   ingest_cfg.id = ingest;
   ingest_cfg.kind = "ingest";
-  ingest_cfg.dem = std::move(cfg.dem);
+  ingest_cfg.dem = cfg.dem;
   ingest_cfg.windows = {{"A", request_a, ""}, {"B", request_b, ""}};
   for (auto *layer : {&a_cfg, &b_cfg}) {
     layer->kind = "decode_window";
@@ -460,14 +308,8 @@ lower_parallel_window(task_graph_node_config cfg,
     edges.push_back({a, "lead", b_first, "receive_2"});
   edges.push_back({a, "output", sum, "in_0"});
   edges.push_back({b, "output", sum, "in_1"});
-  if (wire_logical) {
-    out.push_back(std::move(readout_cfg));
-    out.push_back(std::move(logical_cfg));
-    edges.push_back({source.first, source.second, readout, "input"});
-    edges.push_back({sum, "output", logical, "in_0"});
-    edges.push_back({readout, "output", logical, "in_1"});
-    edges.push_back({logical, "output", "output", logical_output_name});
-  }
+  if (wire_logical)
+    append_logical_output(id, *cfg.dem, outer, sum, out, edges);
   return {};
 } // end - lower_parallel_window()
 
