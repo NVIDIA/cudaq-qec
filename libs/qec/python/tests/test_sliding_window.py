@@ -122,8 +122,11 @@ def test_sliding_window_boundary_layout(code_name, num_windows):
     assert padded_rounds == num_rounds + 1
     window_size = padded_rounds - num_windows + 1
 
+    # Both decoders get the error rates: the LUT breaks syndrome collisions by
+    # likelihood, so a full decoder without them would resolve differently.
     full_decoder = qec.get_decoder('single_error_lut',
-                                   dem.detector_error_matrix)
+                                   dem.detector_error_matrix,
+                                   error_rate_vec=np.array(dem.error_rates))
     sw = qec.get_decoder("sliding_window",
                          dem.detector_error_matrix,
                          window_size=window_size,
@@ -185,3 +188,41 @@ def test_pymatching_parallel_edges_use_observable_faults():
     assert result.result.shape[0] == 1
     assert result.result.shape[1] > 0
     assert result.converged.tolist() == [True]
+
+
+def test_backs_out_committed_errors_past_next_window_first_round():
+    # Error column 2 touches D1 and D3, two rounds apart. With window_size=3
+    # and step_size=2, window 0 commits it, and its flip of D3 (round 3, past
+    # window 1's first round 2) must be backed out of window 1's syndrome.
+    dem = qec.dem_from_stim_text("error(0.05) D0\n"
+                                 "error(0.05) D0 D1\n"
+                                 "error(0.25) D1 D3 L0\n"
+                                 "error(0.01) D2\n"
+                                 "error(0.01) D2 D3\n"
+                                 "error(0.001) D3\n"
+                                 "error(0.25) D3 D4 L1\n"
+                                 "error(0.25) D4\n")
+    H = np.array(dem.detector_error_matrix)
+    O = np.array(dem.observables_flips_matrix)
+    rates = list(dem.error_rates)
+    syndrome = [0., 1., 0., 1., 0.]
+    inner_params = {"merge_strategy": "smallest_weight"}
+    sw = qec.get_decoder("sliding_window",
+                         H,
+                         O=O,
+                         error_rate_vec=rates,
+                         window_size=3,
+                         step_size=2,
+                         num_syndromes_per_round=1,
+                         straddle_end_round=True,
+                         inner_decoder_name="pymatching",
+                         inner_decoder_params=inner_params)
+    mono = qec.get_decoder("pymatching",
+                           H,
+                           O=O,
+                           error_rate_vec=rates,
+                           **inner_params)
+    sw_errors = (np.array(sw.decode(syndrome).result) > 0.5).astype(int)
+    mono_errors = (np.array(mono.decode(syndrome).result) > 0.5).astype(int)
+    np.testing.assert_array_equal(O @ sw_errors % 2, O @ mono_errors % 2)
+    np.testing.assert_array_equal(O @ sw_errors % 2, [1, 0])

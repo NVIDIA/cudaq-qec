@@ -1102,6 +1102,55 @@ TEST(DecoderPlugins, SingleErrorLutExample_DecodesSingletonColumnSyndromes) {
   ASSERT_TRUE(rz.converged);
 }
 
+TEST(DecoderPlugins, MultiErrorLutPrefersLikelierErrorOnSharedSyndrome) {
+  // Column 0 alone and columns 1 and 2 together both give syndrome 11.
+  // The pair is far likelier (0.2 * 0.2 vs 1e-5), so it must win even though
+  // it has higher weight.
+  auto dem = cudaq::qec::dem_from_stim_text("error(0.00001) D0 D1 L0\n"
+                                            "error(0.2) D0\n"
+                                            "error(0.2) D1\n",
+                                            false);
+  cudaqx::heterogeneous_map opt_results;
+  opt_results.insert("error_probability", true);
+  cudaqx::heterogeneous_map params;
+  params.insert("lut_error_depth", 2);
+  params.insert("opt_results", opt_results);
+  cudaq::qec::decoder_init init(
+      cudaq::qec::sparse_binary_matrix(dem.detector_error_matrix),
+      cudaq::qec::sparse_binary_matrix(dem.observables_flips_matrix),
+      dem.error_rates);
+  auto decoder =
+      cudaq::qec::decoder::get("multi_error_lut", std::move(init), params);
+  auto result = decoder->decode(std::vector<cudaq::qec::float_t>{1.0, 1.0});
+  ASSERT_EQ(result.result.size(), 3);
+  EXPECT_EQ(result.result[0], 0.0);
+  EXPECT_EQ(result.result[1], 1.0);
+  EXPECT_EQ(result.result[2], 1.0);
+  ASSERT_TRUE(result.opt_results.has_value());
+  EXPECT_DOUBLE_EQ(result.opt_results->get<double>("error_probability"),
+                   0.2 * 0.2);
+
+  // Entries are ranked by the exact likelihood ratio, the product of
+  // p / (1 - p), not by the product of rates. The two orders agree for
+  // realistic rates; these exaggerated ones only pin which one is used: a
+  // lone 0.3 error (odds 0.43) loses to a pair of 0.5 errors (odds 1),
+  // though 0.3 > 0.25.
+  auto dem2 = cudaq::qec::dem_from_stim_text("error(0.3) D0 D1\n"
+                                             "error(0.5) D0\n"
+                                             "error(0.5) D1\n",
+                                             false);
+  cudaqx::heterogeneous_map params2;
+  params2.insert("lut_error_depth", 2);
+  cudaq::qec::decoder_init init2(
+      cudaq::qec::sparse_binary_matrix(dem2.detector_error_matrix),
+      cudaq::qec::sparse_binary_matrix(dem2.observables_flips_matrix),
+      dem2.error_rates);
+  auto decoder2 =
+      cudaq::qec::decoder::get("multi_error_lut", std::move(init2), params2);
+  auto result2 = decoder2->decode(std::vector<cudaq::qec::float_t>{1.0, 1.0});
+  EXPECT_EQ(result2.result, (std::vector<cudaq::qec::float_t>{0.0, 1.0, 1.0}));
+}
+
 TEST(SteaneLutDecoder, checkAPI) {
   using cudaq::qec::float_t;
 

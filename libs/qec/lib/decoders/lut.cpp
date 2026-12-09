@@ -25,6 +25,9 @@ private:
     std::vector<std::size_t> error_list;
     /// Probability of the list of errors in error_list.
     double p;
+    /// Relative likelihood of error_list against no error: the product of
+    /// p_i / (1 - p_i) over its errors. Ranks entries that share a syndrome.
+    double odds;
   };
   std::map<std::string, lut_entry> error_signatures;
 
@@ -147,27 +150,37 @@ public:
         std::vector<std::size_t> error_list;
         error_list.reserve(lut_error_depth);
         double p = 1.0;
+        double odds = 1.0;
         for (std::size_t qErr = 0; qErr < block_size; qErr++) {
           if (bitmask[qErr]) {
             toggleSynForError(err_sig, qErr);
             error_list.push_back(qErr);
             if (qErr < error_rate_vec.size()) {
               p *= error_rate_vec[qErr];
+              odds *= error_rate_vec[qErr] / (1.0 - error_rate_vec[qErr]);
             }
           }
         }
         auto it = error_signatures.find(err_sig);
         if (it != error_signatures.end()) {
-          // Syndrome already found, so we have ambiguous errors. Defer to the
-          // one that was previously added, so don't add it again.
-          CUDA_QEC_INFO(
-              "Ambiguous error signature: err_sig={} for error_list={}",
-              err_sig, error_list);
+          // Syndrome already found, so we have ambiguous errors. Keep the more
+          // likely one. Lower weights are enumerated first, so on a tie, or
+          // with no error rates, the lower-weight entry stays.
+          if (!error_rate_vec.empty() && odds > it->second.odds) {
+            CUDA_QEC_INFO("Ambiguous error signature: err_sig={} replacing "
+                          "p={} with p={} for error_list={}",
+                          err_sig, it->second.p, p, error_list);
+            it->second = lut_entry{std::move(error_list), p, odds};
+          } else {
+            CUDA_QEC_INFO(
+                "Ambiguous error signature: err_sig={} for error_list={}",
+                err_sig, error_list);
+          }
         } else {
           CUDA_QEC_INFO("Adding err_sig={} for error_list={}", err_sig,
                         error_list);
           error_signatures.insert(
-              {std::move(err_sig), lut_entry{std::move(error_list), p}});
+              {std::move(err_sig), lut_entry{std::move(error_list), p, odds}});
         }
       } while (std::prev_permutation(bitmask.begin(), bitmask.end()));
     }
