@@ -237,9 +237,13 @@ struct extended_dem {
 /// @brief Build a one-round extended_dem from CSS matrices and noise.
 ///
 /// Emits one fault column per active fault. The H matrix has:
-///   rows [0, d):  prev_round seam (same rows as next_round for a one-round
-///   chunk) rows [d, 2d): next_round seam rows [2d, ..): interior (empty for
-///   a one-round chunk)
+///   rows [0, d):   prev_round seam (this round's detectors)
+///   rows [d, 2d):  next_round seam (the next round's detectors)
+///   rows [2d, ..): interior (empty for a one-round chunk)
+///
+/// Data faults (X, Z, Y) persist into later rounds, so they appear only in
+/// the prev_round band. Measurement errors flip a single outcome, so they
+/// appear in both bands.
 ///
 /// O holds the observable-flip rows (lz/lx columns). Tags are sequential.
 ///

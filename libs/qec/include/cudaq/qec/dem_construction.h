@@ -25,11 +25,12 @@ namespace cudaq::qec {
 /// Models T independent syndrome measurement rounds. Detectors are syndrome
 /// *differences* between consecutive rounds: detector[r] fires when the
 /// syndrome in round r differs from the syndrome in round r-1 (round 0 is
-/// compared to the zero initial state). A data-qubit fault in round r
-/// therefore spans two adjacent detector bands — round r and round r+1 —
-/// because it changes the syndrome in round r but not in round r-1 or r+1.
-/// Faults in the final round (r = T-1) span only that round's band since
-/// there is no round T.
+/// compared to the zero initial state). A data-qubit fault in round r occurs
+/// before that round's measurement and persists, so it changes the syndrome
+/// in round r and every later round together: it fires only the round-r
+/// detector band. A measurement error on a check in round r flips only that
+/// round's outcome, so it fires the check's detector in rounds r and r+1
+/// (only round r when r = T-1, since there is no round T).
 ///
 /// With num_rounds = 1 (the default), the model reduces to a flat
 /// single-round code-capacity DEM: each fault spans only one detector band.
