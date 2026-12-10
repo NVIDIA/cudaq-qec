@@ -873,6 +873,46 @@ def test_configure_invalid_pymatching_non_graphlike_h_sparse():
     assert ret != 0
 
 
+def make_correlated_pymatching_config(enable_correlations):
+    # Column 4 fires all four detectors and splits into the D0-D1 (column 0)
+    # and D2-D3 (column 3) edges.
+    dc = qec.decoder_config()
+    dc.id = 0
+    dc.type = "pymatching"
+    dc.block_size = 5
+    dc.syndrome_size = 4
+    dc.H_sparse = [0, 1, 4, -1, 0, 2, 4, -1, 3, 4, -1, 3, 4, -1]
+    dc.O_sparse = [1, -1]
+    dc.D_sparse = [0, -1, 1, -1, 2, -1, 3, -1]
+    dc.error_rate_vec = [0.001, 0.3, 0.3, 0.15, 0.1]
+    if enable_correlations is not None:
+        dc.decoder_custom_args = {"enable_correlations": enable_correlations}
+    return dc
+
+
+def test_pymatching_enable_correlations_round_trips_through_yaml():
+    dc = make_correlated_pymatching_config(True)
+    dc.validate_custom_args()
+
+    dc2 = qec.decoder_config.from_yaml_str(dc.to_yaml_str())
+    assert dc2.decoder_custom_args["enable_correlations"] is True
+
+
+@pytest.mark.parametrize("enable_correlations, configures", [(True, True),
+                                                             (False, False),
+                                                             (None, False)])
+def test_configure_pymatching_hyperedge_needs_enable_correlations(
+        enable_correlations, configures):
+    mdc = qec.multi_decoder_config()
+    mdc.decoders = [make_correlated_pymatching_config(enable_correlations)]
+    try:
+        ret = qec.configure_decoders(mdc)
+    finally:
+        qec.finalize_decoders()
+    assert isinstance(ret, int)
+    assert (ret == 0) is configures
+
+
 def test_configure_invalid_decoders():
     decoder_config = qec.decoder_config()
     decoder_config.id = 0
