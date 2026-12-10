@@ -65,11 +65,11 @@ fi
 
 # Install TensorRT.
 if [[ "$cuda_major" == "13" ]]; then
-  ${python} -m pip install "tensorrt-cu13==10.13.*" "cuda_toolkit[cudart]==${cuda_version}.*"
+  ${python} -m pip install "tensorrt-cu13==11.5.*" "cuda_toolkit[cudart]==${cuda_version}.*"
 elif [[ "$cuda_major" == "12" ]]; then
   # If x86_64, then install tensorrt-cu12. If arm64, then do not install tensorrt-cu12.
   if [ "$(uname -m)" == "x86_64" ]; then
-    ${python} -m pip install "tensorrt-cu12==10.13.*" "cuda_toolkit[cudart]==${cuda_version}.*"
+    ${python} -m pip install "tensorrt-cu12==11.5.*" "cuda_toolkit[cudart]==${cuda_version}.*"
   fi
 fi
 

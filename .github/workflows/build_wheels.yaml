@@ -162,8 +162,8 @@ jobs:
           fi
           echo "tensorrt_cuda_version=$tensorrt_cuda_version" >> $GITHUB_OUTPUT
           echo "tensorrt_cuda_major=$tensorrt_cuda_major" >> $GITHUB_OUTPUT
-          tensorrt_major_version="10.13.3"
-          tensorrt_minor_version="9"
+          tensorrt_major_version="11.5.0"
+          tensorrt_minor_version="63"
           tensorrt_version="${tensorrt_major_version}.${tensorrt_minor_version}"
           echo "tensorrt_major_version=$tensorrt_major_version" >> $GITHUB_OUTPUT
           echo "tensorrt_version=$tensorrt_version" >> $GITHUB_OUTPUT
