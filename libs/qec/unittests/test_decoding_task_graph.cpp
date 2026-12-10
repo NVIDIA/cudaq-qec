@@ -16986,6 +16986,11 @@ static void expect_feedback_with_detached_work(bool multi_node) {
       graph->enqueue_syndrome(&records[i], 1, round_type::BULK);
       wait_for_scheduler_records(*probe, "A", i + 1);
     }
+    // The cycle's laps trail ingest. Let them catch up, or the coalesced
+    // record's first lap is fed from outside it and its laps no longer hold
+    // its ingest.
+    if (multi_node)
+      wait_for_scheduler_records(*probe, "M", singles + 1);
     for (std::size_t i = singles + 1; i + 1 < rounds; ++i)
       graph->enqueue_syndrome(&records[i], 1, round_type::BULK);
     first_fire.release();
