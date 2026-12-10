@@ -10,6 +10,7 @@
 #include "../lib/decoding_task/decoding_task_decoding_window.h"
 #include "../lib/decoding_task/decoding_task_node_kind_registry.h"
 #include "../lib/decoding_task/decoding_task_parallel_window_pattern.h"
+#include "../lib/decoding_task/decoding_task_sliding_window_pattern.h"
 #include "../lib/realtime/realtime_decoding.h"
 #include "../lib/realtime/window_request_yaml.h"
 #include "cudaq/qec/decoder.h"
@@ -5215,6 +5216,150 @@ TEST(ParallelWindowPattern, RejectsANegativeCountBuiltInCode) {
         << e.what();
   }
 }
+
+// ---------------------------------------------------------------------------
+// sliding_window_pattern
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// pattern_yaml() with its node a sliding_window_pattern: @p zones, by
+// default commit and buffer zones of 3 rounds, then @p lines, each indented
+// as a node's key. A forward hand-off keeps one copy of its layer, so
+// max_in_flight goes unless @p copies.
+std::string sliding_pattern_yaml(const std::string &lines, bool copies,
+                                 const std::string &zones =
+                                     "          commit_rounds: 3\n"
+                                     "          buffer_rounds: 3\n") {
+  auto yaml = pattern_yaml_with("          type: parallel_window\n"
+                                "          commit_rounds: 3\n"
+                                "          buffer_rounds: 3\n"
+                                "          gap_rounds: 9\n",
+                                "          type: sliding_window_pattern\n" +
+                                    zones + lines);
+  const std::string pool = "          max_in_flight: 4\n";
+  if (!copies)
+    yaml.replace(yaml.find(pool), pool.size(), "");
+  return yaml;
+}
+
+// The guard form: no hand-off, four copies, and a stated prior, since the
+// template's faults stay in their round.
+std::string guard_pattern_yaml() {
+  return sliding_pattern_yaml("          handoff: none\n"
+                              "          boundary_prior: 0.01\n",
+                              /*copies=*/true);
+}
+
+// @p yaml with both of a detector's faults flipping the observable, so they
+// are identical and a window may choose either.
+std::string with_twin_faults(std::string yaml) {
+  for (auto at = yaml.find("O_sparse: [0, -1]"); at != std::string::npos;
+       at = yaml.find("O_sparse: [0, -1]", at))
+    yaml.replace(at, 17, "O_sparse: [0, 1, -1]");
+  return yaml;
+}
+
+} // namespace
+
+// Both hand-offs parse with their parameters, and the document round-trips.
+TEST(SlidingWindowPattern, ParsesBothHandoffs) {
+  namespace cfg = cudaq::qec::decoding::config;
+  auto forward = cfg::multi_decoder_config::from_yaml_str(
+      sliding_pattern_yaml("", /*copies=*/false));
+  auto guard = cfg::multi_decoder_config::from_yaml_str(guard_pattern_yaml());
+  const auto &sequential = forward.decoders.at(0).task_graph->nodes.at(0);
+  const auto &independent = guard.decoders.at(0).task_graph->nodes.at(0);
+  EXPECT_EQ(sequential.type, "sliding_window_pattern");
+  EXPECT_EQ(sequential.node_params.map().get<std::size_t>("commit_rounds"), 3u);
+  EXPECT_EQ(sequential.node_params.map().get<std::size_t>("buffer_rounds"), 3u);
+  EXPECT_FALSE(sequential.node_params.map().contains("handoff"));
+  EXPECT_EQ(sequential.max_in_flight, 1u);
+  EXPECT_EQ(independent.node_params.map().get<std::string>("handoff"), "none");
+  EXPECT_EQ(independent.node_params.map().get<double>("boundary_prior"), 0.01);
+  EXPECT_EQ(independent.max_in_flight, 4u);
+  for (auto *parsed : {&forward, &guard}) {
+    const auto emitted = parsed->to_yaml_str(200);
+    EXPECT_EQ(cfg::multi_decoder_config::from_yaml_str(emitted), *parsed)
+        << emitted;
+  }
+} // end - TEST(SlidingWindowPattern, ParsesBothHandoffs)
+
+// Building lowers the pattern into pw.ingest and pw.W and validates them
+// as a hand-written graph: two faults on one detector with different
+// observable effects are ambiguous; with identical twins both hand-offs
+// build and stream. A forward hand-off refuses a second copy of its layer.
+TEST(SlidingWindowPattern, BuildingLowersThePatternAndValidatesIt) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const auto forward = sliding_pattern_yaml("", /*copies=*/false);
+  expect_build_error(cfg::multi_decoder_config::from_yaml_str(forward),
+                     "validate_commitment: pw.W[0]");
+  expect_streams(
+      cfg::multi_decoder_config::from_yaml_str(with_twin_faults(forward)));
+  expect_streams(cfg::multi_decoder_config::from_yaml_str(
+      with_twin_faults(guard_pattern_yaml())));
+  expect_build_error(
+      cfg::multi_decoder_config::from_yaml_str(
+          with_twin_faults(sliding_pattern_yaml("", /*copies=*/true))),
+      "sliding_window_pattern 'pw' has handoff: forward, whose windows decode "
+      "one at a time, so max_in_flight must be 1");
+} // end - TEST(SlidingWindowPattern, BuildingLowersThePatternAndValidatesIt)
+
+// Filling the store from the pattern holds every variant of its layer's
+// window, under either hand-off.
+TEST(SlidingWindowPattern, FillsTheStoreWithItsWindows) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  for (const auto &yaml :
+       {sliding_pattern_yaml("", /*copies=*/false), guard_pattern_yaml()}) {
+    const auto pattern = cfg::multi_decoder_config::from_yaml_str(yaml);
+    const auto store = fill_data_artifact_store(pattern, ".");
+    const auto tmpl = store.find_template(*pattern.decoders.at(0).dem_chunks);
+    const auto request = cudaq::qec::sliding_window_request(
+        pattern.decoders.at(0).task_graph->nodes.at(0).node_params.map(),
+        *tmpl);
+    const auto keys = variant_keys(*tmpl, request);
+    EXPECT_FALSE(keys.empty());
+    for (const auto &key : keys)
+      EXPECT_NE(store.find_window(*tmpl, request, key), nullptr);
+    EXPECT_EQ(records_of(store, "window").size(), keys.size());
+  }
+}
+
+// Each bad pattern parameter is rejected when parsed, with its own message.
+TEST(SlidingWindowPattern, RejectsBadParameters) {
+  const auto forward = [](const std::string &lines) {
+    return sliding_pattern_yaml(lines, /*copies=*/false);
+  };
+  auto everything = forward("");
+  const std::string output = "output: corrections";
+  everything.replace(everything.find(output), output.size(),
+                     "output: everything");
+  expect_parse_error(sliding_pattern_yaml("", /*copies=*/false,
+                                          "          buffer_rounds: 3\n"),
+                     "commit_rounds");
+  expect_parse_error(sliding_pattern_yaml("", /*copies=*/false,
+                                          "          commit_rounds: 3\n"
+                                          "          buffer_rounds: 0\n"),
+                     "sliding_window_pattern: buffer_rounds must be at least "
+                     "1");
+  expect_parse_error(forward("          gap_rounds: 9\n"), "gap_rounds");
+  expect_parse_error(forward("          handoff: sideways\n"),
+                     "sliding_window_pattern: handoff must be forward or "
+                     "none; got 'sideways'");
+  expect_parse_error(forward("          lead_rounds: 2\n"),
+                     "sliding_window_pattern: lead_rounds is for handoff: "
+                     "none");
+  expect_parse_error(forward("          boundary_prior: 0.01\n"),
+                     "sliding_window_pattern: boundary_prior is for handoff: "
+                     "none");
+  expect_parse_error(forward("          input_boundary: truncate\n"),
+                     "sliding_window_pattern: input_boundary is for handoff: "
+                     "none");
+  expect_parse_error(everything,
+                     "sliding_window_pattern: output must be corrections or "
+                     "corrections_and_logical; got 'everything'");
+} // end - TEST(SlidingWindowPattern, RejectsBadParameters)
 
 // Bad pool options are rejected when parsed, and the graph rejects set ones
 // until the pool applies them.
