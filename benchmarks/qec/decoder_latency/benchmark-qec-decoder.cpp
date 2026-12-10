@@ -1956,44 +1956,6 @@ graph_options_for(const options &opts, const sweep_point &point,
   return graph_options;
 }
 
-// A sequential sliding window over the per-round chunks, written out: ingest
-// cuts windows that commit c rounds and buffer b after them, one every c
-// rounds, and window k receives window k - 1's committed flips on its
-// first rounds, so the windows decode one after another. One copy of the
-// decoder serves them; more would sit unused and slow the graph.
-std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
-    const dem_matrices &matrices, const std::string &decoder_type,
-    const cudaqx::heterogeneous_map &params, std::size_t c, std::size_t b,
-    const cudaq::qec::task_graph_options &graph_options) {
-  namespace exp = cudaq::qec::experimental;
-  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
-  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
-  exp::window_request request;
-  request.period = rounds(c);
-  request.commit = exp::round_range{0, rounds(c)};
-  request.buffers = {{rounds(c), rounds(c + b)}};
-  request.input = {exp::port_disposition::closed, std::nullopt};
-  request.output = {exp::port_disposition::open, std::nullopt};
-  request.sends = {{"forward", std::nullopt, {}}};
-  nodes[0].id = "ingest";
-  nodes[0].kind = "ingest";
-  nodes[0].dem = *matrices.window_chunks;
-  nodes[0].windows = {{"W", request, ""}};
-  nodes[1].id = "W";
-  nodes[1].kind = "decode_window";
-  nodes[1].decoder_type = decoder_type;
-  nodes[1].params = params;
-  nodes[1].node_params.insert("num_receives", std::size_t{1});
-  nodes[1].max_in_flight = 1;
-  return cudaq::qec::decoding_task_graph::from_topology(
-      std::move(nodes),
-      {{"measurements", "output", "ingest", "input"},
-       {"ingest", "W", "W", "input"},
-       {"W", "forward", "W", "receive_0", -1},
-       {"W", "output", "output", "input"}},
-      graph_options);
-} // end - make_sliding_graph()
-
 // The parallel_window node's parameters at distance @p d: the layout
 // options, where an unset one takes the app examples' d committed rounds,
 // d buffer rounds or gaps of 3d, then --predecoder, then --pattern_param,
@@ -2052,48 +2014,12 @@ std::string describe_params(const cudaqx::heterogeneous_map &params) {
   return out;
 } // end - describe_params()
 
-// A guard sliding window over the per-round chunks, written out: windows
-// commit c rounds between b buffer rounds on each side, one every c rounds,
-// with an open input at @p prior and no sends, so they decode independently;
-// the first round of each commit zone has no finalizer, so the layer declares
-// unchecked seams.
-std::unique_ptr<cudaq::qec::decoding_task_graph>
-make_guard_graph(const dem_matrices &matrices, const std::string &decoder_type,
-                 const cudaqx::heterogeneous_map &params, std::size_t c,
-                 std::size_t b, double prior, std::size_t max_in_flight,
-                 const cudaq::qec::task_graph_options &graph_options) {
-  namespace exp = cudaq::qec::experimental;
-  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
-  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
-  exp::window_request request;
-  request.period = rounds(c);
-  request.commit = exp::round_range{0, rounds(c)};
-  request.buffers = {{-rounds(b), 0}, {rounds(c), rounds(c + b)}};
-  request.input = {exp::port_disposition::open, prior};
-  request.output = {exp::port_disposition::open, std::nullopt};
-  request.soundness = exp::soundness_class::unchecked_seams;
-  nodes[0].id = "ingest";
-  nodes[0].kind = "ingest";
-  nodes[0].dem = *matrices.window_chunks;
-  nodes[0].windows = {{"W", request, ""}};
-  nodes[1].id = "W";
-  nodes[1].kind = "decode_window";
-  nodes[1].decoder_type = decoder_type;
-  nodes[1].params = params;
-  nodes[1].max_in_flight = max_in_flight;
-  return cudaq::qec::decoding_task_graph::from_topology(
-      std::move(nodes),
-      {{"measurements", "output", "ingest", "input"},
-       {"ingest", "W", "W", "input"},
-       {"W", "output", "output", "input"}},
-      graph_options);
-} // end - make_guard_graph()
-
-// One parallel_window node over the per-round chunks, or the sliding window
-// a sliding-window or guard-window row names, decoding each window with the
-// point's decoder and reporting observable corrections. An unset layout
-// takes the app examples' d committed rounds, d buffer rounds, and gaps of
-// 3d; --pattern_param applies to the parallel_window node only.
+// One pattern node over the per-round chunks, decoding each window with the
+// point's decoder and reporting observable corrections: parallel_window, or
+// for a sliding-window or guard-window row the sliding_window_pattern with a
+// forward hand-off or none. An unset layout takes the app examples' d
+// committed rounds, d buffer rounds, and gaps of 3d; --predecoder and
+// --pattern_param apply to the parallel_window node only.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
@@ -2120,23 +2046,29 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
     node.params.insert("merge_strategy", std::string("independent"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
   node.max_in_flight = is_async(point.execution) ? opts.max_in_flight : 1;
-  if (is_sliding(point.execution))
-    return make_sliding_graph(matrices, node.decoder_type, node.params,
-                              or_default(opts.commit_rounds, d),
-                              or_default(opts.buffer_rounds, d), graph_options);
-  // The open input's prior: the model's largest, as the pattern's default
-  // takes the largest among the faults crossing a seam.
-  if (is_guard(point.execution)) {
+  if (is_sliding(point.execution) || is_guard(point.execution)) {
+    node.kind = "sliding_window_pattern";
+    node.node_params = cudaqx::heterogeneous_map{
+        {"commit_rounds", or_default(opts.commit_rounds, d)},
+        {"buffer_rounds", or_default(opts.buffer_rounds, d)},
+        {"output", std::string("corrections")}};
+  } else {
+    node.node_params = parallel_window_params(opts, d);
+  }
+  if (is_sliding(point.execution)) {
+    // Sequential windows decode one after another, so the pattern takes one
+    // copy of its layer.
+    node.max_in_flight = 1;
+  } else if (is_guard(point.execution)) {
+    // The open input's prior: the model's largest.
     if (matrices.priors.empty())
       throw std::runtime_error(
           "guard-window execution needs a model with at least one fault");
-    return make_guard_graph(
-        matrices, node.decoder_type, node.params,
-        or_default(opts.commit_rounds, d), or_default(opts.buffer_rounds, d),
-        *std::max_element(matrices.priors.begin(), matrices.priors.end()),
-        node.max_in_flight, graph_options);
+    node.node_params.insert("handoff", std::string("none"));
+    node.node_params.insert(
+        "boundary_prior",
+        *std::max_element(matrices.priors.begin(), matrices.priors.end()));
   }
-  node.node_params = parallel_window_params(opts, d);
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},

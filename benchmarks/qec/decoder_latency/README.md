@@ -190,7 +190,7 @@ A window decodes to error mechanisms, so pymatching in a window needs a merge st
 
 ## Sliding-window rows
 
-`sliding-window` and `sliding-window-async` decode each shot through a sequential sliding window over the same per-round chunks, written out as an `ingest` node and one `decode_window` node: each window commits `--commit_rounds` rounds (default: the distance), buffers `--buffer_rounds` after them (default: the distance), and receives the previous window's committed flips on its first rounds. The windows therefore decode one after another: to keep up, each must finish within `--commit_rounds` round intervals, which `--round_interval_us` paces. `--gap_rounds` and `--max_in_flight` do not apply: the window decoder has one copy, since a second could never run. Compare them with the parallel-window rows at the same layout:
+`sliding-window` and `sliding-window-async` decode each shot through a sequential sliding window over the same per-round chunks, a `sliding_window_pattern` node with its default `handoff: forward`: each window commits `--commit_rounds` rounds (default: the distance), buffers `--buffer_rounds` after them (default: the distance), and receives the previous window's committed flips on its first rounds. The windows therefore decode one after another: to keep up, each must finish within `--commit_rounds` round intervals, which `--round_interval_us` paces. `--gap_rounds` and `--max_in_flight` do not apply: the window decoder has one copy, since a second could never run. Compare them with the parallel-window rows at the same layout:
 
 ```bash
 ./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
@@ -201,7 +201,7 @@ A window decodes to error mechanisms, so pymatching in a window needs a merge st
   --shots 1000 --csv
 ```
 
-`guard-window` and `guard-window-async` decode through a guard sliding window, also written out as `ingest` and one `decode_window` node: each window commits `--commit_rounds` rounds between `--buffer_rounds` on each side, with an open input at the model's largest prior and nothing passed between windows, so up to `--max_in_flight` windows decode at once. The first round of each commit zone has no finalizing window, so the layer declares `soundness_class: unchecked_seams`. Compare the layouts' logical error rates against the monolithic `decoder` row:
+`guard-window` and `guard-window-async` decode through a guard sliding window, a `sliding_window_pattern` node with `handoff: none`: each window commits `--commit_rounds` rounds between `--buffer_rounds` on each side, with an open input at the model's largest prior and nothing passed between windows, so up to `--max_in_flight` windows decode at once. The first round of each commit zone has no finalizing window, so the layer declares `soundness_class: unchecked_seams`. Compare the layouts' logical error rates against the monolithic `decoder` row:
 
 ```bash
 ./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
