@@ -21078,4 +21078,55 @@ TEST(DecodingTaskGraph, GuardedWindowsLeaveOtherDecodersAsTheyWere) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// One-round models
+// ---------------------------------------------------------------------------
+
+// The node kinds and from_spec() take a model of one round, a phase with no
+// connection, and decode its four shots, 10, 11, 01 and 00, alike: only the
+// first, a flip of data qubit 0, flips the observable. The parallel_window
+// pattern, whose windows open on the round before, needs a stated prior,
+// since no fault crosses into a round.
+TEST(DecodingTaskGraph, NodeKindsDecodeAOneRoundModel) {
+  const auto spec = one_round_spec();
+  const std::vector<std::uint8_t> want{1, 0, 0, 0};
+  // The flip @p graph decodes each of the four shots to.
+  const auto decode = [](decoding_task_graph &graph) {
+    std::vector<std::uint8_t> flips;
+    for (const std::vector<std::uint8_t> shot :
+         {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+      measurement_results m;
+      m.bits = shot;
+      flips.push_back(graph.run(m).bits.at(0));
+    }
+    return flips;
+  };
+  // A graph of one node of @p kind over the model.
+  const auto node_graph = [&](const std::string &kind,
+                              cudaqx::heterogeneous_map params = {}) {
+    std::vector<task_graph_node_config> nodes(1);
+    nodes[0].id = "n";
+    nodes[0].kind = kind;
+    nodes[0].dem = spec;
+    nodes[0].decoder_type = "single_error_lut";
+    nodes[0].node_params = std::move(params);
+    return decoding_task_graph::from_topology(
+        std::move(nodes), {{"measurements", "output", "n", "input"},
+                           {"n", "output", "output", "input"}});
+  };
+  for (const char *kind : {"single_window", "sliding_window", "streaming"}) {
+    SCOPED_TRACE(kind);
+    EXPECT_EQ(decode(*node_graph(kind)), want);
+  }
+  EXPECT_EQ(
+      decode(*decoding_task_graph::from_spec(spec, "single_error_lut", {})),
+      want);
+  expect_lowering_error(
+      [&] {
+        node_graph("parallel_window", {{"commit_rounds", std::size_t{1}},
+                                       {"buffer_rounds", std::size_t{1}}});
+      },
+      "parallel_window: no fault crosses into the next round");
+} // end - TEST(DecodingTaskGraph, NodeKindsDecodeAOneRoundModel)
+
 } // namespace cudaq::qec

@@ -253,6 +253,8 @@ void bindExtendedDem(nb::module_ &mod) {
       "present;\n"
       "for streaming leave it as None and process bulk chunks as they "
       "arrive.\n\n"
+      "One phase with no connections is a model of one round: the phase is\n"
+      "the whole shot, and num_rounds is None or 1.\n\n"
       "The connections may instead form a phase graph, with branches and\n"
       "cycles. validate() accepts one, but the consumers that place phases\n"
       "by round refuse it until round tags are supported; see\n"

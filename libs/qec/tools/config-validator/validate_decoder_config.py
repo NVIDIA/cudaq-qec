@@ -529,16 +529,14 @@ def dem_chunks_checks(chunks, who, where):
     message = check_endpoint_mapping(chunks.get("seam"), "seam")
     if message:
         return fail(message)
-    connections = chunks.get("connections")
+    # A model of one round is one phase and lists no connections.
+    connections = chunks.get("connections", [])
     if not isinstance(connections, list):
         return fail(f"{who}: dem_chunks.connections must be a list")
     for index, conn in enumerate(connections):
         message = check_endpoint_mapping(conn, f"connections[{index}]")
         if message:
             return fail(message)
-    if not connections:
-        return fail(f"Invalid dem_chunks for {who}: dem_chunks_spec: "
-                    "connections must not be empty")
 
     phases = chunks.get("phases")
     if not isinstance(phases, list):
@@ -596,6 +594,19 @@ def dem_chunks_checks(chunks, who, where):
             if key in spec and not _is_int_list(spec[key]):
                 return fail(f"{who}: {label}.spec.{key} must be a list of "
                             "integers")
+    if not connections:
+        if len(phases) > 1:
+            return fail(f"Invalid dem_chunks for {who}: dem_chunks_spec: "
+                        "connections must not be empty for a model of more "
+                        "than one phase")
+        num_rounds = LlvmScalars.integer(chunks.get("num_rounds"))
+        if num_rounds is not None and num_rounds != 1:
+            return fail(
+                f"Invalid dem_chunks for {who}: dem_chunks_spec: phase "
+                f"'{phases[0]['name']}' has no connection, so the model is "
+                "one round and num_rounds must be 1 or unset; connect the "
+                "phase to itself to repeat it")
+        return problems
     # Every connection endpoint must name a phase that has a spec.
     names = {phase["name"] for phase in phases}
     for conn in connections:
@@ -783,7 +794,8 @@ def server_checks_for_decoder(decoder, where):
         structural = dem_chunks_checks(chunks, who, where)
         if structural:
             return structural
-        if isinstance(chunks, dict) and "num_rounds" in chunks:
+        if (isinstance(chunks, dict) and "num_rounds" in chunks and
+                chunks.get("connections")):
             num_rounds = LlvmScalars.integer(chunks["num_rounds"])
             if num_rounds is not None and num_rounds < 2:
                 fail(f"dem_chunks.num_rounds must be at least 2 for {who}; "

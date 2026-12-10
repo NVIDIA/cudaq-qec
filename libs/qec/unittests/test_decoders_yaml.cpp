@@ -5216,6 +5216,53 @@ TEST(ParallelWindowPattern, RejectsANegativeCountBuiltInCode) {
   }
 }
 
+// A model of one round, one phase with no connections key, parses,
+// validates and round-trips, and is written back without the key. With
+// connections and one round it is refused, as before; with more than one
+// phase it needs connections.
+TEST(DecoderDemChunksYAMLTest, AOneRoundModelNeedsNoConnections) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string yaml = R"(
+decoders:
+  - id: 0
+    type: single_error_lut
+    dem_chunks:
+      seam: {from: next_round, to: prev_round}
+      phases:
+        - name: shot
+          spec:
+            num_faults: 3
+            seam_specs:
+              - name: prev_round
+                spec: {H_sparse: [0, 1, -1, 1, 2, -1]}
+            D_sparse: [0, -1, 1, -1]
+            num_measurements: 2
+            O_sparse: [0, -1]
+            error_rates: [0.01, 0.02, 0.03]
+)";
+  auto parsed = cfg::multi_decoder_config::from_yaml_str(yaml);
+  ASSERT_TRUE(parsed.decoders.at(0).dem_chunks.has_value());
+  EXPECT_EQ(*parsed.decoders.at(0).dem_chunks, cudaq::qec::one_round_spec());
+  const auto emitted = parsed.to_yaml_str(200);
+  EXPECT_EQ(emitted.find("connections"), std::string::npos) << emitted;
+  EXPECT_EQ(cfg::multi_decoder_config::from_yaml_str(emitted), parsed);
+
+  // The stated round count of one round is 1.
+  auto one = yaml;
+  one.insert(one.find("      phases:"), "      num_rounds: 1\n");
+  EXPECT_NO_THROW(cfg::multi_decoder_config::from_yaml_str(one));
+  auto three = yaml;
+  three.insert(three.find("      phases:"), "      num_rounds: 3\n");
+  expect_parse_error(three, "phase 'shot' has no connection, so the model is "
+                            "one round and num_rounds must be 1 or unset");
+  auto two_phases = yaml;
+  two_phases += R"(        - name: other
+          spec: {num_faults: 1, H_sparse: [0, -1], error_rates: [0.01]}
+)";
+  expect_parse_error(two_phases, "connections must not be empty for a model "
+                                 "of more than one phase");
+} // end - TEST(DecoderDemChunksYAMLTest, AOneRoundModelNeedsNoConnections)
+
 // Bad pool options are rejected when parsed, and the graph rejects set ones
 // until the pool applies them.
 TEST(TaskGraphPoolOptions, AreChecked) {

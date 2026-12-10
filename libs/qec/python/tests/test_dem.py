@@ -1081,6 +1081,27 @@ def test_dem_chunks_spec_validates():
     assert qec.DemChunksSpec().is_empty()
 
 
+def test_dem_chunks_spec_of_one_phase_is_one_round():
+    """One phase with no connection is a model of one round: it validates
+    with num_rounds unset or 1, and its phase sequence is the phase."""
+    spec = qec.DemChunksSpec()
+    spec.phases = [
+        _make_phase_entry("shot", 3, [0, 1, -1, 1, 2, -1], [0, -1],
+                          [0.01, 0.02, 0.03])
+    ]
+    spec.seam = _rep5_spec().seam
+    spec.validate()
+    assert not spec.has_repeating_phase()
+    assert spec.is_linear_chain()
+    assert spec.minimum_rounds() == 1
+    assert spec.phase_sequence() == [qec.SeamId("shot")]
+    spec.num_rounds = 1
+    spec.validate()
+    spec.num_rounds = 2
+    with pytest.raises(Exception, match="num_rounds must be 1 or unset"):
+        spec.validate()
+
+
 def test_dem_chunk_spec_round_trips_through_attributes():
     spec = _rep5_spec()
     assert spec.get_phase(qec.SeamId("init")).num_faults == 9

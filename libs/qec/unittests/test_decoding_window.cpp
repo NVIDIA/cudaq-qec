@@ -10933,4 +10933,84 @@ TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults) {
   EXPECT_GT(monolithic_wrong, 0u) << "no logical error to compare";
 } // end - TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults)
 
+// ---------------------------------------------------------------------------
+// One-round models
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The observable flip a graph over one_round_spec() gives for each of the
+// four shots of its two checks, 10, 11, 01 and 00: data qubit 0, 1, 2 or
+// none flipped, of which only qubit 0 flips the observable.
+const std::vector<std::uint8_t> one_round_flips{1, 0, 0, 0};
+
+// The flips @p graph decodes those four shots to, each streamed a
+// measurement at a time with the last FINAL.
+std::vector<std::uint8_t> stream_one_round_shots(decoding_task_graph &graph) {
+  std::vector<std::uint8_t> flips;
+  for (const std::vector<std::uint8_t> shot :
+       {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+    graph.enqueue_syndrome(&shot[0], 1, round_type::BULK);
+    graph.enqueue_syndrome(&shot[1], 1, round_type::FINAL);
+    flips.push_back(graph.get_obs_corrections()[0]);
+    graph.clear_corrections();
+  }
+  return flips;
+}
+
+// An ingest layer and a decode_window node over one_round_spec() with
+// windows @p request, and W's own forward send when @p forward.
+std::unique_ptr<decoding_task_graph>
+one_round_graph(const window_request &request, bool forward,
+                const task_graph_options &options) {
+  std::vector<task_graph_node_config> nodes(2);
+  std::vector<task_graph_edge> edges{
+      {"measurements", "output", "ingest", "input"},
+      {"ingest", "W", "W", "input"},
+      {"W", "output", "output", "input"}};
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].dem = one_round_spec();
+  nodes[0].windows = {{"W", request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = "single_error_lut";
+  if (forward) {
+    nodes[1].node_params.insert("num_receives", std::size_t{1});
+    edges.push_back({"W", "forward", "W", "receive_0", -1});
+  }
+  return decoding_task_graph::from_topology(std::move(nodes), std::move(edges),
+                                            options);
+} // end - one_round_graph()
+
+} // namespace
+
+// A model of one round, a phase with no connection, decodes as one window
+// that spans the shot and is closed at both ends: synchronously and
+// asynchronously, with the shot's two measurements in separate records.
+TEST(WindowedGraph, AOneRoundModelDecodesAsOneWindow) {
+  window_request whole;
+  task_graph_options async;
+  whole.period = 1;
+  whole.commit = round_range{0, 1};
+  whole.input = {port_disposition::closed, std::nullopt};
+  whole.output = {port_disposition::closed, std::nullopt};
+  async.async_streaming = true;
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    auto graph = one_round_graph(whole, /*forward=*/false, options);
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
+  }
+} // end - TEST(WindowedGraph, AOneRoundModelDecodesAsOneWindow)
+
+// A layout whose windows reach past a one-round model is clipped to it: a
+// sequential window committing one round and reading the next decodes the
+// one round there is.
+TEST(WindowedGraph, ALayoutIsClippedToAOneRoundModel) {
+  auto graph = one_round_graph(sliding(1, 2), /*forward=*/true, {});
+  EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
+}
+
 } // namespace cudaq::qec

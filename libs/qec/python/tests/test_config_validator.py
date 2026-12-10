@@ -547,6 +547,13 @@ _CONNECTIONS = (
     "      connections:\n        - {from: init, to: bulk}\n"
     "        - {from: bulk, to: bulk}\n        - {from: bulk, to: final}\n")
 
+# _CHUNKS as a model of one round: its first phase alone, with no connections
+# and no num_rounds.
+_ONE_ROUND = _CHUNKS.replace(_CONNECTIONS + "      num_rounds: 3\n",
+                             "").replace(
+                                 _CHUNK_PHASES,
+                                 _CHUNK_PHASES.split("        - name: bulk")[0])
+
 # _CHUNKS as a phase graph: bulk may hand over to a mid-circuit readout
 # phase and back any number of times, so it sets no num_rounds.
 _PHASE_GRAPH = _CHUNKS.replace(
@@ -782,6 +789,22 @@ def _round6_cases():
             _PHASE_GRAPH,
         "chunks num_rounds 1":
             _chunks("num_rounds: 3", "num_rounds: 1"),
+        "chunks one round":
+            _ONE_ROUND,
+        "chunks one round num_rounds 1":
+            _ONE_ROUND.replace("      phases:\n",
+                               "      num_rounds: 1\n      phases:\n"),
+        "chunks one round num_rounds 3":
+            _ONE_ROUND.replace("      phases:\n",
+                               "      num_rounds: 3\n      phases:\n"),
+        "chunks one round num_rounds 0":
+            _ONE_ROUND.replace("      phases:\n",
+                               "      num_rounds: 0\n      phases:\n"),
+        "chunks one round empty connections":
+            _ONE_ROUND.replace("      phases:\n",
+                               "      connections: []\n      phases:\n"),
+        "chunks two phases no connections":
+            _chunks(_CONNECTIONS, ""),
         "chunks num_rounds absent":
             _chunks("      num_rounds: 3\n", ""),
         "chunks num_rounds 0":
