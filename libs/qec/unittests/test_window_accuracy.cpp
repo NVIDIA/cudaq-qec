@@ -345,7 +345,164 @@ std::vector<std::uint8_t> graph_flips(decoding_task_graph &graph,
   return flips;
 }
 
+// The sliding_window_pattern over the experiment's chunks: commit @p c
+// rounds and read @p b after them, with hand-off @p handoff. An open input,
+// under `none`, is at @p prior, and its layer has @p copies.
+std::unique_ptr<decoding_task_graph>
+sliding_pattern(const memory_experiment &e, std::size_t c, std::size_t b,
+                const std::string &handoff, double prior = 0.0,
+                std::size_t copies = 1) {
+  std::vector<task_graph_node_config> nodes(1);
+  nodes[0].id = "sw";
+  nodes[0].kind = "sliding_window_pattern";
+  nodes[0].dem = e.chunks;
+  nodes[0].decoder_type = "pymatching";
+  nodes[0].params = pymatching_params();
+  nodes[0].node_params =
+      cudaqx::heterogeneous_map{{"commit_rounds", c},
+                                {"buffer_rounds", b},
+                                {"handoff", handoff},
+                                {"output", std::string("corrections")}};
+  if (handoff == "none")
+    nodes[0].node_params.insert("boundary_prior", prior);
+  nodes[0].max_in_flight = copies;
+  return decoding_task_graph::from_topology(
+      std::move(nodes), {{"measurements", "output", "sw", "input"},
+                         {"sw", "output", "output", "input"}});
+} // end - sliding_pattern()
+
+// The experiment with a zero measurement after each of @p rounds extraction
+// rounds of d^2 - 1 checks, so every phase is d^2 measurements wide, as the
+// sliding_window node kind needs. Detectors, faults and priors are
+// unchanged.
+memory_experiment pad_rounds(const memory_experiment &e, std::size_t distance,
+                             std::size_t rounds) {
+  const std::size_t m = distance * distance - 1;
+  const std::size_t extraction = rounds * m;
+  // Where measurement j goes: a round gains one slot after its checks.
+  const auto shift = [&](std::size_t j) {
+    return j < extraction ? j + j / m : j + rounds;
+  };
+  memory_experiment out;
+  std::vector<std::int64_t> h_sparse;
+  std::vector<std::int64_t> d_sparse;
+  out.H = e.H;
+  out.O = e.O;
+  out.priors = e.priors;
+  out.observables = e.observables;
+  for (const auto &row : e.detector_to_measurements) {
+    std::vector<std::uint32_t> padded;
+    for (const auto j : row)
+      padded.push_back(static_cast<std::uint32_t>(shift(j)));
+    out.detector_to_measurements.push_back(std::move(padded));
+  }
+  for (const auto &shot : e.measurements) {
+    std::vector<std::uint8_t> padded(shot.size() + rounds, 0);
+    for (std::size_t j = 0; j < shot.size(); ++j)
+      padded[shift(j)] = shot[j];
+    out.measurements.push_back(std::move(padded));
+  }
+  for (const auto &row : out.H.to_nested_csr()) {
+    h_sparse.insert(h_sparse.end(), row.begin(), row.end());
+    h_sparse.push_back(-1);
+  }
+  for (const auto &row : out.detector_to_measurements) {
+    d_sparse.insert(d_sparse.end(), row.begin(), row.end());
+    d_sparse.push_back(-1);
+  }
+  out.chunks =
+      dem_chunks_from_rounds(h_sparse, pcm_to_sparse_vec(out.O), out.priors,
+                             d_sparse, rounds, m + 1, m + 1);
+  return out;
+} // end - pad_rounds()
+
+// The sliding_window node kind over padded experiment @p e, any shot
+// length: commit @p c rounds between guards of @p b rounds.
+std::unique_ptr<decoding_task_graph> node_kind(const memory_experiment &e,
+                                               std::size_t c, std::size_t b) {
+  std::vector<task_graph_node_config> nodes(1);
+  nodes[0].id = "sw";
+  nodes[0].kind = "sliding_window";
+  nodes[0].dem = e.chunks;
+  nodes[0].decoder_type = "pymatching";
+  nodes[0].params = pymatching_params();
+  nodes[0].node_params = cudaqx::heterogeneous_map{{"window_size", c + 2 * b},
+                                                   {"step_size", c},
+                                                   {"start_guard", b},
+                                                   {"end_guard", b},
+                                                   {"arbitrary_length", true}};
+  return decoding_task_graph::from_topology(
+      std::move(nodes), {{"measurements", "output", "sw", "input"},
+                         {"sw", "output", "output", "input"}});
+} // end - node_kind()
+
+// The node kind's logical error rate, streaming each shot one round of
+// @p width measurements at a time, as the kind takes them.
+double kind_error_rate(decoding_task_graph &graph, const memory_experiment &e,
+                       std::size_t width) {
+  std::size_t errors = 0;
+  for (std::size_t s = 0; s < e.measurements.size(); ++s) {
+    const auto &shot = e.measurements[s];
+    for (std::size_t at = 0; at < shot.size(); at += width)
+      graph.enqueue_syndrome(shot.data() + at, width,
+                             at + width == shot.size() ? round_type::FINAL
+                                                       : round_type::BULK);
+    errors += graph.get_obs_corrections()[0] != e.observables[s];
+    graph.clear_corrections();
+  }
+  return static_cast<double>(errors) /
+         static_cast<double>(e.measurements.size());
+} // end - kind_error_rate()
+
 } // namespace
+
+// The pattern is the hand-written layouts: `handoff: forward` predicts the
+// sequential window's observable flip on every shot, and `handoff: none`
+// the guard window's, with one copy of its layer or four. So the gate and
+// the decoder comparison below hold for the pattern too.
+TEST(WindowAccuracy, PatternDecodesAsTheHandWrittenLayouts) {
+  constexpr double noise = 0.004; // as the gate below
+  constexpr std::size_t shots = 4000;
+  for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
+    const auto c = static_cast<std::int64_t>(d);
+    SCOPED_TRACE("d " + std::to_string(d));
+    const auto e = sample_memory(d, 6 * d, noise, shots);
+    const double prior = *std::max_element(e.priors.begin(), e.priors.end());
+    EXPECT_EQ(graph_flips(*sliding_pattern(e, d, d, "forward"), e),
+              graph_flips(*sequential_window(e, c, c), e))
+        << "forward";
+    // A continuous window: d rounds in all, stepping one.
+    EXPECT_EQ(graph_flips(*sliding_pattern(e, 1, d - 1, "forward"), e),
+              graph_flips(*sequential_window(e, 1, c - 1), e))
+        << "forward, stepping one round";
+    for (const std::size_t copies : {std::size_t{1}, std::size_t{4}})
+      EXPECT_EQ(
+          graph_flips(*sliding_pattern(e, d, d, "none", prior, copies), e),
+          graph_flips(*guard_window(e, c, c, prior), e))
+          << "none, " << copies << " copies";
+  } // end - for(d)
+} // end - TEST(WindowAccuracy, PatternDecodesAsTheHandWrittenLayouts)
+
+// `handoff: forward` stands for the sliding_window node kind with
+// arbitrary_length, whose guards carry each window's committed corrections
+// into the next. On the same shots, padded to equal round widths for the
+// kind, their logical error rates agree.
+TEST(WindowAccuracy, ForwardHandoffTracksTheNodeKind) {
+  constexpr double noise = 0.004; // as the gate below
+  constexpr std::size_t shots = 4000;
+  // 4 shots in 4000; the hand-written sequential window measures within
+  // one shot of the kind at d = 3 and equal to it at d = 5.
+  constexpr double tolerance = 0.001;
+  for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
+    const std::size_t rounds = 6 * d;
+    SCOPED_TRACE("d " + std::to_string(d));
+    const auto e = sample_memory(d, rounds, noise, shots);
+    const auto padded = pad_rounds(e, d, rounds);
+    EXPECT_NEAR(graph_error_rate(*sliding_pattern(e, d, d, "forward"), e),
+                kind_error_rate(*node_kind(padded, d, d), padded, d * d),
+                tolerance);
+  }
+} // end - TEST(WindowAccuracy, ForwardHandoffTracksTheNodeKind)
 
 // The sliding_window decoder and the sequential layout are the same method:
 // the decoder's default straddle flags are a closed input receiving the

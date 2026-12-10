@@ -9501,6 +9501,55 @@ TEST(WindowedGraph, StreamsASlidingWindowAsTheReference) {
   }
 } // end - TEST(WindowedGraph, StreamsASlidingWindowAsTheReference)
 
+namespace {
+
+// A sliding_window_pattern node P over wide_readout_spec() with @p params
+// and @p max_in_flight copies of its layer, built by from_topology.
+std::unique_ptr<decoding_task_graph>
+sliding_pattern_topology(cudaqx::heterogeneous_map params,
+                         const task_graph_options &options,
+                         std::size_t max_in_flight = 1) {
+  std::vector<task_graph_node_config> nodes(1);
+  params.insert("output", std::string("corrections"));
+  nodes[0].id = "P";
+  nodes[0].kind = "sliding_window_pattern";
+  nodes[0].dem = wide_readout_spec();
+  nodes[0].decoder_type = "single_error_lut";
+  nodes[0].node_params = std::move(params);
+  nodes[0].max_in_flight = max_in_flight;
+  return decoding_task_graph::from_topology(std::move(nodes), pattern_edges(),
+                                            options);
+} // end - sliding_pattern_topology()
+
+} // namespace
+
+// The sliding_window_pattern, lowered and built by from_topology, streams
+// as the reference decodes the hand-written layouts: a forward hand-off as
+// the sequential window, and no hand-off as the guard window, with one copy
+// of its layer or four, in records of a round or of 5 measurements.
+TEST(WindowedGraph, StreamsTheSlidingPatternAsTheReference) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const cudaqx::heterogeneous_map forward{{"commit_rounds", std::size_t{2}},
+                                          {"buffer_rounds", std::size_t{3}}};
+  const cudaqx::heterogeneous_map none{{"commit_rounds", std::size_t{2}},
+                                       {"buffer_rounds", std::size_t{1}},
+                                       {"handoff", std::string("none")},
+                                       {"boundary_prior", 0.01}};
+  for (const std::size_t record : {std::size_t{0}, std::size_t{5}}) {
+    SCOPED_TRACE("record " + std::to_string(record));
+    for (const auto &options : {task_graph_options{}, async}) {
+      SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+      expect_graph_streams(*sliding_pattern_topology(forward, options),
+                           sliding_graph(2, 5), record);
+      expect_graph_streams(*sliding_pattern_topology(none, options),
+                           guard_graph(2, 1, 1), record);
+    }
+    expect_graph_streams(*sliding_pattern_topology(none, async, 4),
+                         guard_graph(2, 1, 1), record);
+  } // end - for(record)
+} // end - TEST(WindowedGraph, StreamsTheSlidingPatternAsTheReference)
+
 // ---------------------------------------------------------------------------
 // Windowed graphs under concurrency, load and failure
 // ---------------------------------------------------------------------------
