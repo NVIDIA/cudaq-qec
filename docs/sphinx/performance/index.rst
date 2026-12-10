@@ -11,6 +11,10 @@ decode latency, logical error rate, and the trade-offs behind decoder tuning kno
 * :ref:`Sweeping Relay BP Stopping Criteria <relay_solutions_user_guide>` -- how recording every
   Relay BP convergence replaces a per-``stop_nconv`` sweep of full decode runs with one
   recording run plus offline post-processing, reproducing every RelayBP-N result exactly.
+* :ref:`Relay BP performance across releases <relay_bp_release_perf_user_guide>` -- how much
+  faster Relay BP decoding became from CUDA-Q QEC 0.8.1 to 0.9.1 on bivariate-bicycle codes,
+  ``decode()`` by **2.1-2.6x** and ``decode_batch()`` by **3.5-5.9x**, and which change in
+  each release produced the gain (measured on a single GB200 and a single Rubin GPU).
 * :ref:`Min-LLR OSD initialization <minllr_osd_user_guide>` -- how
   ``osd_init_method="min_llr"`` lets a 10-iteration BP+OSD decoder beat a 60-iteration
   one by up to **~100x** in logical error rate on joint-XYZ circuit-level DEMs of

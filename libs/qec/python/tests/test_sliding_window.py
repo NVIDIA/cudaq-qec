@@ -89,6 +89,36 @@ def test_sliding_window_1(decoder_name, batched, num_rounds, num_windows):
         assert num_mismatches == 0
 
 
+@pytest.mark.parametrize("decoder_name", ["single_error_lut", "pymatching"])
+def test_soft_syndromes_decode_like_hard_ones(decoder_name):
+    # A syndrome value is P(|1>), so 0.9 must decode like 1 in every window,
+    # not only the first.
+    code = qec.get_code('surface_code', distance=3)
+    noise = cudaq.NoiseModel()
+    noise.add_all_qubit_channel("x", cudaq.Depolarization2(0.001), 1)
+    dem = qec.z_dem_from_memory_circuit(code,
+                                        qec.operation.prep0,
+                                        5,
+                                        noise,
+                                        decompose_errors=True)
+    H = dem.detector_error_matrix
+    sw = qec.get_decoder(
+        "sliding_window",
+        H,
+        window_size=2,
+        step_size=1,
+        num_syndromes_per_round=code.get_num_z_stabilizers(),
+        error_rate_vec=np.array(dem.error_rates),
+        inner_decoder_name=decoder_name,
+        inner_decoder_params={'merge_strategy': 'smallest_weight'})
+
+    # One shot per error mechanism.
+    syndromes = np.ascontiguousarray(H.T, dtype=np.float64)
+    hard = sw.decode_batch(syndromes).result
+    soft = sw.decode_batch(0.9 * syndromes).result
+    np.testing.assert_array_equal(hard, soft)
+
+
 @pytest.mark.parametrize("code_name", ['steane', 'repetition', 'surface_code'])
 @pytest.mark.parametrize("num_windows", [1, 2, 3])
 def test_sliding_window_boundary_layout(code_name, num_windows):
