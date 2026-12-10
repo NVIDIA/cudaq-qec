@@ -292,13 +292,13 @@ void idle_search_gate::end_search() noexcept {
   held_.store(false, std::memory_order_release);
 }
 
-// Sticky until cleared, so a worker that starts waiting after a session ends
-// still returns at once.
+// Sticky until cleared, so a worker that starts waiting after a stop, or
+// after its pool is released, still returns at once.
 void idle_search_gate::interrupt() noexcept {
   interrupted_.store(true, std::memory_order_release);
 }
 
-// Called before a new session's workers start.
+// Called when a stop is cleared, and before workers take the pool.
 void idle_search_gate::clear_interrupt() noexcept {
   interrupted_.store(false, std::memory_order_release);
 }

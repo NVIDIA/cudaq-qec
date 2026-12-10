@@ -266,6 +266,9 @@ In streaming mode:
 - CSV output also reports the FINAL enqueue and correction-readout portions
   separately. Their sum is the end-to-end tail sample.
 - Pacing waits are excluded from decoder-work and tail-latency samples.
+- The `reset_decoder()` call before each shot is timed on its own and is in
+  neither sample. For an asynchronous graph it includes the wait for the
+  previous shot's session to release the graph.
 
 For task-graph executions, the final detector round is submitted as `FINAL`.
 Consequently, `task-graph-async` tail latency includes waiting for all queued
@@ -331,7 +334,8 @@ The human-readable report includes decoder, distance, rounds, instances,
 shots, noise, latency percentiles, detector rounds per second, and logical
 error rate. Streaming output has a separate table for final-round tail
 latency, followed by a decomposition table showing FINAL-enqueue and
-correction-readout p50/p99 values. Completed tables are printed after the
+correction-readout p50/p99 values and the reset's p50, p99 and maximum.
+Completed tables are printed after the
 requested point list finishes.
 While the sweep runs, progress for each point is printed immediately to
 standard error, including its ordinal, configuration, and elapsed wall time.
@@ -346,7 +350,8 @@ async_spin_pause_iters,async_workers,id,decoder,d,rounds,det_rounds,instances,
 shots,total_shots,noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,
 tail_p99,tail_max,final_enqueue_min,final_enqueue_p50,final_enqueue_p99,
 final_enqueue_max,correction_readout_min,correction_readout_p50,
-correction_readout_p99,correction_readout_max,rounds_s,ler
+correction_readout_p99,correction_readout_max,rounds_s,ler,reset_p50,reset_p99,
+reset_max
 ```
 
 `async_queue_capacity` is the queue the row's graph used, as it sized it when
