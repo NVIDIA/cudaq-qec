@@ -218,6 +218,9 @@ these terms:
      - ``commit_rounds``
    * - ``end_guard``
      - ``buffer_rounds``
+   * - ``guard_rounds``
+     - ``buffer_rounds``; a guard window's ``lead_rounds`` defaults to the
+       same.
    * - ``start_guard``
      - None with ``handoff: forward``: a window starts at the rounds it
        corrects. ``lead_rounds`` with ``handoff: none``.

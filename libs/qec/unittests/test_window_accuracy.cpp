@@ -504,11 +504,11 @@ TEST(WindowAccuracy, ForwardHandoffTracksTheNodeKind) {
   }
 } // end - TEST(WindowAccuracy, ForwardHandoffTracksTheNodeKind)
 
-// The sliding_window decoder and the sequential layout are the same method:
-// the decoder's default straddle flags are a closed input receiving the
-// previous window's forward corrections and an open output. Both predict
-// the same observable flip on every shot, for a window of d rounds stepping
-// one and of 2d rounds stepping d.
+// The sliding_window decoder and the pattern's forward hand-off are the
+// same method: the decoder's default straddle flags are a closed input
+// receiving the previous window's forward corrections and an open output.
+// Both predict the same observable flip on every shot, for a window of d
+// rounds stepping one and of 2d rounds stepping d.
 TEST(WindowAccuracy, SequentialLayoutDecodesAsTheSlidingWindowDecoder) {
   constexpr double noise = 0.004; // as the gate above
   constexpr std::size_t shots = 4000;
@@ -526,19 +526,40 @@ TEST(WindowAccuracy, SequentialLayoutDecodesAsTheSlidingWindowDecoder) {
                    std::to_string(rounds) + " rounds");
       const auto e = sample_memory(d, rounds, noise, shots);
       const auto from_decoder = decoder_flips(e, d, c, b);
-      const auto from_layout =
-          graph_flips(*sequential_window(e, static_cast<std::int64_t>(c),
-                                         static_cast<std::int64_t>(b)),
-                      e);
+      const auto from_pattern =
+          graph_flips(*sliding_pattern(e, c, b, "forward"), e);
       for (std::size_t s = 0; s < shots; ++s)
-        differ += from_decoder[s] != from_layout[s];
+        differ += from_decoder[s] != from_pattern[s];
       EXPECT_EQ(differ, 0u) << "shots the two decode differently";
     } // end - for(c)
   } // end - for(d)
 } // end - TEST(SequentialLayoutDecodesAsTheSlidingWindowDecoder)
 
-// Each layout, with buffers of d rounds, decodes circuit-level memory shots
-// of six window periods within a tolerance of monolithic matching. Windows
+// One graph decodes shots of any length. A forward hand-off with a window of
+// d rounds in all, stepping one, is built once, from the chunks of the
+// first length sampled with their round count dropped. It decodes shots of
+// several lengths as the sliding_window decoder built for each length does.
+TEST(WindowAccuracy, ADRoundWindowDecodesShotsOfAnyLength) {
+  constexpr double noise = 0.004; // as the gate below
+  constexpr std::size_t shots = 1000;
+  for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
+    std::unique_ptr<decoding_task_graph> graph;
+    for (const std::size_t rounds : {2 * d, 2 * d + 1, 4 * d + 3}) {
+      SCOPED_TRACE("d " + std::to_string(d) + ", " + std::to_string(rounds) +
+                   " rounds");
+      auto e = sample_memory(d, rounds, noise, shots);
+      // The chunker records the shot's rounds; the template needs none.
+      e.chunks.num_rounds.reset();
+      if (!graph)
+        graph = sliding_pattern(e, 1, d - 1, "forward");
+      EXPECT_EQ(graph_flips(*graph, e), decoder_flips(e, d, 1, d - 1));
+    }
+  } // end - for(d)
+} // end - TEST(WindowAccuracy, ADRoundWindowDecodesShotsOfAnyLength)
+
+// Each pattern, with buffers of d rounds, decodes circuit-level memory
+// shots of six window periods within a tolerance of monolithic matching:
+// parallel_window, and sliding_window_pattern under both hand-offs. Windows
 // that see too little context miss it: with one-round buffers the guard
 // window's rate at d = 5 is about 0.06 above monolithic.
 TEST(WindowAccuracy, CircuitLevelLayoutsMatchMonolithicMatching) {
@@ -549,7 +570,6 @@ TEST(WindowAccuracy, CircuitLevelLayoutsMatchMonolithicMatching) {
   constexpr double tolerance = 0.003;
   for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
     const std::size_t rounds = 6 * d;
-    const auto c = static_cast<std::int64_t>(d);
     SCOPED_TRACE("d " + std::to_string(d) + ", " + std::to_string(rounds) +
                  " rounds");
     const auto e = sample_memory(d, rounds, noise, shots);
@@ -561,11 +581,12 @@ TEST(WindowAccuracy, CircuitLevelLayoutsMatchMonolithicMatching) {
     EXPECT_NEAR(graph_error_rate(*parallel_window(e, d), e), monolithic,
                 tolerance)
         << "parallel window";
-    EXPECT_NEAR(graph_error_rate(*sequential_window(e, c, c), e), monolithic,
-                tolerance)
-        << "sequential window";
-    EXPECT_NEAR(graph_error_rate(*guard_window(e, c, c, guard_prior), e),
+    EXPECT_NEAR(graph_error_rate(*sliding_pattern(e, d, d, "forward"), e),
                 monolithic, tolerance)
+        << "sequential window";
+    EXPECT_NEAR(
+        graph_error_rate(*sliding_pattern(e, d, d, "none", guard_prior), e),
+        monolithic, tolerance)
         << "guard window";
   } // end - for(d)
 } // end - TEST(WindowAccuracy, CircuitLevelLayoutsMatchMonolithicMatching)
