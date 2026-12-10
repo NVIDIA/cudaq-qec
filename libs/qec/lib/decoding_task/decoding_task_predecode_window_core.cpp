@@ -50,6 +50,16 @@ predecode_window_core::predecode_window_core(
   decoding_ = std::make_unique<claim_flag[]>(variants_.size());
 } // end - predecode_window_core()
 
+// A variant that is not predecoded has no predecoder to ask, nor has an
+// empty window.
+std::optional<int> predecode_window_core::cuda_device_id() const {
+  for (const auto &v : variants_)
+    for (const auto &dec : v.decoders)
+      if (dec && dec->get_cuda_device_id() >= 0)
+        return dec->get_cuda_device_id();
+  return std::nullopt;
+}
+
 // The window and every received row are checked, and a prefix or terminal
 // variant's one predecoder is claimed, before the result is touched, so a
 // fire they reject changes nothing.

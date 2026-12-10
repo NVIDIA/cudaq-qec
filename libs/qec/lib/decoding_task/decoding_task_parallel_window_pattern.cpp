@@ -385,6 +385,12 @@ lower_parallel_window(task_graph_node_config cfg,
       pre->decoder_type = cfg.node_params.get<std::string>("predecoder");
       pre->params = cfg.node_params.get<cudaqx::heterogeneous_map>(
           "predecoder_params", {});
+      // The entry's device arrives among the inner decoder's parameters,
+      // and predecoder_params cannot name one, so the predecoder takes it:
+      // a layer's two nodes share a device.
+      if (cfg.params.contains("cuda_device_id"))
+        pre->params.insert("cuda_device_id",
+                           cfg.params.get<int>("cuda_device_id"));
       pre->max_in_flight = cfg.node_params.get<std::size_t>(
           "predecoder_max_in_flight", cfg.max_in_flight);
       pre->node_params.insert(

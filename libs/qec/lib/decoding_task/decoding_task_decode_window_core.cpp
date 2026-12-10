@@ -345,6 +345,16 @@ decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
 } // end - decode()
 
 // A new shot: no slot holds a fire.
+// A layer with no window in its template has no variant, and an empty
+// window has no decoder.
+std::optional<int> decode_window_core::cuda_device_id() const {
+  for (const auto &v : variants_)
+    for (const auto &dec : v.decoders)
+      if (dec && dec->get_cuda_device_id() >= 0)
+        return dec->get_cuda_device_id();
+  return std::nullopt;
+}
+
 void decode_window_core::reset() {
   for (auto &f : fires_)
     f.fire.fired = false;

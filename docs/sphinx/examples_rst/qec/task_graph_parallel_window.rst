@@ -173,7 +173,8 @@ and are left out here; see `What the pattern builds`_.
      - The decoder that runs first on every window. Like ``inner``, it must
        report the faults it finds.
    * - ``predecoder_params``
-     - The predecoder's own parameters, as a nested mapping.
+     - The predecoder's own parameters, as a nested mapping. The predecoder
+       runs on the entry's ``cuda_device_id``, as the inner decoder does.
    * - ``residual_from``
      - What the predecoder returns. Required with ``predecoder``:
        ``parity_check``, for a decoder that reports faults.

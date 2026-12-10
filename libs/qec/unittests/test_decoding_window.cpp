@@ -64,6 +64,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cuda_runtime.h>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -7185,6 +7186,160 @@ TEST(WindowedGraph, StreamsThePatternWithItsPredecoder) {
     expect_graph_streams(*graph, lowered_graph(spec, plain), 0);
   }
 } // end - TEST(WindowedGraph, StreamsThePatternWithItsPredecoder)
+
+// A decoder that finds no fault, as blind_decoder does, and stands for a GPU
+// decoder: `claimed_device` names a device without selecting it, so that a
+// host with one GPU or none can build graphs whose nodes disagree, and each
+// decode counts itself and whether its thread is on another device than the
+// decoder's.
+class device_probe_decoder final : public decoder {
+public:
+  static inline std::atomic<std::size_t> decodes{0};
+  static inline std::atomic<std::size_t> off_device{0};
+  static inline std::atomic<std::size_t> unpinned{0};
+
+  device_probe_decoder(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(inputs, output) {
+    if (params.contains("claimed_device"))
+      cuda_device_id_ = params.get<int>("claimed_device");
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    decoder_result result;
+    int current = -1;
+
+    ++decodes;
+    if (get_cuda_device_id() < 0)
+      ++unpinned;
+    else if (cudaGetDevice(&current) != cudaSuccess ||
+             current != get_cuda_device_id())
+      ++off_device;
+    result.converged = true;
+    result.result.assign(get_block_size(), 0.0);
+    return result;
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      device_probe_decoder,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<device_probe_decoder>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(device_probe_decoder)
+
+// predecoder_params is checked against the predecoder's schema.
+struct device_probe_decoder_schema_registrar {
+  device_probe_decoder_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"device_probe_decoder", {{"claimed_device", k::int32}}});
+  }
+};
+device_probe_decoder_schema_registrar register_device_probe_decoder_schema;
+
+// The pattern's cuda_device_id, which the graph entry puts among the inner
+// decoder's parameters, reaches the predecoder: predecoder_params cannot
+// name a device of its own.
+TEST(WindowedGraph, PatternHandsItsDeviceToThePredecoder) {
+  auto params = predecoding_pattern_params();
+  std::vector<task_graph_node_config> nodes;
+  auto edges = pattern_edges();
+  auto cfg = pattern_node(wide_readout_spec(), params);
+
+  cfg.params.insert("cuda_device_id", 3);
+  lower_parallel_window(std::move(cfg), nodes, edges);
+  for (const std::size_t i : {std::size_t{1}, std::size_t{3}}) {
+    SCOPED_TRACE(nodes[i].id);
+    ASSERT_EQ(nodes[i].kind, "predecode_window");
+    ASSERT_TRUE(nodes[i].params.contains("cuda_device_id"));
+    EXPECT_EQ(nodes[i].params.get<int>("cuda_device_id"), 3);
+    EXPECT_EQ(nodes[i + 1].params.get<int>("cuda_device_id"), 3);
+  }
+  params.insert("predecoder_params",
+                cudaqx::heterogeneous_map{{"cuda_device_id", 5}});
+  EXPECT_THROW(lower_parallel_window(pattern_node(wide_readout_spec(), params),
+                                     nodes, edges),
+               std::runtime_error);
+}
+
+// A graph's device is the one its window nodes' decoders are on, the
+// predecoders' as well as the inner decoders', and nodes on different
+// devices are refused.
+TEST(WindowedGraph, WindowNodesDecideTheGraphsDevice) {
+  const auto built = [](std::optional<int> inner, std::optional<int> pre) {
+    auto params = predecoding_pattern_params();
+    cudaqx::heterogeneous_map pre_params;
+    std::vector<task_graph_node_config> nodes;
+    params.insert("predecoder", std::string("device_probe_decoder"));
+    if (pre)
+      pre_params.insert("claimed_device", *pre);
+    params.insert("predecoder_params", pre_params);
+    params.insert("predecoder_max_in_flight", std::size_t{1});
+    auto cfg =
+        pattern_node(wide_readout_spec(), params, 1, "device_probe_decoder");
+    if (inner)
+      cfg.params.insert("claimed_device", *inner);
+    nodes.push_back(std::move(cfg));
+    return decoding_task_graph::from_topology(std::move(nodes), pattern_edges(),
+                                              {});
+  };
+
+  EXPECT_EQ(built({}, {})->cuda_device_id(), std::nullopt);
+  EXPECT_EQ(built(1, {})->cuda_device_id(), 1);
+  EXPECT_EQ(built({}, 1)->cuda_device_id(), 1);
+  EXPECT_EQ(built(1, 1)->cuda_device_id(), 1);
+  try {
+    (void)built(0, 1)->cuda_device_id();
+    ADD_FAILURE() << "nodes on devices 0 and 1 were accepted";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("nodes disagree on CUDA device"),
+              std::string::npos)
+        << e.what();
+  }
+} // end - TEST(WindowedGraph, WindowNodesDecideTheGraphsDevice)
+
+// A pattern on the highest visible CUDA device, which is not device 0 on a
+// host with several: the graph reports the device, and every predecode of
+// an asynchronous run, on pool workers, is on it.
+TEST(WindowedGraph, StreamsAPredecodedPatternOnItsDevice) {
+  int count = 0;
+  int previous = 0;
+  task_graph_options async;
+  auto params = predecoding_pattern_params();
+  const cudaqx::heterogeneous_map plain{{"commit_rounds", std::size_t{2}},
+                                        {"buffer_rounds", std::size_t{1}},
+                                        {"gap_rounds", std::size_t{3}}};
+  std::vector<task_graph_node_config> nodes;
+
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1)
+    GTEST_SKIP() << "needs a CUDA device";
+  ASSERT_EQ(cudaGetDevice(&previous), cudaSuccess);
+  async.async_streaming = true;
+  params.insert("predecoder", std::string("device_probe_decoder"));
+  auto cfg = pattern_node(wide_readout_spec(), params, 4);
+  cfg.params.insert("cuda_device_id", count - 1);
+  nodes.push_back(std::move(cfg));
+  device_probe_decoder::decodes = 0;
+  device_probe_decoder::off_device = 0;
+  device_probe_decoder::unpinned = 0;
+  {
+    auto graph = decoding_task_graph::from_topology(std::move(nodes),
+                                                    pattern_edges(), async);
+    EXPECT_EQ(graph->cuda_device_id(), count - 1);
+    expect_graph_streams(*graph, lowered_graph(wide_readout_spec(), plain), 0);
+  }
+  EXPECT_GT(device_probe_decoder::decodes.load(), 0u);
+  EXPECT_EQ(device_probe_decoder::unpinned.load(), 0u);
+  EXPECT_EQ(device_probe_decoder::off_device.load(), 0u);
+  // Building a pinned decoder leaves this thread on its device.
+  EXPECT_EQ(cudaSetDevice(previous), cudaSuccess);
+} // end - TEST(WindowedGraph, StreamsAPredecodedPatternOnItsDevice)
 
 // The pattern's predecoder parameters come together: a predecoder declares
 // residual_from, and the others need a predecoder.

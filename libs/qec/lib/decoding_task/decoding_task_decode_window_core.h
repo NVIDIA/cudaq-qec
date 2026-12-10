@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -220,6 +221,9 @@ public:
   std::size_t num_variants() const { return variants_.size(); }
   /// The slots.
   std::size_t num_slots() const { return fires_.size(); }
+  /// The CUDA device the decoders are pinned to, if any: all are built
+  /// from one set of parameters, so they share it.
+  std::optional<int> cuda_device_id() const;
   /// The most rows send @p s has in any variant.
   std::size_t max_send_rows(std::size_t s) const;
 

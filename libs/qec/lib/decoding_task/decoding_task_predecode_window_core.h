@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -86,6 +87,9 @@ public:
   const window_request &request() const { return request_; }
   /// The slots.
   std::size_t num_slots() const { return covered_.size(); }
+  /// The CUDA device the predecoders are pinned to, if any: all are built
+  /// from one set of parameters, so they share it.
+  std::optional<int> cuda_device_id() const;
   /// The most rows, own and imported, any variant has.
   std::size_t max_rows() const { return max_rows_; }
   /// The most decoder columns any variant has.

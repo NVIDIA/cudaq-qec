@@ -31,7 +31,8 @@ namespace cudaq::qec {
 /// each. Not thread-safe: one thread at a time calls every member of a copy.
 class predecode_window_node final : public task_graph_node,
                                     public streaming_task_graph_node,
-                                    public indexed_join_node {
+                                    public indexed_join_node,
+                                    public decoder_backed_task_graph_node {
 public:
   /// Copy @p slot of a node whose copies share @p core, one slot each.
   /// @param num_receives Receive ports: receive_0 ... receive_{n-1}.
@@ -74,6 +75,19 @@ public:
                           edge_value_type type) const override;
   streaming_task_graph_node *streaming() override { return this; }
   indexed_join_node *indexed_join() override { return this; }
+  decoder_backed_task_graph_node *decoder_backed() override { return this; }
+  const decoder_backed_task_graph_node *decoder_backed() const override {
+    return this;
+  }
+  /// A new shot, as reset_streaming_state() starts it.
+  void reset_decoder() override { reset_streaming_state(); }
+  /// The device the core's decoders are pinned to, which the graph's device
+  /// is resolved from; none when they are not pinned.
+  std::optional<int> cuda_device_id() const override {
+    return core_->cuda_device_id();
+  }
+  /// None: the node has a decoder for each variant and slot, not one.
+  decoder *inner_decoder() const override { return nullptr; }
 
   /// @throws std::logic_error: the node takes windows, not raw
   /// measurements.
