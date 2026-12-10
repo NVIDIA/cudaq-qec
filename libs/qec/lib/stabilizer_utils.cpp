@@ -60,75 +60,37 @@ to_parity_matrix(const std::vector<cudaq::spin_op_term> &stabilizers,
   auto numQubits = stab_strings[0].size();
   auto numStabilizers = stab_strings.size();
   if (type == stabilizer_type::XZ) {
+    // Symplectic [Z | X] form: Y sets the bit in both halves
     cudaqx::tensor<uint8_t> t({numStabilizers, 2 * numQubits});
-    // Start by counting the number of Z spin_ops
-    std::size_t numZRows = 0;
-    for (const auto &op_str : stab_strings)
-      if (op_str.find("Z") != std::string::npos)
-        numZRows++;
-      else
-        break;
-
-    // Need to shift Z bits left
-    for (std::size_t row = 0; row < numZRows; row++) {
-      for (std::size_t i = numQubits; i < 2 * numQubits; i++) {
-        if (stab_strings[row][i - numQubits] == 'Z')
-          t.at({row, i - numQubits}) = 1;
-      }
-    }
-
-    auto numXRows = numStabilizers - numZRows;
-
-    for (std::size_t row = 0; row < numXRows; row++) {
+    for (std::size_t row = 0; row < numStabilizers; row++) {
       for (std::size_t i = 0; i < numQubits; i++) {
-        if (stab_strings[numZRows + row][i] == 'X')
-          t.at({numZRows + row, i + numQubits}) = 1;
+        const char op = stab_strings[row][i];
+        if (op == 'Z' || op == 'Y')
+          t.at({row, i}) = 1;
+        if (op == 'X' || op == 'Y')
+          t.at({row, i + numQubits}) = 1;
       }
     }
 
     return t;
   }
 
-  if (type == stabilizer_type::Z) {
-    // Start by counting the number of Z spin_ops
-    std::size_t numZRows = 0;
-    for (const auto &op_str : stab_strings)
-      if (op_str.find("Z") != std::string::npos)
-        numZRows++;
-      else
-        break;
+  // Keep the rows that have a Z (or X) component, wherever they are sorted
+  const char pauli = type == stabilizer_type::Z ? 'Z' : 'X';
+  const char paulis[] = {pauli, 'Y', '\0'};
+  std::vector<std::size_t> rows;
+  for (std::size_t row = 0; row < numStabilizers; row++)
+    if (stab_strings[row].find_first_of(paulis) != std::string::npos)
+      rows.push_back(row);
 
-    if (numZRows == 0)
-      return cudaqx::tensor<uint8_t>();
-
-    cudaqx::tensor<uint8_t> ret({numZRows, numQubits});
-    for (std::size_t row = 0; row < numZRows; row++) {
-      for (std::size_t i = numQubits; i < 2 * numQubits; i++) {
-        if (stab_strings[row][i - numQubits] == 'Z')
-          ret.at({row, i - numQubits}) = 1;
-      }
-    }
-
-    return ret;
-  }
-
-  // Start by counting the number of Z spin_ops
-  std::size_t numZRows = 0;
-  for (const auto &op_str : stab_strings)
-    if (op_str.find("Z") != std::string::npos)
-      numZRows++;
-    else
-      break;
-
-  auto numXRows = numStabilizers - numZRows;
-
-  if (numXRows == 0)
+  if (rows.empty())
     return cudaqx::tensor<uint8_t>();
 
-  cudaqx::tensor<uint8_t> ret({numXRows, numQubits});
-  for (std::size_t row = 0; row < numXRows; row++) {
+  cudaqx::tensor<uint8_t> ret({rows.size(), numQubits});
+  for (std::size_t row = 0; row < rows.size(); row++) {
     for (std::size_t i = 0; i < numQubits; i++) {
-      if (stab_strings[numZRows + row][i] == 'X')
+      const char op = stab_strings[rows[row]][i];
+      if (op == pauli || op == 'Y')
         ret.at({row, i}) = 1;
     }
   }
