@@ -152,14 +152,14 @@ jobs:
         run: |
           cuda_major=`echo ${{ matrix.cuda_version }} | cut -d . -f1`
           echo "cuda_major=$cuda_major" >> $GITHUB_OUTPUT
-          # Map CUDA 12.6 to 12.9 for TensorRT filename
-          if [ "${{ matrix.cuda_version }}" == "12.6" ]; then
+          # Map the CUDA version to the one in the TensorRT archive filename
+          # (one archive per CUDA major: 12.9 covers 12.x, 13.5 covers 13.x)
+          if [ "$cuda_major" == "12" ]; then
             tensorrt_cuda_version="12.9"
-            tensorrt_cuda_major="12"
           else
-            tensorrt_cuda_version="${{ matrix.cuda_version }}"
-            tensorrt_cuda_major="$cuda_major"
+            tensorrt_cuda_version="13.5"
           fi
+          tensorrt_cuda_major="$cuda_major"
           echo "tensorrt_cuda_version=$tensorrt_cuda_version" >> $GITHUB_OUTPUT
           echo "tensorrt_cuda_major=$tensorrt_cuda_major" >> $GITHUB_OUTPUT
           tensorrt_major_version="11.5.0"
@@ -175,8 +175,10 @@ jobs:
           mkdir -p /trt_download
           pushd /trt_download
           pwd
-          wget https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/${{ steps.config.outputs.tensorrt_major_version }}/tars/TensorRT-${{ steps.config.outputs.tensorrt_version }}.Linux.x86_64-gnu.cuda-${{ steps.config.outputs.tensorrt_cuda_version }}.tar.gz
-          tar -zxvf TensorRT-${{ steps.config.outputs.tensorrt_version }}.Linux.x86_64-gnu.cuda-${{ steps.config.outputs.tensorrt_cuda_version }}.tar.gz
+          command -v zstd >/dev/null || dnf install -y zstd
+          wget https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/${{ steps.config.outputs.tensorrt_major_version }}/tars/TensorRT-Enterprise-${{ steps.config.outputs.tensorrt_version }}-Linux-x86_64-cuda-${{ steps.config.outputs.tensorrt_cuda_version }}-Release-external.tar.zst
+          tar -I zstd -xvf TensorRT-Enterprise-${{ steps.config.outputs.tensorrt_version }}-Linux-x86_64-cuda-${{ steps.config.outputs.tensorrt_cuda_version }}-Release-external.tar.zst
+          ls /trt_download
           pwd
           popd
           find /trt_download/TensorRT-${{ steps.config.outputs.tensorrt_version }} -name "NvInfer.h"
@@ -189,8 +191,10 @@ jobs:
           mkdir -p /trt_download
           pushd /trt_download
           pwd
-          wget https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/${{ steps.config.outputs.tensorrt_major_version }}/tars/TensorRT-${{ steps.config.outputs.tensorrt_version }}.Linux.aarch64-gnu.cuda-13.0.tar.gz
-          tar -zxvf TensorRT-${{ steps.config.outputs.tensorrt_version }}.Linux.aarch64-gnu.cuda-13.0.tar.gz
+          command -v zstd >/dev/null || dnf install -y zstd
+          wget https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/${{ steps.config.outputs.tensorrt_major_version }}/tars/TensorRT-Enterprise-${{ steps.config.outputs.tensorrt_version }}-Linux-aarch64-cuda-13.5-Release-external.tar.zst
+          tar -I zstd -xvf TensorRT-Enterprise-${{ steps.config.outputs.tensorrt_version }}-Linux-aarch64-cuda-13.5-Release-external.tar.zst
+          ls /trt_download
           pwd
           popd
           find /trt_download/TensorRT-${{ steps.config.outputs.tensorrt_version }} -name "NvInfer.h"
