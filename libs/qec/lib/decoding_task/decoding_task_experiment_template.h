@@ -146,4 +146,14 @@ whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
                           const std::vector<double> &error_rates,
                           const std::string &what);
 
+/// whole_shot_spec_from_flat() for a model given as Stim DEM text, which
+/// carries H, O and the priors; @p d_sparse is the measurement map it does
+/// not carry.
+/// @throws std::invalid_argument as whole_shot_spec_from_flat() does, or if
+/// the text does not parse.
+dem_chunks_spec whole_shot_spec_from_stim_dem(
+    const std::string &stim_dem,
+    const std::vector<std::vector<uint32_t>> &d_sparse,
+    const std::string &what);
+
 } // namespace cudaq::qec

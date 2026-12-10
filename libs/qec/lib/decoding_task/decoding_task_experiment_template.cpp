@@ -8,6 +8,7 @@
 // questions in closed form, so no query expands the whole shot.
 
 #include "decoding_task_experiment_template.h"
+#include "sparse_dem_from_stim_text.h"
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -273,5 +274,16 @@ whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
   spec.validate();
   return spec;
 } // end - whole_shot_spec_from_flat()
+
+// Parsed straight to sparse matrices, so no dense H is built.
+dem_chunks_spec whole_shot_spec_from_stim_dem(
+    const std::string &stim_dem,
+    const std::vector<std::vector<uint32_t>> &d_sparse,
+    const std::string &what) {
+  const auto parsed = details::sparse_dem_from_stim_text(stim_dem);
+  return whole_shot_spec_from_flat(
+      d_sparse, parsed.observables_flips_matrix.to_nested_csr(),
+      parsed.detector_error_matrix.to_nested_csr(), parsed.error_rates, what);
+}
 
 } // namespace cudaq::qec

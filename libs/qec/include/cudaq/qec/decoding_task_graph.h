@@ -244,7 +244,9 @@ struct task_graph_node_config {
   ///
   /// An `ingest` node takes them as one phase holding the whole shot, which
   /// one window spans. That needs `h_sparse` and `error_rates`, which the
-  /// window's decoder is built from.
+  /// window's decoder is built from, or `stim_dem` in place of `h_sparse`,
+  /// `o_sparse` and `error_rates`: the text carries all three, and
+  /// `d_sparse` stays the measurement map.
   std::vector<std::vector<uint32_t>> d_sparse, o_sparse, h_sparse;
   /// The prior of each fault column of `h_sparse`, for a kind that builds
   /// decoders from the flat matrices.

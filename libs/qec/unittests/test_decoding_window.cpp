@@ -11160,4 +11160,92 @@ TEST(WindowedGraph, FlatMatricesIntoIngestAreChecked) {
   rejects({{}, {}}, o, h, rates, "d_sparse reads no measurement");
 } // end - TEST(WindowedGraph, FlatMatricesIntoIngestAreChecked)
 
+// ---------------------------------------------------------------------------
+// Stim DEMs into ingest
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// one_round_spec()'s model as Stim DEM text: its three faults, with their
+// priors, detectors and observable.
+const std::string one_round_stim_dem = "error(0.01) D0 L0\n"
+                                       "error(0.02) D0 D1\n"
+                                       "error(0.03) D1\n";
+
+// An ingest node on Stim DEM @p text with measurement map @p d, feeding one
+// decode_window node whose one window spans the shot.
+std::vector<task_graph_node_config>
+stim_ingest_nodes(const std::string &text,
+                  std::vector<std::vector<uint32_t>> d) {
+  auto nodes = flat_ingest_nodes(std::move(d), {}, {}, {});
+  nodes[0].stim_dem = text;
+  return nodes;
+}
+
+} // namespace
+
+// A Stim DEM gives H, O and the priors, and the node's d_sparse the
+// measurement map it does not carry. An ingest node takes the two as one
+// phase holding the whole shot, and decodes as the single_window node kind
+// decodes the same text and map.
+TEST(WindowedGraph, IngestTakesAStimDemAsTheWholeShot) {
+  const std::vector<std::vector<uint32_t>> d{{0}, {1}};
+  std::vector<task_graph_node_config> kind(1);
+  kind[0].id = "sw";
+  kind[0].kind = "single_window";
+  kind[0].stim_dem = one_round_stim_dem;
+  kind[0].d_sparse = d;
+  // The kind builds its inner decoder from the text and projects with its
+  // own O.
+  kind[0].o_sparse = {{0}};
+  kind[0].decoder_type = "single_error_lut";
+  auto by_kind = decoding_task_graph::from_topology(
+      std::move(kind), {{"measurements", "output", "sw", "input"},
+                        {"sw", "output", "output", "input"}});
+  task_graph_options async;
+  async.async_streaming = true;
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    auto by_ingest = decoding_task_graph::from_topology(
+        stim_ingest_nodes(one_round_stim_dem, d), flat_ingest_edges(), options);
+    EXPECT_EQ(stream_one_round_shots(*by_ingest), one_round_flips);
+  }
+  for (const std::vector<std::uint8_t> bits :
+       {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+    measurement_results shot;
+    shot.bits = bits;
+    auto by_ingest = decoding_task_graph::from_topology(
+        stim_ingest_nodes(one_round_stim_dem, d), flat_ingest_edges());
+    EXPECT_EQ(by_ingest->run(shot).bits, by_kind->run(shot).bits);
+  }
+  // The schedule is one window, as for the matrices.
+  EXPECT_EQ(describe_schedule(stim_ingest_nodes(one_round_stim_dem, d),
+                              flat_ingest_edges(), {}, 1)
+                .windows.size(),
+            1u);
+} // end - TEST(WindowedGraph, IngestTakesAStimDemAsTheWholeShot)
+
+// The text is the whole model, so matrices beside it are refused, and the
+// measurement map must have the text's detectors.
+TEST(WindowedGraph, AStimDemIntoIngestIsChecked) {
+  // Expect building @p nodes to fail with @p text.
+  const auto rejects = [](std::vector<task_graph_node_config> nodes,
+                          const std::string &text) {
+    try {
+      decoding_task_graph::from_topology(std::move(nodes), flat_ingest_edges());
+      ADD_FAILURE() << "expected: " << text;
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find(text), std::string::npos)
+          << e.what();
+    }
+  };
+  auto with_h = stim_ingest_nodes(one_round_stim_dem, {{0}, {1}});
+  with_h[0].h_sparse = {{0, 1}, {1, 2}};
+  rejects(std::move(with_h),
+          "node 'ingest' of kind 'ingest' takes its whole model from "
+          "stim_dem, so it cannot also set h_sparse, o_sparse or error_rates");
+  rejects(stim_ingest_nodes(one_round_stim_dem, {{0}}),
+          "d_sparse has 1 detector rows and the model 2");
+} // end - TEST(WindowedGraph, AStimDemIntoIngestIsChecked)
+
 } // namespace cudaq::qec

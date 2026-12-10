@@ -808,6 +808,17 @@ def test_node_config_carries_error_rates_for_flat_matrices():
     assert node.error_rates == [0.01, 0.02, 0.03]
 
 
+def test_node_config_carries_a_stim_dem_with_its_measurement_map():
+    """An ingest node takes its whole model from Stim DEM text, with d_sparse
+    as the measurement map the text does not carry."""
+    node = qec.TaskGraphNodeConfig()
+    node.kind = "ingest"
+    node.stim_dem = "error(0.01) D0 L0\nerror(0.02) D0 D1\nerror(0.03) D1\n"
+    node.d_sparse = [[0], [1]]
+    assert node.stim_dem.startswith("error(0.01)")
+    assert node.d_sparse == [[0], [1]]
+
+
 def test_parallel_window_surface_code_paths_agree():
     """On random surface-code shots, synchronous and asynchronous streaming
     and the one-shot run give the same corrections."""
