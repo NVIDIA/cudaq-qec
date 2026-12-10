@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# A guard sliding window, written node by node: each window commits three
-# rounds between three-round lead and trail buffers, with open ports and no
-# sends, so its windows decode independently and up to four at once. No
-# window finalizes the first round of each commit zone, where one window's
-# trail meets the next one's lead, so the layer declares unchecked seams. The
-# model and syndrome mapping are task_graph_parallel_window.yaml's.
+# Guard sliding-window decoding of a distance-5 repetition-code memory
+# experiment: each window corrects three rounds, reads three on each side,
+# and decodes on its own, up to four at once. Shots may have any number of
+# rounds. The model and syndrome mapping are
+# task_graph_parallel_window.yaml's.
 
 decoders:
   - id: 0
@@ -61,35 +60,20 @@ decoders:
             O_sparse: [0, -1]
             error_rates: [0.02, 0.02, 0.02, 0.02, 0.02]
     task_graph:
-      async_streaming: true
+      async_streaming: true            # decode windows concurrently
       nodes:
-        - id: ingest
-          type: ingest
-          windows:
-            W:
-              period: 3                # the window's step
-              zones: {buffers: [[-3, 0], [3, 6]], commit: [0, 3]}
-              soundness_class: unchecked_seams
-              ports:
-                input: {disposition: open, prior: 0.02}
-                output: {disposition: open}
-        - id: W
-          type: decode_window
-          max_in_flight: 4
+        - id: sw
+          type: sliding_window_pattern
+          handoff: none                # windows decode on their own
+          commit_rounds: 3             # rounds each window corrects
+          buffer_rounds: 3             # rounds it reads on each side
+          output: corrections_and_logical
+          max_in_flight: 4             # windows at once
           inner: {type: pymatching, merge_strategy: smallest_weight}
-        - id: readout                  # the raw logical value
-          type: logical_readout
-        - id: logical                  # corrections applied to it
-          type: xor
       edges:
-        - {from: measurements, to: ingest}
-        - {from: ingest.W, to: W}
-        - {from: measurements, to: readout}
-        - {from: W, to: output.corrections}
-        - {from: W, to: logical.a}
-        - {from: readout, to: logical.b}
-        - {from: logical, to: output.logical}
+        - {from: measurements, to: sw}
+        - {from: sw, to: output}
 
 syndrome_mapping:
   - {id: 0, type: bulk}
-  - {id: 1, type: final}
+  - {id: 1, type: final}               # tag each shot's last round with id 1
