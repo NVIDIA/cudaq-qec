@@ -465,6 +465,27 @@ def _is_int_list(value):
         LlvmScalars.integer(v) is not None for v in value)
 
 
+def _args_rates(args, path="decoder_custom_args"):
+    """Every ``error_rate_vec`` in ``args`` and the parameter sections nested
+    in it, as ``(path, value)`` pairs in document order.
+
+    The parser takes rates from any section a registered schema nests (a
+    subschema or a discriminated parameter, such as ``sliding_window``'s
+    ``inner_decoder_params``) and moves them to the decoder. In arguments
+    that passed the schema every mapping is such a section, since no other
+    parameter kind holds one.
+    """
+    found = []
+    if not isinstance(args, dict):
+        return found
+    for key, value in args.items():
+        if key == "error_rate_vec":
+            found.append((f"{path}.{key}", value))
+        elif isinstance(value, dict):
+            found.extend(_args_rates(value, f"{path}.{key}"))
+    return found
+
+
 def _number_list(value):
     if _is_empty_sequence_scalar(value):
         return []
@@ -718,9 +739,18 @@ def server_checks_for_decoder(decoder, where):
     D = _ints(decoder.get("D_sparse"))
     block_size = LlvmScalars.integer(decoder.get("block_size", "0")) or 0
     syndrome_size = LlvmScalars.integer(decoder.get("syndrome_size", "0")) or 0
-    args = decoder.get("decoder_custom_args")
-    rates = decoder.get("error_rate_vec") or (
-        args.get("error_rate_vec") if isinstance(args, dict) else None) or []
+    args_rates = _args_rates(decoder.get("decoder_custom_args"))
+    if len(args_rates) > 1:
+        return fail("error_rate_vec is supplied more than once in "
+                    f"decoder_custom_args: '{args_rates[0][0]}' and "
+                    f"'{args_rates[1][0]}'. Supply model error rates in "
+                    "exactly one location.")
+    if "error_rate_vec" in decoder and args_rates:
+        return fail("error_rate_vec is supplied both at the decoder "
+                    f"configuration level and at '{args_rates[0][0]}'. "
+                    "Supply model error rates in exactly one location.")
+    rates = decoder.get("error_rate_vec") or (args_rates[0][1]
+                                              if args_rates else None) or []
     if _is_empty_sequence_scalar(rates):
         rates = []
     has_chunks = "dem_chunks" in decoder
@@ -831,6 +861,21 @@ def server_checks(doc):
     return problems
 
 
+def _model_form_problems(doc, error):
+    """The parser's message for a decoder entry that fits no model form.
+
+    The schema's oneOf over the model forms only says that the entry matches
+    none of them. When that is the only schema error, the parser's
+    cross-field checks name the rule the entry breaks, such as a Stim model
+    given both inline and by file. Returns [] for any other error.
+    """
+    path = list(error.absolute_path)
+    if error.validator != "oneOf" or len(path) != 2 or path[0] != "decoders":
+        return []
+    return server_checks_for_decoder(doc["decoders"][path[1]],
+                                     f"decoders/{path[1]}")
+
+
 def validate_document(doc, validator, allow_task_graph=False, known_types=None):
     """Return ``[(where, message), ...]`` for ``doc``; empty when it is valid."""
     if isinstance(doc, dict) and isinstance(doc.get("transport"), EmptyScalar):
@@ -864,6 +909,10 @@ def validate_document(doc, validator, allow_task_graph=False, known_types=None):
         best = jsonschema.exceptions.best_match([err])
         where = "/".join(str(p) for p in best.absolute_path) or "<root>"
         if any(where == p or where.startswith(p + "/") for p in skip_prefixes):
+            continue
+        form = _model_form_problems(doc, err)
+        if form:
+            problems.extend(form)
             continue
         problems.append((where, best.message))
     if not problems:

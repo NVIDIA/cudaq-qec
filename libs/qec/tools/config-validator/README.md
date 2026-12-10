@@ -74,7 +74,9 @@ not zero, `H_sparse` and `D_sparse` rows (counted by `-1` terminators) must
 equal `syndrome_size`, `H_sparse`/`O_sparse` entries must be below
 `block_size`, no `D_sparse` row may be empty, and a form that derives a
 field (`dem_chunks`, `stim_dem`, `stim_dem_path`) rejects that field when it is also
-given. For the `dem_chunks` form the shape of `seam`, `connections` and
+given, an `error_rate_vec` in a nested parameter section included,
+and `error_rate_vec` may be given in one place only.
+For the `dem_chunks` form the shape of `seam`, `connections` and
 `phases` (names, `spec` with `num_faults` and matching `error_rates` in
 [0, 1], every connection naming a phase that has a spec), its connection
 graph (each connection listed once, one start phase, at least one terminal
