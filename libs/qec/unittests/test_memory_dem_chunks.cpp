@@ -365,5 +365,176 @@ TEST(MemoryDemChunks, RejectsNonstationaryBulkAndInvalidRecordCounts) {
                std::overflow_error);
 }
 
+// ---------------------------------------------------------------------------
+// The round split under the memory converter
+// ---------------------------------------------------------------------------
+
+// @p inputs as the sparse model split_rounds() takes, with rounds of
+// @p round_widths measurements.
+details::round_split_model model_of(const decoder_inputs &inputs,
+                                    std::vector<std::size_t> round_widths) {
+  const auto &dem = inputs.dem;
+  details::round_split_model model;
+  model.fault_detectors.resize(dem.num_error_mechanisms());
+  model.fault_observables.assign(dem.num_error_mechanisms(), 0);
+  for (std::size_t fault = 0; fault < dem.num_error_mechanisms(); ++fault) {
+    for (std::size_t detector = 0; detector < dem.num_detectors(); ++detector)
+      if (dem.detector_error_matrix.at({detector, fault}))
+        model.fault_detectors[fault].push_back(detector);
+    for (std::size_t observable = 0; observable < dem.num_observables();
+         ++observable)
+      if (dem.observables_flips_matrix.at({observable, fault}))
+        model.fault_observables[fault] |= std::uint64_t{1} << observable;
+  }
+  model.error_rates = dem.error_rates;
+  model.detector_measurements = inputs.m2d.rows;
+  model.num_observables = dem.num_observables();
+  model.round_widths = std::move(round_widths);
+  return model;
+} // end - model_of()
+
+// A stationary experiment whose rounds have @p widths measurements: one
+// detector per measurement, reading it and the same measurement of the
+// round before where that round has one. Each detector has a fault of its
+// own, which flips observable 0 on a round's first detector, and one shared
+// with the same detector of the next round where that round has one.
+decoder_inputs widths_fixture(const std::vector<std::size_t> &widths) {
+  std::vector<std::size_t> offsets(widths.size() + 1, 0);
+  std::vector<fixture_fault> faults;
+  decoder_inputs result;
+  std::partial_sum(widths.begin(), widths.end(), offsets.begin() + 1);
+  result.m2d.num_measurements = result.m2o.num_measurements = offsets.back();
+  result.m2o.rows.push_back({offsets[widths.size() - 1]});
+  for (std::size_t round = 0; round < widths.size(); ++round)
+    for (std::size_t j = 0; j < widths[round]; ++j) {
+      auto &row = result.m2d.rows.emplace_back();
+      if (round > 0 && j < widths[round - 1])
+        row.push_back(offsets[round - 1] + j);
+      row.push_back(offsets[round] + j);
+      faults.push_back(
+          {{offsets[round] + j},
+           j == 0 ? std::vector<std::size_t>{0} : std::vector<std::size_t>{},
+           0.03});
+      if (round + 1 < widths.size() && j < widths[round + 1])
+        faults.push_back(
+            {{offsets[round] + j, offsets[round + 1] + j}, {}, 0.015});
+    }
+  auto &dem = result.dem;
+  dem.detector_error_matrix =
+      cudaqx::tensor<std::uint8_t>({offsets.back(), faults.size()});
+  dem.observables_flips_matrix =
+      cudaqx::tensor<std::uint8_t>({1, faults.size()});
+  std::fill_n(dem.detector_error_matrix.data(),
+              dem.detector_error_matrix.size(), 0);
+  std::fill_n(dem.observables_flips_matrix.data(),
+              dem.observables_flips_matrix.size(), 0);
+  for (std::size_t column = 0; column < faults.size(); ++column) {
+    for (const auto detector : faults[column].detectors)
+      dem.detector_error_matrix.at({detector, column}) = 1;
+    for (const auto observable : faults[column].observables)
+      dem.observables_flips_matrix.at({observable, column}) = 1;
+    dem.error_rates.push_back(faults[column].probability);
+  }
+  return result;
+} // end - widths_fixture()
+
+// Expect splitting @p model to fail with a message starting with the
+// caller's name and containing @p text.
+void expect_split_error(const details::round_split_model &model,
+                        const std::string &text) {
+  try {
+    details::split_rounds(model, "test model");
+    ADD_FAILURE() << "expected: " << text;
+  } catch (const std::invalid_argument &e) {
+    const std::string message = e.what();
+    EXPECT_EQ(message.rfind("test model: ", 0), 0u) << message;
+    EXPECT_NE(message.find(text), std::string::npos) << message;
+  }
+}
+
+// The memory converter is the round split of its inputs, with every
+// extraction round as wide as the others and the readout round its own
+// width.
+TEST(RoundSplit, SplitsAsTheMemoryConverter) {
+  for (const bool duplicates : {false, true}) {
+    const auto inputs = fixture(representative_rounds, duplicates);
+    std::vector<std::size_t> widths(representative_rounds,
+                                    regular_measurements);
+    widths.push_back(readout_measurements);
+    EXPECT_EQ(details::split_rounds(model_of(inputs, widths), "test model"),
+              split(inputs));
+  }
+}
+
+// Rounds may have any numbers of measurements. A wider first and last round
+// each leave a transient round beside them, since a round's phase depends
+// on its neighbours' widths; the rounds between collapse into the bulk. The
+// spec's measurements_per_round is the bulk's, and the phases of another
+// width state their own. The spec closes into the model it was split from.
+TEST(RoundSplit, SplitsRoundsOfDifferentWidths) {
+  const std::vector<std::size_t> widths{3, 2, 2, 2, 2, 2, 2, 3};
+  const auto inputs = widths_fixture(widths);
+  const auto spec =
+      details::split_rounds(model_of(inputs, widths), "test model");
+  const auto sequence = spec.phase_sequence();
+  const auto span = spec.repeating_rounds();
+  EXPECT_EQ(spec.num_rounds, widths.size());
+  EXPECT_EQ(spec.phases.size(), 5u);
+  EXPECT_EQ(span.prefix, 2u);
+  EXPECT_EQ(span.suffix, 2u);
+  EXPECT_EQ(spec.measurements_per_round, std::optional<std::uint64_t>{2});
+  ASSERT_EQ(sequence.size(), widths.size());
+  for (std::size_t round = 0; round < widths.size(); ++round)
+    EXPECT_EQ(spec.measurements_of(spec.get_phase(sequence[round])),
+              widths[round])
+        << "round " << round;
+  expect_equivalent(spec, inputs);
+
+  // A wider round in the middle of the bulk splits it, leaving no run of
+  // equal rounds around the middle.
+  const std::vector<std::size_t> broken{2, 2, 2, 3, 2, 2, 2};
+  expect_split_error(model_of(widths_fixture(broken), broken),
+                     "found no repeating round");
+} // end - TEST(RoundSplit, SplitsRoundsOfDifferentWidths)
+
+// What does not split by rounds is refused, in the caller's name.
+TEST(RoundSplit, RejectsWhatDoesNotSplit) {
+  const std::vector<std::size_t> widths{2, 2, 2, 2, 2, 2};
+  const auto model = model_of(widths_fixture(widths), widths);
+  auto changed = model;
+  changed.round_widths = {12};
+  expect_split_error(changed, "at least two rounds");
+  changed = model;
+  changed.round_widths[2] = 0;
+  expect_split_error(changed, "every round needs at least one measurement");
+  // The widths hold fewer measurements than the detectors read.
+  changed = model;
+  changed.round_widths.pop_back();
+  expect_split_error(changed, "m2d measurement index is out of range");
+  changed = model;
+  std::swap(changed.detector_measurements[2][0],
+            changed.detector_measurements[2][1]);
+  expect_split_error(changed, "m2d rows must have sorted unique indices");
+  // Detector 4, of round 2, reads round 0.
+  changed = model;
+  changed.detector_measurements[4].front() = 0;
+  expect_split_error(changed, "more than one round before");
+  changed = model;
+  changed.detector_measurements[4].clear();
+  expect_split_error(changed, "a detector reads no measurements");
+  // The first fault, of round 0, also flips a detector of round 2.
+  changed = model;
+  changed.fault_detectors[0].push_back(4);
+  expect_split_error(changed, "spans more than two consecutive detector "
+                              "rounds");
+  changed = model;
+  changed.fault_detectors[0].clear();
+  expect_split_error(changed, "every fault must flip a detector");
+  changed = model;
+  changed.error_rates[0] = 1.5;
+  expect_split_error(changed, "fault probabilities must be finite and in "
+                              "[0,1]");
+} // end - TEST(RoundSplit, RejectsWhatDoesNotSplit)
+
 } // namespace
 } // namespace cudaq::qec

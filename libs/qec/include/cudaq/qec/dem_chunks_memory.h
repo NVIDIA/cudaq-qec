@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace cudaq::qec {
@@ -36,6 +37,52 @@ inline bool memory_dem_probabilities_equivalent(double left, double right) {
   constexpr double relative_tolerance = 1e-9;
   return std::abs(left - right) <= relative_tolerance * std::max(left, right);
 }
+
+/// A memory-like model for split_rounds(), in sparse form. The caller has
+/// checked that the per-fault and per-detector lists have the lengths their
+/// matrices give them.
+struct round_split_model {
+  /// The detectors each fault flips, ascending.
+  std::vector<std::vector<std::size_t>> fault_detectors;
+  /// The observables each fault flips, one bit per observable.
+  std::vector<std::uint64_t> fault_observables;
+  /// Each fault's probability.
+  std::vector<double> error_rates;
+  /// The measurements each detector reads.
+  std::vector<std::vector<std::size_t>> detector_measurements;
+  /// The number of observables, at most 64.
+  std::size_t num_observables = 0;
+  /// The measurements of each round, in stream order.
+  std::vector<std::size_t> round_widths;
+};
+
+/// Split memory-like @p model into one phase per round and collapse the
+/// rounds that repeat into a bulk phase with a self-loop. It is the split
+/// under memory_dem_chunks_from_decoder_inputs(), for a sparse model whose
+/// rounds may each have their own number of measurements.
+///
+/// The model must be a chain of rounds with one repeating section: each
+/// detector belongs to the round of its latest measurement and reads that
+/// round and the one before only, detectors are numbered round by round,
+/// each fault flips a detector and spans at most two consecutive rounds,
+/// and every round has a fault. Faults with the same detectors and
+/// observables are merged, their probabilities combined as independent.
+/// Rounds equal to the middle one, with rates within a relative 1e-9, form
+/// the bulk; at least two are needed. The spec's measurements_per_round is
+/// the middle round's, and a phase of another width states its own.
+///
+/// @param model The model to split.
+/// @param what The caller's name for the model, which starts each message.
+/// @returns The spec, validated, with num_rounds the model's rounds.
+/// @throws std::invalid_argument naming @p what for fewer than two rounds or
+/// an empty one, a measurement map with unsorted, repeated or out-of-range
+/// indices, a probability outside [0, 1], a detector that reads nothing or
+/// further back than one round, detectors not numbered by round, a fault
+/// that flips no detector or spans more than two rounds, a round with no
+/// faults, or no repeating round; std::overflow_error if a fault's rows
+/// exceed the index format.
+dem_chunks_spec split_rounds(const round_split_model &model,
+                             const std::string &what);
 
 } // namespace details
 
