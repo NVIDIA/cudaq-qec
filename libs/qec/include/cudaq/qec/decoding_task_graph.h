@@ -241,7 +241,14 @@ struct task_graph_node_config {
   /// pair. Flat matrices still describe one fixed-T window with no per-round
   /// column layout, so this does not make the flat form a substitute for
   /// `dem` in a windowed topology.
+  ///
+  /// An `ingest` node takes them as one phase holding the whole shot, which
+  /// one window spans. That needs `h_sparse` and `error_rates`, which the
+  /// window's decoder is built from.
   std::vector<std::vector<uint32_t>> d_sparse, o_sparse, h_sparse;
+  /// The prior of each fault column of `h_sparse`, for a kind that builds
+  /// decoders from the flat matrices.
+  std::vector<double> error_rates;
 
   /// Inner decoder plugin name and its constructor parameters. Ignored by a
   /// kind that wraps no decoder.

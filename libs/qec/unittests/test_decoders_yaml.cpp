@@ -5263,6 +5263,88 @@ decoders:
                                  "of more than one phase");
 } // end - TEST(DecoderDemChunksYAMLTest, AOneRoundModelNeedsNoConnections)
 
+// ---------------------------------------------------------------------------
+// Flat matrices into ingest
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A decoder described by flat matrices, the model of one_round_spec(), whose
+// graph is an ingest layer of one window spanning the shot and a
+// decode_window node.
+std::string flat_ingest_yaml() {
+  return R"(
+decoders:
+  - id: 0
+    block_size: 3
+    syndrome_size: 2
+    H_sparse: [0, 1, -1, 1, 2, -1]
+    O_sparse: [0, -1]
+    D_sparse: [0, -1, 1, -1]
+    error_rate_vec: [0.01, 0.02, 0.03]
+    task_graph:
+      nodes:
+        - id: ingest
+          type: ingest
+          windows:
+            W:
+              period: 1
+              zones: {commit: [0, 1]}
+              ports:
+                input: {disposition: closed}
+                output: {disposition: closed}
+        - id: W
+          type: decode_window
+          inner: {type: single_error_lut}
+      edges:
+        - {from: measurements, to: ingest}
+        - {from: ingest.W, to: W}
+        - {from: W, to: output}
+)";
+}
+
+} // namespace
+
+// An ingest node of a decoder described by flat matrices runs on them as a
+// phase holding the whole shot: the graph builds and decodes the model's
+// four shots, and the artifact store holds that template and its window, which
+// it refused.
+TEST(FlatMatricesIntoIngest, BuildAndFillTheStoreFromYaml) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  const auto parsed =
+      cfg::multi_decoder_config::from_yaml_str(flat_ingest_yaml());
+  auto graph = build_task_graph(parsed.decoders.at(0));
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  std::vector<std::uint8_t> flips;
+  for (const std::vector<std::uint8_t> shot :
+       {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+    graph->enqueue_syndrome(shot.data(), shot.size(),
+                            cudaq::qec::round_type::FINAL);
+    flips.push_back(graph->get_obs_corrections()[0]);
+    graph->clear_corrections();
+  }
+  EXPECT_EQ(flips, (std::vector<std::uint8_t>{1, 0, 0, 0}));
+
+  const auto store = fill_data_artifact_store(parsed, ".");
+  EXPECT_NE(store.find_template(cudaq::qec::one_round_spec()), nullptr);
+  EXPECT_EQ(records_of(store, "window").size(), 1u);
+} // end - TEST(FlatMatricesIntoIngest, BuildAndFillTheStoreFromYaml)
+
+// Without priors the windows' decoders cannot be built, and the node says
+// so.
+TEST(FlatMatricesIntoIngest, NeedPriors) {
+  namespace cfg = cudaq::qec::decoding::config;
+  auto yaml = flat_ingest_yaml();
+  const std::string rates = "    error_rate_vec: [0.01, 0.02, 0.03]\n";
+  yaml.replace(yaml.find(rates), rates.size(), "");
+  expect_build_error(cfg::multi_decoder_config::from_yaml_str(yaml),
+                     "takes flat matrices as one phase holding the whole shot, "
+                     "which needs h_sparse and error_rates");
+}
+
 // Bad pool options are rejected when parsed, and the graph rejects set ones
 // until the pool applies them.
 TEST(TaskGraphPoolOptions, AreChecked) {

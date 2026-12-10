@@ -796,6 +796,18 @@ def test_parallel_window_decodes_surface_code_single_faults(distance, x_checks):
                 assert got == [0] * len(logicals), f"check {j} in round {r}"
 
 
+def test_node_config_carries_error_rates_for_flat_matrices():
+    """A node built from flat matrices carries their priors, which an ingest
+    node needs to build its windows' decoders."""
+    node = qec.TaskGraphNodeConfig()
+    node.kind = "ingest"
+    node.d_sparse = [[0], [1]]
+    node.o_sparse = [[0]]
+    node.h_sparse = [[0, 1], [1, 2]]
+    node.error_rates = [0.01, 0.02, 0.03]
+    assert node.error_rates == [0.01, 0.02, 0.03]
+
+
 def test_parallel_window_surface_code_paths_agree():
     """On random surface-code shots, synchronous and asynchronous streaming
     and the one-shot run give the same corrections."""

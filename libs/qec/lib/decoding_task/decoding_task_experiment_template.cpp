@@ -219,4 +219,59 @@ std::size_t experiment_template::measurement_offset(std::size_t r,
   });
 }
 
+// The measurement count is the highest index a detector reads, plus one:
+// sparse rows carry no width of their own.
+dem_chunks_spec
+whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
+                          const std::vector<std::vector<uint32_t>> &o_sparse,
+                          const std::vector<std::vector<uint32_t>> &h_sparse,
+                          const std::vector<double> &error_rates,
+                          const std::string &what) {
+  // Rows as a -1-terminated list, the phases' form.
+  const auto flat = [](const std::vector<std::vector<uint32_t>> &rows) {
+    std::vector<std::int64_t> out;
+    for (const auto &row : rows) {
+      out.insert(out.end(), row.begin(), row.end());
+      out.push_back(-1);
+    }
+    return out;
+  };
+  dem_chunks_spec spec;
+  dem_chunk_spec shot;
+  uint64_t measurements = 0;
+  spec.seam = {seam_name::next_round, seam_name::prev_round};
+  if (h_sparse.empty() || error_rates.empty())
+    throw std::invalid_argument(
+        what +
+        " takes flat matrices as one phase holding the whole shot, which "
+        "needs h_sparse and error_rates to build its window's decoder");
+  if (d_sparse.size() != h_sparse.size())
+    throw std::invalid_argument(
+        what + ": d_sparse has " + std::to_string(d_sparse.size()) +
+        " detector rows and the model " + std::to_string(h_sparse.size()));
+  for (const auto *rows : {&h_sparse, &o_sparse})
+    for (const auto &row : *rows)
+      for (const auto column : row)
+        if (column >= error_rates.size())
+          throw std::invalid_argument(
+              what + ": " + (rows == &h_sparse ? "h_sparse" : "o_sparse") +
+              " names fault column " + std::to_string(column) +
+              ", but error_rates has " + std::to_string(error_rates.size()) +
+              " entries");
+  for (const auto &row : d_sparse)
+    for (const auto measurement : row)
+      measurements = std::max<uint64_t>(measurements, measurement + 1);
+  if (measurements == 0)
+    throw std::invalid_argument(what + ": d_sparse reads no measurement");
+  shot.num_faults = error_rates.size();
+  shot.seam_specs = {{spec.seam.to_seam, {flat(h_sparse), {}}}};
+  shot.O_sparse = flat(o_sparse);
+  shot.error_rates = error_rates;
+  shot.D_sparse = flat(d_sparse);
+  shot.num_measurements = measurements;
+  spec.phases = {{phase_id::from_name("shot"), std::move(shot)}};
+  spec.validate();
+  return spec;
+} // end - whole_shot_spec_from_flat()
+
 } // namespace cudaq::qec

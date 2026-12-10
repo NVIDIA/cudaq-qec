@@ -755,6 +755,25 @@ const bool ensemble_registered = [] {
   return true;
 }();
 
+// Give each node that takes windows, and has flat matrices in place of a
+// template, the one phase holding the whole shot that they describe, before
+// the windows are validated on it. A logical_readout node is left as it is:
+// flat matrices carry no readout map, and it says it has no template.
+void resolve_flat_templates(std::vector<task_graph_node_config> &nodes) {
+  for (auto &cfg : nodes) {
+    const auto *kind = find_task_graph_node_kind(cfg.kind);
+    if (!kind || !kind->takes_windows || cfg.dem || cfg.d_sparse.empty())
+      continue;
+    cfg.dem = whole_shot_spec_from_flat(
+        cfg.d_sparse, cfg.o_sparse, cfg.h_sparse, cfg.error_rates,
+        "from_topology: node '" + cfg.id + "' of kind '" + cfg.kind + "'");
+    cfg.d_sparse.clear();
+    cfg.o_sparse.clear();
+    cfg.h_sparse.clear();
+    cfg.error_rates.clear();
+  }
+} // end - resolve_flat_templates()
+
 /// The windows a windowed topology's nodes read: one template per ingest
 /// node and every variant of every layer, built once for the graph as
 /// validation checks them. Nodes keep shared handles to what they read, so
@@ -960,6 +979,7 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
   window_schedule out;
   out.num_rounds = num_rounds;
   lower_patterns(nodes, edges);
+  resolve_flat_templates(nodes);
   // The layout reads parameters with their defaults filled, as built.
   for (auto &cfg : nodes)
     if (const auto *kind = find_task_graph_node_kind(cfg.kind))
@@ -1052,6 +1072,7 @@ decoding_task_graph::from_topology(std::vector<task_graph_node_config> nodes,
   if (nodes.empty())
     throw std::invalid_argument("from_topology: at least one node is required");
   const auto patterns = lower_patterns(nodes, edges);
+  resolve_flat_templates(nodes);
 
   // Inferred below, once the node exists: the sink edge has to name the node's
   // first output, and only a built node knows what that is called.  A kind

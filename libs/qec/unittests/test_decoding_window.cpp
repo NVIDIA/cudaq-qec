@@ -11013,4 +11013,151 @@ TEST(WindowedGraph, ALayoutIsClippedToAOneRoundModel) {
   EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
 }
 
+// ---------------------------------------------------------------------------
+// Flat matrices into ingest
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The window spanning a whole-shot model: its one phase, closed at both
+// ends.
+window_request whole_shot_window() {
+  window_request whole;
+  whole.period = 1;
+  whole.commit = round_range{0, 1};
+  whole.input = {port_disposition::closed, std::nullopt};
+  whole.output = {port_disposition::closed, std::nullopt};
+  return whole;
+}
+
+// An ingest node on flat matrices @p d, @p o and @p h with priors @p rates,
+// feeding one decode_window node whose one window spans the shot.
+std::vector<task_graph_node_config> flat_ingest_nodes(
+    std::vector<std::vector<uint32_t>> d, std::vector<std::vector<uint32_t>> o,
+    std::vector<std::vector<uint32_t>> h, std::vector<double> rates) {
+  std::vector<task_graph_node_config> nodes(2);
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].d_sparse = std::move(d);
+  nodes[0].o_sparse = std::move(o);
+  nodes[0].h_sparse = std::move(h);
+  nodes[0].error_rates = std::move(rates);
+  nodes[0].windows = {{"W", whole_shot_window(), ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = "single_error_lut";
+  return nodes;
+} // end - flat_ingest_nodes()
+
+// The edges of flat_ingest_nodes().
+std::vector<task_graph_edge> flat_ingest_edges() {
+  return {{"measurements", "output", "ingest", "input"},
+          {"ingest", "W", "W", "input"},
+          {"W", "output", "output", "input"}};
+}
+
+} // namespace
+
+// Flat matrices are one phase holding the whole shot: the D, O, H and
+// priors of one_round_spec() give its one phase back. An ingest node on
+// them decodes one window spanning the shot.
+TEST(WindowedGraph, IngestTakesFlatMatricesAsTheWholeShot) {
+  const std::vector<std::vector<uint32_t>> d{{0}, {1}};
+  const std::vector<std::vector<uint32_t>> o{{0}};
+  const std::vector<std::vector<uint32_t>> h{{0, 1}, {1, 2}};
+  const std::vector<double> rates{0.01, 0.02, 0.03};
+  EXPECT_EQ(whole_shot_spec_from_flat(d, o, h, rates, "test"),
+            one_round_spec());
+  task_graph_options async;
+  async.async_streaming = true;
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    auto graph = decoding_task_graph::from_topology(
+        flat_ingest_nodes(d, o, h, rates), flat_ingest_edges(), options);
+    EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
+  }
+  // Its schedule is one window on that template.
+  const auto schedule = describe_schedule(flat_ingest_nodes(d, o, h, rates),
+                                          flat_ingest_edges(), {}, 1);
+  EXPECT_EQ(schedule.windows.size(), 1u);
+} // end - TEST(WindowedGraph, IngestTakesFlatMatricesAsTheWholeShot)
+
+// The flat matrices of a whole memory experiment, five rounds of the
+// repetition code closed into D, O and H, decode through ingest and one
+// window as the single_window node kind decodes the experiment: every
+// single fault gives the same observable flip.
+TEST(WindowedGraph, FlatMatricesDecodeAsTheSingleWindowKind) {
+  constexpr std::size_t R = 5; // the fixture's rounds
+  auto spec = arbitrary_memory_spec(R);
+  spec.num_rounds = R;
+  const experiment_template tmpl(spec);
+  const auto d = dem_chunks_to_d_sparse(spec);
+  const auto closed = decoder_init::from_dem_chunks_closed(
+      spec, sparse_binary_matrix::from_nested_csr(
+                static_cast<uint32_t>(d.size()),
+                static_cast<uint32_t>(tmpl.measurement_offset(R, R)), d));
+  const auto h = closed.detector_error_matrix().to_nested_csr();
+  const auto columns = closed.detector_error_matrix().to_nested_csc();
+  std::vector<task_graph_node_config> kind(1);
+  kind[0].id = "sw";
+  kind[0].kind = "single_window";
+  kind[0].dem = spec;
+  kind[0].decoder_type = "single_error_lut";
+  auto by_kind = decoding_task_graph::from_topology(
+      std::move(kind), {{"measurements", "output", "sw", "input"},
+                        {"sw", "output", "output", "input"}});
+  auto by_ingest = decoding_task_graph::from_topology(
+      flat_ingest_nodes(d, closed.observable_flips_matrix().to_nested_csr(), h,
+                        closed.error_rates()),
+      flat_ingest_edges());
+  std::size_t flipped = 0;
+  for (std::size_t fault = 0; fault < columns.size(); ++fault) {
+    std::vector<std::uint8_t> detectors(h.size(), 0);
+    measurement_results shot;
+    for (const auto row : columns[fault])
+      detectors[row] = 1;
+    shot.bits = memory_measurements(tmpl, R, detectors);
+    const auto want = by_kind->run(shot).bits;
+    EXPECT_EQ(by_ingest->run(shot).bits, want) << "fault " << fault;
+    flipped += want.at(0);
+  }
+  EXPECT_GT(flipped, 0u) << "no fault flipped the observable";
+} // end - TEST(WindowedGraph, FlatMatricesDecodeAsTheSingleWindowKind)
+
+// Flat matrices need H and priors, which the windows' decoders are built
+// from, and must agree in shape; each mistake is named.
+TEST(WindowedGraph, FlatMatricesIntoIngestAreChecked) {
+  const std::vector<std::vector<uint32_t>> d{{0}, {1}};
+  const std::vector<std::vector<uint32_t>> o{{0}};
+  const std::vector<std::vector<uint32_t>> h{{0, 1}, {1, 2}};
+  const std::vector<double> rates{0.01, 0.02, 0.03};
+  // Expect building the graph on these matrices to fail with @p text.
+  const auto rejects = [&](std::vector<std::vector<uint32_t>> dd,
+                           std::vector<std::vector<uint32_t>> oo,
+                           std::vector<std::vector<uint32_t>> hh,
+                           std::vector<double> rr, const std::string &text) {
+    try {
+      decoding_task_graph::from_topology(
+          flat_ingest_nodes(std::move(dd), std::move(oo), std::move(hh),
+                            std::move(rr)),
+          flat_ingest_edges());
+      ADD_FAILURE() << "expected: " << text;
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find(text), std::string::npos)
+          << e.what();
+    }
+  };
+  rejects(d, o, {}, rates,
+          "node 'ingest' of kind 'ingest' takes flat matrices as one phase "
+          "holding the whole shot, which needs h_sparse and error_rates");
+  rejects(d, o, h, {}, "needs h_sparse and error_rates");
+  rejects(d, o, {{0, 1}}, rates,
+          "d_sparse has 2 detector rows and the model 1");
+  rejects(d, o, h, {0.01, 0.02},
+          "h_sparse names fault column 2, but error_rates has 2 entries");
+  rejects(d, {{3}}, h, rates,
+          "o_sparse names fault column 3, but error_rates has 3 entries");
+  rejects({{}, {}}, o, h, rates, "d_sparse reads no measurement");
+} // end - TEST(WindowedGraph, FlatMatricesIntoIngestAreChecked)
+
 } // namespace cudaq::qec
