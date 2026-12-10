@@ -439,8 +439,8 @@ bool sliding_window::decode_window(cancellation_token tok) {
       // Apply the accumulated syndrome mods from the previously committed
       // windows.
       for (std::size_t r = 0; r < num_window_syndromes; ++r)
-        syn[r] = static_cast<float_t>(static_cast<std::uint8_t>(syn[r]) ^
-                                      syndrome_mods[s][syndrome_start + r]);
+        if (syndrome_mods[s][syndrome_start + r])
+          syn[r] = 1 - syn[r];
     }
   }
   auto t4 = std::chrono::high_resolution_clock::now();

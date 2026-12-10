@@ -339,6 +339,10 @@ struct decoding_task_graph::impl {
     std::atomic<std::uint32_t> producer_waiters{0};
     std::atomic<std::uint32_t> completion_waiters{0};
     std::atomic<bool> coordinator_waiting{false};
+    // The coordinator holds the pool, across sessions, and a caller that
+    // runs on the pool itself wants it back.
+    std::atomic<bool> pool_held{false};
+    std::atomic<bool> pool_wanted{false};
     uint64_t finish_target = 0;
     /// Admit queued rounds together: record_bytes is nonzero.
     bool coalesce = false;
@@ -433,8 +437,18 @@ struct decoding_task_graph::impl {
   void retire_record_context(record_context &c);
   /// Worker zero of an asynchronous session: admit and retire records.
   void dispatch_async_session();
-  /// Run one asynchronous session on the pool until finish, cancel, or failure.
+  /// Run one asynchronous session, on the pool the coordinator holds, until
+  /// finish, cancel, or failure.
   void run_async_session();
+  /// Hold the pool, its workers parked between sessions, while the
+  /// coordinator serves sessions; returns as serve_async_sessions() does.
+  void hold_async_pool(uint64_t &observed_epoch) noexcept;
+  /// Run each session as it begins. Returns on shutdown, when another
+  /// caller wants the pool, or when a session names another CUDA device.
+  void serve_async_sessions(uint64_t &observed_epoch) noexcept;
+  /// Take the pool back from an idle coordinator. The caller holds the
+  /// in-flight token, so no session begins meanwhile.
+  void release_async_pool();
   /// Process one streaming record and update public result progress.
   bool process_streaming_record(const uint8_t *syndrome, std::size_t len,
                                 std::optional<round_type> type);

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <future>
 #include <stdexcept>
+#include <thread>
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -32,6 +33,11 @@ constexpr int kAsyncFinishSpinPauseIters = 4096;
 // left after FINAL take a few hundred microseconds at d = 11 and a wake adds
 // tens more, while 2 ms bounds the CPU a long decode makes it burn.
 constexpr std::chrono::microseconds async_final_spin_budget{2000};
+
+// The plain-spin part of that budget; past it the caller yields between
+// checks, freeing a shared CPU for the workers. Kept short: a caller that
+// spins longer on contended CPUs delays the decodes it is waiting for.
+constexpr std::chrono::microseconds async_final_pure_spin{50};
 
 // Release the single-producer publication guard and wake a lifecycle operation
 // that is waiting for an in-progress enqueue to finish.
@@ -225,13 +231,50 @@ void decoding_task_graph::impl::invalidate_async_stream_snapshot() {
   state.snapshot_valid = false;
 }
 
-// Run each session on the graph's persistent coordinator thread. Inside a
-// session the coordinator only dispatches: pool workers execute node events
-// for several records at once while every node still sees them in order.
-// Lifecycle requests are handled between sessions and by the dispatcher.
+// The graph's persistent coordinator thread. It takes the pool when a session
+// begins and keeps it across sessions, so the workers stay parked in it from
+// one shot to the next; it gives the pool up only as serve_async_sessions()
+// says.
 void decoding_task_graph::impl::async_stream_loop() noexcept {
   auto &state = async_streaming;
   uint64_t observed_epoch = 0;
+
+  while (true) {
+    // The epoch stays unobserved while a session waits, so that
+    // serve_async_sessions() handles its begin.
+    uint64_t seen = observed_epoch;
+    wait_for_async_wake(
+        seen,
+        [&state] {
+          return state.active.load(std::memory_order_acquire) ||
+                 state.shutdown.load(std::memory_order_acquire);
+        },
+        0);
+    if (state.shutdown.load(std::memory_order_acquire))
+      return;
+    if (!state.active.load(std::memory_order_acquire)) {
+      observed_epoch = seen;
+      continue;
+    }
+    state.pool_held.store(true, std::memory_order_release);
+    hold_async_pool(observed_epoch);
+    state.pool_held.store(false, std::memory_order_release);
+    state.pool_held.notify_all();
+  }
+} // end - async_stream_loop()
+
+// Worker zero while the coordinator holds the pool. Inside a session it only
+// dispatches: pool workers execute node events for several records at once
+// while every node still sees them in order. Lifecycle requests are handled
+// between sessions and by the dispatcher. Between sessions it parks with the
+// pool held, and returns only to shut down, to hand the pool to a caller
+// that runs on it (release_async_pool()), or to rebind the workers when a
+// session names another CUDA device.
+void decoding_task_graph::impl::serve_async_sessions(
+    uint64_t &observed_epoch) noexcept {
+  auto &state = async_streaming;
+  // The device the pool's workers bound when they joined.
+  const int device = state.cuda_device_id;
 
   // Release graph exclusivity before publishing inactive, so a caller waking
   // from active.wait() may immediately use a synchronous graph API.
@@ -255,15 +298,21 @@ void decoding_task_graph::impl::async_stream_loop() noexcept {
     wait_for_async_wake(
         observed_epoch,
         [&state] {
-          return state.active.load(std::memory_order_acquire) &&
-                 state.completed.load(std::memory_order_acquire) <
-                     state.submitted.load(std::memory_order_acquire);
+          if (!state.active.load(std::memory_order_acquire))
+            return state.pool_wanted.load(std::memory_order_acquire);
+          return state.completed.load(std::memory_order_acquire) <
+                 state.submitted.load(std::memory_order_acquire);
         },
         state.spin_pause_iters);
     if (state.shutdown.load(std::memory_order_acquire))
       return;
-    if (!state.active.load(std::memory_order_acquire))
+    if (!state.active.load(std::memory_order_acquire)) {
+      if (state.pool_wanted.load(std::memory_order_acquire))
+        return;
       continue;
+    }
+    if (state.cuda_device_id != device)
+      return;
 
     if (state.cancel_requested.load(std::memory_order_acquire)) {
       cancel();
@@ -288,6 +337,18 @@ void decoding_task_graph::impl::async_stream_loop() noexcept {
         state.completed.load(std::memory_order_acquire) >= state.finish_target)
       deactivate();
   }
+} // end - serve_async_sessions()
+
+// Ask the coordinator, parked between sessions with the pool, to release it,
+// and wait until its workers have left.
+void decoding_task_graph::impl::release_async_pool() {
+  auto &state = async_streaming;
+  if (!state.pool_held.load(std::memory_order_acquire))
+    return;
+  state.pool_wanted.store(true, std::memory_order_release);
+  wake_async_stream();
+  wait_until_inactive(state.pool_held);
+  state.pool_wanted.store(false, std::memory_order_release);
 }
 
 // Cancel an active session if necessary, then publish shutdown and join the
@@ -661,14 +722,17 @@ void decoding_task_graph::impl::finish_async_streaming() {
     };
     // Spin first, since a park adds a wake to the tail; check the clock only
     // every few pauses.
-    const auto spin_deadline =
-        std::chrono::steady_clock::now() + async_final_spin_budget;
+    const auto spin_start = std::chrono::steady_clock::now();
+    const auto yield_from = spin_start + async_final_pure_spin;
+    const auto spin_deadline = spin_start + async_final_spin_budget;
     for (int spin = 0; waiting(); ++spin) {
-      if ((spin & 255) == 0 &&
-          std::chrono::steady_clock::now() >= spin_deadline)
+      if ((spin & 255) == 0 && std::chrono::steady_clock::now() >= yield_from)
         break;
       CUDAQ_REALTIME_CPU_RELAX();
     }
+    // Then yield between checks, until the budget runs out.
+    while (waiting() && std::chrono::steady_clock::now() < spin_deadline)
+      std::this_thread::yield();
     // Park on the value just checked: a fresh read could see the result
     // arrive, then wait for a change that never comes.
     for (auto completed = state.completed.load(std::memory_order_acquire);
