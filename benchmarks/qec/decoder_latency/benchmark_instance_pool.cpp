@@ -293,6 +293,8 @@ concat_instance_samples(const std::vector<instance_result> &instances,
       return instance.final_enqueue_us;
     case instance_sample_kind::correction_readout:
       return instance.correction_readout_us;
+    case instance_sample_kind::reset:
+      return instance.reset_us;
     }
     return instance.shot_us;
   };

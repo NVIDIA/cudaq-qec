@@ -1,0 +1,147 @@
+# Four jobs ran at the same time, one per GPU of one node (CUDA_VISIBLE_DEVICES=0..3), host 68e1650e497b, aarch64
+# Host Python 3.12.3, no container, cudaq-qec-cu13 wheels from PyPI, venvs from setup_envs.sh
+
+tag: rubin_gpu0
+host: 68e1650e497b
+date: 2026-11-28T19:17:49+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=0
+versions: 0.8.1
+codes: 144_12_12
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu0
+host: 68e1650e497b
+date: 2026-11-28T19:58:53+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=0
+versions: 0.9.1
+codes: 144_12_12
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu1
+host: 68e1650e497b
+date: 2026-11-28T19:17:49+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=1
+versions: 0.9.0
+codes: 144_12_12
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu1
+host: 68e1650e497b
+date: 2026-11-28T19:58:55+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=1
+versions: 0.9.1
+codes: 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu1
+host: 68e1650e497b
+date: 2026-11-28T20:05:33+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=1
+versions: 0.9.1
+codes: 144_12_12 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: sampled
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu2
+host: 68e1650e497b
+date: 2026-11-28T19:17:50+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=2
+versions: 0.8.1
+codes: 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu2
+host: 68e1650e497b
+date: 2026-11-28T19:50:33+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=2
+versions: 0.8.1
+codes: 144_12_12 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: sampled
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu3
+host: 68e1650e497b
+date: 2026-11-28T19:17:49+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=3
+versions: 0.9.0
+codes: 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: rubin_gpu3
+host: 68e1650e497b
+date: 2026-11-28T19:50:35+00:00
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+CUDA_VISIBLE_DEVICES=3
+versions: 0.9.0
+codes: 144_12_12 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+cases: sampled
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+

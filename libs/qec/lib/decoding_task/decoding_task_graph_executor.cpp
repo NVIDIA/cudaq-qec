@@ -302,9 +302,10 @@ struct decoding_task_graph::impl::record_context {
   // Edge deliveries a pooled node received in this record.
   std::vector<std::size_t> deliveries_seen;
   // By wire: deliveries keep their own typed buffers until they retire.
-  // Buffer addresses stay stable for the life of the record context.
+  // Buffer addresses stay stable for the life of the record context; a
+  // deque keeps them in place when a pool grows.
   struct wire_buffers {
-    std::vector<edge_value> values;
+    std::deque<edge_value> values;
     std::vector<edge_value *> free;
   };
   std::vector<wire_buffers> wire_pool;
@@ -455,7 +456,7 @@ struct decoding_task_graph::impl::record_scheduler {
         self_fed(owner.streaming_nodes.size(), 0),
         fire_slots(owner.streaming_nodes.size(), 0),
         reaches_ordered(owner.streaming_nodes.size(), 0),
-        join_grew(owner.streaming_nodes.size(), join_growth::none),
+        join_grew(owner.streaming_nodes.size(), growth::none),
         join_home(owner.streaming_nodes.size(), 1),
         join_displaced(owner.streaming_nodes.size(), 0),
         join_offsets(owner.streaming_nodes.size()),
@@ -463,6 +464,9 @@ struct decoding_task_graph::impl::record_scheduler {
         defer_drop_notifications(owner.streaming_nodes.size(), 0),
         defer_publications(owner.streaming_nodes.size(), 0),
         copy_publications(owner.streaming_nodes.size(), 0),
+        snapshot_grew(owner.streaming_nodes.size(), growth::none),
+        wire_prototypes(owner.streaming_value_wire_count),
+        wire_snapshots(owner.streaming_value_wire_count, 0),
         dropped(owner.streaming_nodes.size()),
         wire_last(owner.streaming_value_wire_count, no_index),
         fire_inputs(owner.streaming_nodes.size()),
@@ -496,14 +500,13 @@ struct decoding_task_graph::impl::record_scheduler {
     std::vector<std::int64_t> fire_lead(M, 0), entry_lead(M, 0),
         min_required_offset(M, 0);
     std::vector<std::size_t> publications(M, 1);
-    std::vector<edge_value> wire_buffers(owner.streaming_value_wire_count);
     if (owner.streaming_conflict.empty())
       for (std::size_t si = 0; si < M; ++si) {
         const auto node = owner.streaming_nodes[si].node_index;
         if (indexed(si))
           join_input_buffers[si].resize(owner.node_input_counts[node]);
         for (const auto &wire : owner.streaming_wires_from[node])
-          wire_buffers[wire.id] = make_wire_buffer(si, wire.from_slot);
+          wire_prototypes[wire.id] = make_wire_buffer(si, wire.from_slot);
       }
     // A delivery swaps its buffer into the join; seed both sides of the
     // swap so recycling an entry preserves the wire's payload capacity.
@@ -511,7 +514,7 @@ struct decoding_task_graph::impl::record_scheduler {
       for (const auto &wire : wires) {
         const auto consumer = owner.streaming_by_node[wire.to_node];
         if (!join_input_buffers[consumer].empty())
-          join_input_buffers[consumer][wire.to_slot] = wire_buffers[wire.id];
+          join_input_buffers[consumer][wire.to_slot] = wire_prototypes[wire.id];
       }
     for (const auto &wires : owner.completion_wires_from)
       for (const auto &wire : wires) {
@@ -526,6 +529,10 @@ struct decoding_task_graph::impl::record_scheduler {
       for (const auto &wire : wires)
         copy_publications[owner.streaming_by_node[wire.to_node]] = 1;
     bool copy_outputs = context_count > 1;
+    // The storage input reach has reserved so far, saturating; see
+    // add_reach_storage().
+    std::uint64_t reach_storage = 0;
+    const auto drop_fanout = count_drop_fanout();
     for (std::size_t si = 0; si < M; ++si) {
       const auto node_idx = owner.streaming_nodes[si].node_index;
       const auto *capability = owner.streaming_nodes[si].capability;
@@ -581,6 +588,10 @@ struct decoding_task_graph::impl::record_scheduler {
       }
       fire_lead[si] = f == std::numeric_limits<std::int64_t>::max() ? 0 : f;
       entry_lead[si] = e;
+      add_reach_storage(si, static_cast<std::uint64_t>(e),
+                        uint64_t{0} -
+                            static_cast<uint64_t>(min_required_offset[si]),
+                        drop_fanout, reach_storage);
       // Entries exist only for published values or in-flight producer
       // outputs: the records in flight, each a delivery publishing as many
       // as the node's producers can, bound how far publication runs ahead.
@@ -740,7 +751,8 @@ struct decoding_task_graph::impl::record_scheduler {
       if (!stager.enabled)
         continue;
       // Every pending interval is a published delta of a record that has
-      // not retired, or of an entry its join table held for one.
+      // not retired, or of an entry its join table held for one. Past that,
+      // as when a join table grows, stage_delta() grows the stager.
       std::size_t capacity = 1;
       for (const auto si : owner.output_streaming_nodes[k])
         capacity += context_count + (this->indexed(si) ? joins[si].size() : 0) +
@@ -756,9 +768,8 @@ struct decoding_task_graph::impl::record_scheduler {
     }
     if (copy_outputs)
       std::fill(copy_publications.begin(), copy_publications.end(), 1);
-    std::vector<std::size_t> wire_buffer_counts(wire_buffers.size(), 0);
     const auto replay_capacity =
-        plan_delivery_storage(event_capacity, wire_buffer_counts);
+        plan_delivery_storage(event_capacity, publications);
     node_deliveries_seen.assign(N, 0);
     for (auto &c : contexts) {
       c.slots.resize(event_capacity);
@@ -768,10 +779,10 @@ struct decoding_task_graph::impl::record_scheduler {
       c.root_open.reserve(M);
       c.deliveries_seen.assign(N, 0);
       c.pending_deliveries.reserve(replay_capacity);
-      c.wire_pool.resize(wire_buffers.size());
-      for (std::size_t id = 0; id < wire_buffers.size(); ++id) {
+      c.wire_pool.resize(wire_prototypes.size());
+      for (std::size_t id = 0; id < wire_prototypes.size(); ++id) {
         auto &pool = c.wire_pool[id];
-        pool.values.assign(wire_buffer_counts[id], wire_buffers[id]);
+        pool.values.assign(wire_snapshots[id], wire_prototypes[id]);
         pool.free.reserve(pool.values.size());
         for (auto &buffer : pool.values)
           pool.free.push_back(&buffer);
@@ -930,22 +941,30 @@ struct decoding_task_graph::impl::record_scheduler {
       instances.clear();
     std::fill(wire_last.begin(), wire_last.end(), no_index);
     std::fill(node_deliveries_seen.begin(), node_deliveries_seen.end(), 0);
-    stop = false;
-    idle_gate.clear_interrupt();
+    clear_stop_locked();
     error = nullptr;
   }
 
   // Begin a streaming session: records are numbered from zero and every node
   // waits for record zero first.
   void begin_session() {
-    auto lock = lock_runtime();
-    std::fill(node_turn.begin(), node_turn.end(), uint64_t{0});
-    next_record = 0;
-    session_done = false;
-    stop = false;
-    idle_gate.clear_interrupt();
-    error = nullptr;
-  }
+    bool warm_up = false;
+    {
+      auto lock = lock_runtime();
+      std::fill(node_turn.begin(), node_turn.end(), uint64_t{0});
+      next_record = 0;
+      clear_stop_locked();
+      error = nullptr;
+      session_open = true;
+      warm_up = parked != 0;
+    }
+    // A worker that failed in an earlier session rejoins.
+    wake.notify_all();
+    // Workers parked since the last session: wake them in one call, as a new
+    // pool phase did, so the first records find spinners. The rest park again.
+    if (warm_up)
+      park.notify_all();
+  } // end - begin_session()
 
   // ----- Event population --------------------------------------------------
 
@@ -1343,8 +1362,8 @@ struct decoding_task_graph::impl::record_scheduler {
       if (value && copy_publications[source]) {
         auto &pool = c.wire_pool[static_cast<std::size_t>(wire.id)];
         if (pool.free.empty())
-          throw std::logic_error(
-              "decoding_task_graph: delivery snapshot capacity exceeded");
+          grow_wire_pool_locked(pool, static_cast<std::size_t>(wire.id),
+                                source);
         buffer = pool.free.back();
         *buffer = *value;
         pool.free.pop_back();
@@ -1411,8 +1430,8 @@ struct decoding_task_graph::impl::record_scheduler {
       // fall short, grow rather than fail. The node's FINAL flush says so,
       // once, outside the lock. A deque keeps entries in use where they are.
       if (index == table.size()) {
-        if (join_grew[si] == join_growth::none)
-          join_grew[si] = join_growth::unreported;
+        if (join_grew[si] == growth::none)
+          join_grew[si] = growth::unreported;
         add_join_entry(si);
         // Live instances may now lie as far apart as the table holds, and
         // the dropped ring covers twice that.
@@ -2177,26 +2196,37 @@ struct decoding_task_graph::impl::record_scheduler {
       {
         auto lock = lock_runtime();
         dropped[event.node].clear();
-        grew = join_grew[event.node] == join_growth::unreported;
+        grew = join_grew[event.node] == growth::unreported;
         if (grew)
-          join_grew[event.node] = join_growth::reported;
+          join_grew[event.node] = growth::reported;
       }
       if (grew)
-        CUDA_QEC_WARN("decoding_task_graph: the join table of node {} grew "
-                      "past its {} preallocated entries",
-                      owner.streaming_nodes[event.node].node_index,
+        CUDA_QEC_WARN("decoding_task_graph: the join table of node '{}' "
+                      "grew past its {} preallocated entries",
+                      owner.streaming_nodes[event.node].id,
                       join_home[event.node]);
     } // end - if(indexed(event.node))
     flush_node(c, id, event);
+    const auto node_idx = owner.streaming_nodes[event.node].node_index;
+    bool snapshots_grew = false;
     {
       // The flush was the shot's last publication on the node's wires; the
       // next shot's indices start a new run.
       auto lock = lock_runtime();
-      const auto node_idx = owner.streaming_nodes[event.node].node_index;
       for (const auto &wire : owner.streaming_wires_from[node_idx])
         if (wire.id >= 0)
           wire_last[static_cast<std::size_t>(wire.id)] = no_index;
+      snapshots_grew = snapshot_grew[event.node] == growth::unreported;
+      if (snapshots_grew)
+        snapshot_grew[event.node] = growth::reported;
     }
+    if (snapshots_grew) // every wire of the node starts with the same count
+      CUDA_QEC_WARN("decoding_task_graph: delivery snapshots of node '{}' "
+                    "grew past their {} preallocated buffers per wire and "
+                    "record",
+                    owner.streaming_nodes[event.node].id,
+                    wire_snapshots[static_cast<std::size_t>(
+                        owner.streaming_wires_from[node_idx].front().id)]);
     // Release dependents after both queued and deferred deliveries drain.
     set_continuation(c, id,
                      {graph_event_kind::streaming_flush_release,
@@ -2224,24 +2254,41 @@ struct decoding_task_graph::impl::record_scheduler {
       std::rethrow_exception(first_error);
   }
 
-  // Run an asynchronous session: worker zero only admits and retires records,
-  // every other worker executes node events until the dispatcher ends the
-  // session.
-  void run_session(int cuda_device_id) {
+  // Hold the pool for asynchronous sessions. Worker zero runs @p coordinator,
+  // which dispatches one session after another and must not throw; every
+  // other worker executes node events and parks between sessions. A session
+  // therefore ends, and the next begins, without waiting for any thread to
+  // be scheduled. The workers leave when the coordinator returns.
+  template <typename Coordinator>
+  void run_sessions(int cuda_device_id, Coordinator &&coordinator) {
     // Worker zero dispatches; the rest execute events.
     fire_cap = fire_cap_for(owner.parallel_pool->num_threads() - 1);
     spin_while_active = true;
+    workers_leave = false;
+    idle_gate.clear_interrupt();
     owner.parallel_pool->run_workers([&](std::size_t worker_id) {
-      if (worker_id == 0)
-        owner.dispatch_async_session();
-      else
-        execute_loop(cuda_device_id, [&] { return session_done; });
+      if (worker_id == 0) {
+        coordinator();
+        release_workers();
+      } else {
+        // A worker's failure ends its loop and stops its session: it runs
+        // the loop again in the next one, never between sessions.
+        while (!execute_loop(cuda_device_id, [&] { return workers_leave; })) {
+          auto lock = lock_runtime();
+          wake.wait(lock,
+                    [&] { return workers_leave || (session_open && !stop); });
+          if (workers_leave)
+            break;
+        }
+      }
     });
     spin_while_active = false;
-  }
+  } // end - run_sessions()
 
+  // Run events until @p until holds, which returns true; false after a
+  // stop or this worker's own failure.
   template <typename Until>
-  void execute_loop(int cuda_device_id, Until &&until) {
+  bool execute_loop(int cuda_device_id, Until &&until) {
     context *active_context = nullptr;
     std::size_t active_id = no_event;
     // The event this worker ran last, finished under the next lock it takes.
@@ -2264,7 +2311,12 @@ struct decoding_task_graph::impl::record_scheduler {
         {
           auto lock = carried.owns_lock() ? std::move(carried) : lock_runtime();
           if (done_context) {
+            // Its event stays in the running count until it is finished: a
+            // failure while finishing it leaves the count in fail(), under
+            // the lock that records the failure.
             finish_locked(*done_context, done_id);
+            if (running != 0)
+              --running;
             done_context = nullptr;
           }
           while (id == no_event) {
@@ -2274,13 +2326,18 @@ struct decoding_task_graph::impl::record_scheduler {
             }
             if (stop) {
               owes_change = false; // the stop woke every worker
-              if (running == 0)
-                return;
+              // A session's workers keep the pool and wait the stop out.
+              if (spin_while_active) {
+                if (until())
+                  return true;
+              } else if (running == 0) {
+                return false;
+              }
               wake.wait(lock);
               continue;
             }
             if (until())
-              return;
+              return true;
             std::tie(c, id) = select_ready_locked();
             if (searching) {
               idle_gate.end_search();
@@ -2308,6 +2365,8 @@ struct decoding_task_graph::impl::record_scheduler {
           selected.running = true;
           selected.queued = false;
           ++running;
+          active_context = c;
+          active_id = id;
           claim_locked(*c, selected);
           event = selected.event;
           // Spinners skip changes a search covered, and a parked worker wakes
@@ -2320,8 +2379,6 @@ struct decoding_task_graph::impl::record_scheduler {
             send_change_locked();
         }
 
-        active_context = c;
-        active_id = id;
         {
           NVTX_RANGE_INDEXED(event_label(event), event.index);
           carried = execute(*c, id, event);
@@ -2332,9 +2389,16 @@ struct decoding_task_graph::impl::record_scheduler {
         active_id = no_event;
       }
     } catch (...) {
-      fail(active_context, active_id, std::current_exception());
+      // The event this worker holds: running, or run and not yet finished.
+      // finish_locked() may have recycled the latter's slot, so only its
+      // place in the running count is given up.
+      if (active_context)
+        fail(active_context, active_id, std::current_exception());
+      else
+        fail(done_context, no_event, std::current_exception());
     }
-  }
+    return false;
+  } // end - execute_loop()
 
   // ----- Dispatcher support ------------------------------------------------
 
@@ -2385,24 +2449,39 @@ struct decoding_task_graph::impl::record_scheduler {
       wake.wait(lock);
   }
 
-  void end_session_locked() {
-    session_done = true;
+  // The workers keep the pool and find nothing left to run, so a session
+  // ends without waking one: a spinner runs out of time and parks.
+  void end_session_locked() { session_open = false; }
+
+  // End run_sessions(): send every worker out of the pool. Published as a
+  // change, so a spinner that ran out of time selects again, not parks.
+  void release_workers() {
+    auto lock = lock_runtime();
+    workers_leave = true;
     idle_gate.interrupt();
-    notify_workers();
+    idle_gate.publish();
+    park.notify_all();
+    wake.notify_all();
+  }
+
+  // Clear a stop, waking the workers that wait it out between sessions.
+  void clear_stop_locked() {
+    if (stop.exchange(false, std::memory_order_acq_rel))
+      wake.notify_all();
+    idle_gate.clear_interrupt();
   }
 
   // Publish a scheduler change; called under the runtime lock. In an
   // asynchronous session a spinner searches it, or, when none spins, one
-  // parked worker wakes once the lock is released; a stop, a session's end or
-  // a synchronous run wakes every worker at once. A worker's own change waits
+  // parked worker wakes once the lock is released; a stop or a synchronous
+  // run wakes every worker at once. A worker's own change waits
   // until it releases the lock or, if it carries the lock to its next pick,
   // until that pick (see execute_loop()), so an idle worker is not sent to
   // search for an event the publisher takes itself.
   void notify_workers() {
     if (!has_waiting_workers)
       return;
-    if (deferring_worker == this && spin_while_active && !stop &&
-        !session_done) {
+    if (deferring_worker == this && spin_while_active && !stop) {
       owes_change = true;
       return;
     }
@@ -2418,7 +2497,7 @@ struct decoding_task_graph::impl::record_scheduler {
   // notify_workers(), now.
   void send_change_locked() {
     idle_gate.publish();
-    if (stop || session_done || !spin_while_active) {
+    if (stop || !spin_while_active) {
       park.notify_all();
       wake.notify_all();
       return;
@@ -2462,11 +2541,16 @@ private:
   // can share that bound. Else a producer can have a batch on each occupied
   // slot. A replaying slot can publish along forward edges, so it holds at
   // most one batch per wire.
+  // Size snapshot pools into wire_snapshots: a serial path's one batch, or
+  // else a batch for each copy of the producer or of its widest consumer
+  // plus one waiting on them, for each fire one delivery of its producers
+  // makes (@p publications, as the join tables count them), which
+  // grow_wire_pool_locked() extends when it falls short.
   std::size_t
   plan_delivery_storage(std::size_t event_capacity,
-                        std::vector<std::size_t> &wire_buffer_counts) const {
+                        const std::vector<std::size_t> &publications) {
     std::size_t replay_capacity = 0;
-    std::size_t drop_fanout = 0;
+    const auto drop_fanout = count_drop_fanout();
     std::size_t prefix_drops = 0;
     const auto add_batches = [](std::size_t &total, std::size_t batches,
                                 std::size_t size) {
@@ -2484,7 +2568,7 @@ private:
       const auto &values = owner.streaming_wires_from[entry.node_index];
       const auto &completions = owner.completion_wires_from[entry.node_index];
       const auto &producers = owner.streaming_producers[si];
-      const auto publications = std::max(
+      const auto own = std::max(
           std::size_t{1}, entry.capability->max_publications_per_delivery());
       // A single ordered input keeps its subtree attached to the one
       // publication that feeds it. FINAL also drains a producer's deliveries
@@ -2493,20 +2577,32 @@ private:
           owner.streaming_node_has_raw_input[si] ||
           (!pooled(si) && !indexed(si) && producers.size() == 1 &&
            single_publication[producers.front()]);
-      single_publication[si] = one_batch && publications == 1;
+      single_publication[si] = one_batch && own == 1;
       std::size_t batch_count = 0;
-      add_batches(batch_count, one_batch ? 1 : event_capacity, publications);
+      add_batches(batch_count, one_batch ? 1 : event_capacity, own);
       add_batches(replay_capacity, batch_count,
                   values.size() + completions.size());
-      if (copy_publications[si])
+      if (copy_publications[si]) {
+        auto copies = entry.replicas.size();
         for (const auto &wire : values)
-          wire_buffer_counts[wire.id] = batch_count;
-      if (indexed(si)) {
-        add_batches(prefix_drops, 1, dropped[si].prefix.size());
-        for (const auto *wires : {&values, &completions})
-          for (const auto &wire : *wires)
-            drop_fanout += indexed(owner.streaming_by_node[wire.to_node]);
+          copies = std::max(
+              copies,
+              owner.streaming_nodes[owner.streaming_by_node[wire.to_node]]
+                  .replicas.size());
+        // The node fires once for each value a producer's delivery
+        // publishes.
+        std::size_t inflow = 1;
+        for (const auto producer : producers)
+          inflow = std::max(inflow, publications[producer]);
+        std::size_t batches = 0;
+        std::size_t snapshots = 0;
+        add_batches(batches, std::min(event_capacity, copies + 1), inflow);
+        add_batches(snapshots, one_batch ? 1 : batches, own);
+        for (const auto &wire : values)
+          wire_snapshots[wire.id] = snapshots;
       }
+      if (indexed(si))
+        add_batches(prefix_drops, 1, dropped[si].prefix.size());
     } // end - for(si)
 
     // A replayed drop follows required inputs inside any feedback component
@@ -2517,6 +2613,87 @@ private:
     add_batches(replay_capacity, prefix_drops, drop_fanout);
     return replay_capacity;
   } // end - plan_delivery_storage()
+
+  // The absences one drop sends: an indexed node's value and completion
+  // wires to indexed consumers, summed over the graph.
+  std::size_t count_drop_fanout() const {
+    std::size_t fanout = 0;
+    for (std::size_t si = 0; si < owner.streaming_nodes.size(); ++si) {
+      if (!indexed(si))
+        continue;
+      const auto node = owner.streaming_nodes[si].node_index;
+      for (const auto *wires : {&owner.streaming_wires_from[node],
+                                &owner.completion_wires_from[node]})
+        for (const auto &wire : *wires)
+          fanout += indexed(owner.streaming_by_node[wire.to_node]);
+    }
+    return fanout;
+  }
+
+  // The most storage input reach may reserve in a graph: join-table entries
+  // for the instances its inputs lead by, and feedback drop storage in every
+  // record context. Shipped graphs reach one instance back and reserve a few
+  // KiB; a reach of a million takes GiBs. 1 GiB leaves room for tens of
+  // thousands.
+  static constexpr std::size_t reach_storage_budget = std::size_t{1} << 30;
+
+  // The storage one join-table entry of node @p si reserves: the entry and
+  // its input copies with their payloads, its places in join_live and
+  // join_scan, two dropped-ring slots, an interval in each staged output the
+  // node feeds (see the stager sizing in the constructor) and, in a feedback
+  // cycle, a flush-heap element.
+  std::size_t join_entry_bytes(std::size_t si) const {
+    std::size_t bytes =
+        sizeof(join_entry) + 2 * sizeof(std::size_t) + 2 * sizeof(std::int64_t);
+    if (owner.feedback_anchor[si] != no_event)
+      bytes += sizeof(feedback_join);
+    // The copy, its state, and its payload's own storage.
+    for (const auto &input : join_input_buffers[si])
+      bytes += sizeof(edge_value) + 1 + input.storage_bytes();
+    // An output-wide interval, and its places in `pending` and `spare`.
+    for (std::size_t k = 0; k < owner.output_stagers.size(); ++k) {
+      const auto &stager = owner.output_stagers[k];
+      const auto &contributors = owner.output_streaming_nodes[k];
+      if (stager.enabled && std::find(contributors.begin(), contributors.end(),
+                                      si) != contributors.end())
+        bytes += sizeof(impl::output_stager::interval) + stager.bits.size() +
+                 2 * sizeof(std::size_t);
+    }
+    return bytes;
+  } // end - join_entry_bytes()
+
+  // Add to @p total the storage node @p si's input reach reserves: a join
+  // entry for each of the @p entries instances its inputs lead by, and, in a
+  // feedback cycle, drop storage in every record context for each of the
+  // @p prefix instances its required inputs reach before the shot's first
+  // (see plan_delivery_storage()). Refuse the graph, before the node's
+  // storage is allocated, once @p total passes reach_storage_budget.
+  void add_reach_storage(std::size_t si, std::uint64_t entries,
+                         std::uint64_t prefix, std::size_t fanout,
+                         std::uint64_t &total) const {
+    constexpr auto most = std::numeric_limits<std::uint64_t>::max();
+    const auto add = [](std::uint64_t a, std::uint64_t b) {
+      return b > most - a ? most : a + b;
+    };
+    const auto multiply = [](std::uint64_t a, std::uint64_t b) {
+      return b != 0 && a > most / b ? most : a * b;
+    };
+    // A prefix instance's flag, and its absences in every record context.
+    const std::uint64_t per_prefix =
+        1 + fanout * sizeof(context::pending_delivery) * contexts.size();
+    auto bytes = multiply(entries, join_entry_bytes(si));
+    if (owner.feedback_anchor[si] != no_event)
+      bytes = add(bytes, multiply(prefix, per_prefix));
+    total = add(total, bytes);
+    if (total <= reach_storage_budget)
+      return;
+    throw std::invalid_argument(
+        "decoding_task_graph: node '" + owner.streaming_nodes[si].id +
+        "' reaches " + std::to_string(std::max(entries, prefix)) +
+        " instances back through its inputs; the storage that reserves "
+        "exceeds the " +
+        std::to_string(reach_storage_budget >> 20) + " MiB budget");
+  } // end - add_reach_storage()
 
   // Spin, unlocked, for a scheduler change this worker should search, before
   // parking; past max_idle_spinners, park at once. Returns true when the
@@ -2912,7 +3089,8 @@ private:
   }
 
   // Finish event @p id, which ran to completion, freeing a fire's join
-  // entry. Called under the lock its worker takes to select the next event.
+  // entry. Called under the lock its worker takes to select the next event;
+  // the caller takes the event out of the running count afterwards.
   void finish_locked(context &c, std::size_t id) {
     if (id < c.slots.size() && c.slots[id].running &&
         c.slots[id].event.kind == graph_event_kind::streaming_indexed_fire) {
@@ -2924,8 +3102,6 @@ private:
         c.slots[id].running = false;
         unclaim_locked(c, c.slots[id]);
       }
-      if (running != 0)
-        --running;
       notify_workers();
       return;
     }
@@ -2933,8 +3109,6 @@ private:
     unclaim_locked(c, completed);
     completed.running = false;
     completed.self_done = true;
-    if (running != 0)
-      --running;
     if (completed.event.next_skipped == no_index &&
         (!completed.has_continuation || completed.replaying_delivery)) {
       const auto target = release_target(completed.event);
@@ -2989,6 +3163,20 @@ private:
     continued.self_done = false;
     enqueue_locked(c, id);
   } // end - complete_or_continue_locked()
+
+  // A wire's pool ran dry: add a buffer of the wire's shape, under the
+  // lock, rather than fail. The record context keeps it for later records,
+  // and the producer's FINAL flush says so, once.
+  void grow_wire_pool_locked(context::wire_buffers &pool, std::size_t wire_id,
+                             std::size_t producer) {
+    pool.values.push_back(wire_prototypes[wire_id]);
+    // Room for every buffer, so a release never allocates.
+    if (pool.free.capacity() < pool.values.size())
+      pool.free.reserve(2 * pool.values.size());
+    pool.free.push_back(&pool.values.back());
+    if (snapshot_grew[producer] == growth::none)
+      snapshot_grew[producer] = growth::unreported;
+  }
 
   // Return a delivery's snapshot after it and its descendants drain.
   void release_wire_buffer(context &c, slot &completed) {
@@ -3071,7 +3259,9 @@ private:
       failed.running = false;
       unclaim_locked(*c, failed);
     }
-    if (running != 0)
+    // Only a worker holding an event is in the running count: one that
+    // failed without, as when binding its device, must not take another's.
+    if (c && running != 0)
       --running;
     notify_workers();
     // Wake a parked coordinator to end the session, whether or not the
@@ -3127,10 +3317,11 @@ public:
   // By streaming node: for an indexed one, whether its fires can deliver to
   // a node that joins its inputs by record (see fire_parent()).
   std::vector<uint8_t> reaches_ordered;
-  // By streaming node: whether its join table grew, and whether that was
+  // Whether a preallocated table or pool grew, and whether that was
   // reported, which happens once.
-  enum class join_growth : uint8_t { none, unreported, reported };
-  std::vector<join_growth> join_grew;
+  enum class growth : uint8_t { none, unreported, reported };
+  // By streaming node: whether its join table grew.
+  std::vector<growth> join_grew;
   // By streaming node: the preallocated entries, which instance k's home
   // (k modulo it) indexes, and the used entries not at their home.
   std::vector<std::size_t> join_home;
@@ -3148,6 +3339,12 @@ public:
   std::vector<uint8_t> defer_publications;
   // Producers whose next publication might replace a value still in flight.
   std::vector<uint8_t> copy_publications;
+  // By streaming node: whether a snapshot pool of its wires grew.
+  std::vector<growth> snapshot_grew;
+  // By wire: the typed buffer a snapshot pool copies when it grows, and how
+  // many snapshots each record context preallocates.
+  std::vector<edge_value> wire_prototypes;
+  std::vector<std::size_t> wire_snapshots;
   // The instances found never to exist before FINAL, kept in a ring sized
   // at build so a long shot does not grow it: each is announced to the
   // consumers once and never created afterwards. Instance k sits at k
@@ -3270,9 +3467,14 @@ public:
   uint64_t next_record = 0;
   // Written under the runtime lock; the async coordinator reads it without.
   std::atomic<bool> stop{false};
-  bool session_done = false;
-  // Workers spin before parking only inside an asynchronous session, where
-  // the dispatcher hands them records continuously.
+  // A session is running: between begin_session() and its dispatcher's
+  // return.
+  bool session_open = false;
+  // The coordinator has left run_sessions(): its workers leave the pool.
+  bool workers_leave = false;
+  // Workers spin before parking only while they hold the pool for
+  // asynchronous sessions, where the dispatcher hands them records
+  // continuously.
   bool spin_while_active = false;
   std::exception_ptr error;
 };
@@ -3632,9 +3834,17 @@ void decoding_task_graph::impl::retire_record_context(record_context &c) {
     state.completed.notify_all();
 }
 
+// One session on the pool the coordinator already holds.
 void decoding_task_graph::impl::run_async_session() {
   scheduler->begin_session();
-  scheduler->run_session(async_streaming.cuda_device_id);
+  dispatch_async_session();
+}
+
+// Hold the pool while the coordinator serves sessions on this thread.
+void decoding_task_graph::impl::hold_async_pool(
+    uint64_t &observed_epoch) noexcept {
+  scheduler->run_sessions(async_streaming.cuda_device_id,
+                          [&] { serve_async_sessions(observed_epoch); });
 }
 
 // Worker zero of an asynchronous session. Admits ring records into free
