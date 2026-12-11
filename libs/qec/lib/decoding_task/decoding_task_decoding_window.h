@@ -143,6 +143,10 @@ struct decoding_window {
   /// against comes first: the most likely, and under most_likely the most
   /// likely of the effect whose columns together are most likely.
   std::vector<std::vector<std::size_t>> fault_column_sources;
+  /// The fault columns that touch a row outside the window, ascending. Such a
+  /// column keeps its mechanism's observables but not all of its detectors;
+  /// every crossing column is cut in the same way.
+  std::vector<std::size_t> truncated_fault_columns;
   /// (v_in, m) -> (own rows, then the virtual outcomes on the commit zone's
   /// outgoing wire and on the output port's wire, where those are ports).
   affine_map m2d;
@@ -323,11 +327,13 @@ struct window_solution {
 /// One window's per-shot buffers. make_window_workspace() sizes them once,
 /// at configuration time, and solve_window() and commit_window() reuse them
 /// on every shot, so they allocate nothing. Each decode in flight needs its
-/// own.
+/// own. Only they write the solution's estimate: a solve visits the fired
+/// columns alone, and clears the last estimate by them.
 struct window_workspace {
   std::vector<float_t> syndrome;       ///< The decoder's input, one per row
   std::vector<std::uint8_t> explained; ///< H e, one per row
   std::vector<std::uint8_t> delta;     ///< H e', one per row
+  std::vector<std::uint32_t> fired;    ///< The columns the estimate sets
   window_solution solution;            ///< The last decode
 };
 
@@ -335,7 +341,8 @@ struct window_workspace {
 window_workspace make_window_workspace(const decoding_window &window);
 
 /// Commit @p ws.solution.estimate, and write the window's sends and frame
-/// update to @p ws.solution.outputs. Allocates nothing.
+/// update to @p ws.solution.outputs. Reads every column of the estimate; a
+/// solve commits its fired columns without. Allocates nothing.
 /// @param detectors The window's detector values, one per model row.
 /// @param ws A workspace from make_window_workspace() for @p window.
 /// @throws std::invalid_argument if @p detectors has the wrong length or

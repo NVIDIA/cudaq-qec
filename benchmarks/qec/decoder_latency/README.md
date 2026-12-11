@@ -76,6 +76,14 @@ To compare synchronous and asynchronous task-graph streaming with PyMatching:
   --mode stream
 ```
 
+To compare PyMatching with and without correlated matching on the same shots:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching,pymatching-correlated \
+  --distances 5,7,13
+```
+
 ## Workload and sweep behavior
 
 The benchmark generates a Stim `rotated_memory_z` circuit for every requested
@@ -233,6 +241,32 @@ CPUs for the instance thread so the decoder's worker pool does not contend
 with the thread driving its fork-join work. Explicit nonzero thread counts are
 forwarded unchanged.
 
+## Correlated matching
+
+`pymatching-correlated` is the one `--decoders` name that is not a plugin. It
+builds the `pymatching` plugin with `enable_correlations=true` and reports its
+rows under its own name and id, so listing it beside `pymatching` puts the two
+in one table.
+
+Every other decoder is built from the decomposed detector error model, in
+which Stim has split each error mechanism into graphlike components.
+Correlated matching needs the mechanisms whole, so `pymatching-correlated` is
+built from the same circuit's undecomposed model. Both models describe the same
+circuit and the two decoders are timed on the same sampled shots, so the
+latency and `LER` columns compare directly.
+
+- It works with every `--executions` value, both `--output` forms and both
+  `--source` forms.
+- A `--param merge_strategy=...` is not forwarded to it. Correlated matching
+  merges parallel edges independently and accepts no other strategy, so the
+  value applies to the `pymatching` rows only.
+- A correlated decode runs two matching passes, so expect its latency to be
+  more than twice that of `pymatching`.
+
+Passing `--param enable_correlations=true` to plain `pymatching` is not a
+substitute: on the decomposed model there is nothing left to correlate, so it
+pays for the second pass and decodes exactly as before.
+
 ## What is timed
 
 Select `--mode batch`, `--mode stream`, or `--mode both` (the default).
@@ -386,6 +420,8 @@ surface-code matrix input and flat parameter interface.
 The following decoders are supported directly:
 
 - `pymatching`: the default CPU comparison decoder.
+- `pymatching-correlated`: `pymatching` with `enable_correlations`. See
+  [Correlated matching](#correlated-matching).
 - `nv-fusion-decoder`: supports batch and native real-time streaming
   measurements. The CMake option `CUDAQ_QEC_BUILD_FUSION_DECODER` must be
   enabled.

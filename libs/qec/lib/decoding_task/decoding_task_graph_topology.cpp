@@ -395,6 +395,12 @@ node_build_context prepare_node(task_graph_node_config &cfg,
           where + " of kind '" + kind.name +
           "' handles O at the graph level, so its inner decoder must not be "
           "given one");
+    // A kind that applies O itself withholds it and gets an error frame back.
+    // A decoder that asks (see decoder_takes_window_columns) is given O all
+    // the same, as model data; the output request is unchanged.
+    const bool with_observables =
+        decoder_takes_observables ||
+        decoder_takes_window_columns(cfg.decoder_type);
     auto inputs = [&] {
       // Native consumers need the authoritative recipe to preserve streaming
       // phase/FINAL semantics, not just its finite-window equivalent matrices.
@@ -402,13 +408,13 @@ node_build_context prepare_node(task_graph_node_config &cfg,
       if (native_chunks) {
         auto native =
             decoder_init::from_dem_chunks(std::move(*prepared_chunks), *ctx.d);
-        return decoder_takes_observables ? std::move(native)
-                                         : native.without_observables();
+        return with_observables ? std::move(native)
+                                : native.without_observables();
       }
       if (closed_model)
-        return decoder_takes_observables ? std::move(*closed_model)
-                                         : closed_model->without_observables();
-      return decoder_takes_observables
+        return with_observables ? std::move(*closed_model)
+                                : closed_model->without_observables();
+      return with_observables
                  ? decoder_init(*closed_dem, *ctx.d)
                  : decoder_init(*ctx.h, std::nullopt, closed_dem->error_rates,
                                 *ctx.d, closed_dem->error_ids);
