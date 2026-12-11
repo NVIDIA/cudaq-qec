@@ -164,6 +164,28 @@ edges. See the :doc:`Decoding Task Graphs </components/qec/decoding_task_graph>`
    ``scipy`` is an optional dependency; if it is not installed, pass a dense
    NumPy array instead.
 
+.. _window_task_graph_python_api:
+
+Window Task Graph
+-----------------
+
+.. automodule:: cudaq_qec.window_tasks
+
+.. autoclass:: cudaq_qec.window_tasks.WindowRegistry
+    :members:
+.. autoclass:: cudaq_qec.window_tasks.Window
+    :members:
+.. autoclass:: cudaq_qec.window_tasks.PlacedWindow
+    :members:
+.. autofunction:: cudaq_qec.window_tasks.dependencies
+.. autofunction:: cudaq_qec.window_tasks.unsettled
+.. autoclass:: cudaq_qec.window_tasks.WindowTaskGraph
+    :members:
+.. autoclass:: cudaq_qec.window_tasks.Task
+    :members:
+.. autoclass:: cudaq_qec.window_tasks.Outcome
+    :members:
+
 Built-in Decoders
 =================
 

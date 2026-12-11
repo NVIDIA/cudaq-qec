@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -114,6 +115,31 @@ struct ingest_window {
   /// request is then a copy of that entry's request.
   std::string artifact;
   bool operator==(const ingest_window &) const = default;
+};
+
+/// A window that was built elsewhere and placed in a program, as a window
+/// registry holds it: a detector error model, the columns it answers for,
+/// and where its rows lie in the program. A decode_window node given one
+/// decodes it for each complete shot; it reads no ingest node and no
+/// dem_chunks template.
+struct placed_window {
+  /// The parity checks, one row per detector of the window: the columns
+  /// that flip it.
+  std::vector<std::vector<std::uint32_t>> checks;
+  /// One probability per column.
+  std::vector<double> priors;
+  /// The first `committed` columns are the ones the window answers for.
+  std::size_t committed = 0;
+  /// Per observable of the program, the committed columns that flip it.
+  std::vector<std::vector<std::uint32_t>> observables;
+  /// Per row, the measurements of the shot whose parity is the detector,
+  /// and whether the parity is flipped once more.
+  std::vector<std::vector<std::uint32_t>> measurements;
+  std::vector<std::uint8_t> constants;
+  /// Per receive port, the row of this window that each row of the sending
+  /// window is, or -1 where this window does not read that detector.
+  std::vector<std::vector<std::int64_t>> receives;
+  bool operator==(const placed_window &) const = default;
 };
 
 /// The farthest a request's rounds, period and offset, and an edge's

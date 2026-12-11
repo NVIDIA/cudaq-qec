@@ -79,6 +79,9 @@ struct node_build_context {
   /// A decode_window node's receives, by index: the first instance from
   /// which each is guaranteed, if any (first_guaranteed_receive()).
   std::vector<std::optional<std::int64_t>> guaranteed_receives;
+  /// A decode_window node's window, when its configuration places one
+  /// rather than name a layer of an ingest node.
+  std::shared_ptr<const experimental::placed_window> placed;
   /// Which of the node's copies this build is, of how many; a kind whose
   /// copies share state keeps it in *shared, which the first copy fills
   /// and the build keeps for the node's others. Null outside from_topology.

@@ -11,6 +11,7 @@
 
 #include "decoding_task_decode_window_node.h"
 #include "decoding_task_node_kind_registry.h"
+#include "decoding_task_placed_window_node.h"
 #include "decoding_task_window_kind_params.h"
 #include <algorithm>
 #include <memory>
@@ -275,6 +276,13 @@ const bool registered = [] {
   register_node_kind(
       std::move(spec), decode_window_params(),
       [](node_build_context &ctx) -> std::unique_ptr<task_graph_node> {
+        // A window placed by the configuration is decoded per complete
+        // shot, by a node of its own.
+        if (ctx.placed)
+          return std::make_unique<placed_window_node>(
+              ctx.id, *ctx.placed, ctx.decoder_type, ctx.decoder_params,
+              ctx.node_params->get<std::size_t>("num_receives", 0),
+              verify_residual_of(*ctx.node_params, "decode_window"));
         if (!ctx.store || !ctx.context || !ctx.layer)
           throw std::logic_error("task graph node '" + ctx.id +
                                  "': a decode_window node is built only "

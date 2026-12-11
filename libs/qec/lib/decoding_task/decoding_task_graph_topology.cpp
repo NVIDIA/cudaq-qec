@@ -22,6 +22,7 @@
 #include "cudaq/qec/dem_chunks_memory.h"
 #include "cudaq/qec/extended_dem.h"
 #include "cudaq/qec/logger.h"
+#include "cudaq/qec/window_export.h"
 
 #include <algorithm>
 #include <limits>
@@ -126,6 +127,27 @@ node_build_context prepare_node(task_graph_node_config &cfg,
   if (kind.requires_dem && !cfg.dem.has_value() && !has_flat)
     throw std::invalid_argument(where + " of kind '" + kind.name +
                                 "' needs a DEM: set dem or d_sparse/o_sparse");
+  // A placed window is the node's whole model: the node builds its decoder
+  // from the window's checks and priors.
+  if (cfg.placed_window) {
+    if (kind.name != "decode_window")
+      throw std::invalid_argument(where + " of kind '" + kind.name +
+                                  "' takes no placed window; only a "
+                                  "decode_window node does");
+    if (cfg.dem.has_value() || has_flat || !cfg.stim_dem.empty() ||
+        cfg.decoder_instance)
+      throw std::invalid_argument(
+          where + " has a placed window, which is its whole model; it takes "
+                  "no dem, flat matrices, stim_dem or built decoder");
+    if (cfg.decoder_type.empty())
+      throw std::invalid_argument(where + " of kind '" + kind.name +
+                                  "' needs an inner decoder name");
+    ctx.placed =
+        std::make_shared<const experimental::placed_window>(*cfg.placed_window);
+    ctx.decoder_type = cfg.decoder_type;
+    ctx.decoder_params = cfg.params;
+    return ctx;
+  }
   // A kind reading its template whole never has the shot expanded into
   // matrices.
   if (kind.takes_windows || kind.takes_template)
@@ -990,6 +1012,136 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
             });
   return out;
 } // end - describe_schedule()
+
+namespace experimental {
+
+namespace {
+
+// A map's rows as the inputs each output is the parity of.
+void parities(const affine_map &map, std::size_t num_outputs,
+              std::vector<std::vector<std::uint32_t>> &rows,
+              std::vector<std::uint8_t> &constants) {
+  const auto columns = map.matrix.to_nested_csc();
+  rows.assign(num_outputs, {});
+  for (std::size_t c = 0; c < columns.size(); ++c)
+    for (const auto r : columns[c])
+      if (r < num_outputs)
+        rows[r].push_back(static_cast<std::uint32_t>(c));
+  constants.assign(map.offset.begin(), map.offset.begin() + num_outputs);
+}
+
+} // namespace
+
+// The schedule is describe_schedule()'s; each of its windows is built as a
+// decode_window node builds it. One more window, which commits every round
+// and merges no columns, gives the shot the others are numbered in.
+window_export export_windows(std::vector<task_graph_node_config> nodes,
+                             std::vector<task_graph_edge> edges,
+                             std::size_t num_rounds) {
+  auto kind_lock = lock_node_kind_registry();
+  data_artifact_store store;
+  window_export out;
+  out.num_rounds = num_rounds;
+  lower_patterns(nodes, edges);
+  for (auto &cfg : nodes)
+    if (const auto *kind = find_task_graph_node_kind(cfg.kind))
+      if (const auto *schema = decoding::config::find_decoder_schema(
+              task_graph_node_schema_name(kind->name)))
+        decoding::config::materialize_default_args(*schema, cfg.node_params);
+  const auto topology = validate_window_topology(nodes, edges, store);
+  if (topology.size() != 1)
+    throw std::invalid_argument(
+        "export_windows: the topology needs exactly one ingest node with "
+        "windows, not " +
+        std::to_string(topology.size()));
+  const auto &[ingest, layers] = *topology.begin();
+  const auto ingest_cfg =
+      std::find_if(nodes.begin(), nodes.end(),
+                   [&](const auto &cfg) { return cfg.id == ingest; });
+  const auto context = store.add_template(*ingest_cfg->dem);
+  const auto &t = *context;
+  const auto is_layer = [&](const std::string &node) {
+    return std::any_of(
+        layers.begin(), layers.end(),
+        [&](const window_layer &layer) { return layer.node == node; });
+  };
+  std::vector<task_graph_edge> sends;
+  for (const auto &e : edges)
+    if (is_layer(e.from_node) && is_layer(e.to_node))
+      sends.push_back(e);
+
+  // The shot.
+  window_request whole;
+  whole.period = static_cast<std::int64_t>(num_rounds);
+  whole.commit = round_range{0, static_cast<std::int64_t>(num_rounds)};
+  whole.input.disposition = port_disposition::closed;
+  whole.output.disposition = port_disposition::closed;
+  const auto shot =
+      window_from_dem_chunks(context, whole, 0, num_rounds, /*with_m2o=*/true);
+  out.num_detectors = t.row_offset(num_rounds, num_rounds);
+  out.num_faults = t.column_offset(num_rounds, num_rounds);
+  out.num_measurements = shot.num_measurements;
+  out.num_observables = t.num_observables();
+  if (shot.num_own_rows != out.num_detectors ||
+      shot.num_fault_columns != out.num_faults)
+    throw std::runtime_error("export_windows: the window over the whole "
+                             "shot does not hold every row and fault");
+  parities(shot.m2d, out.num_detectors, out.detector_measurements,
+           out.detector_constants);
+  parities(*shot.m2o, out.num_observables, out.observable_measurements,
+           out.observable_constants);
+  out.fault_detectors = shot.model.h.to_nested_csc();
+  out.fault_observables = shot.model.o.to_nested_csc();
+  out.fault_priors = shot.model.priors;
+
+  for (const auto &s :
+       schedule_windows(context, layers, sends, num_rounds).windows) {
+    const auto &request =
+        std::find_if(layers.begin(), layers.end(), [&](const auto &layer) {
+          return layer.node == s.node;
+        })->request;
+    const auto w = window_from_dem_chunks(context, request, s.k, num_rounds);
+    exported_window x;
+    x.node = s.node;
+    x.k = s.k;
+    x.first_round = w.rounds.begin;
+    x.end_round = w.rounds.end;
+    x.first_commit_round = w.commit.begin;
+    x.end_commit_round = w.commit.end;
+    x.checks = w.model.h.to_nested_csc();
+    x.observables = w.model.o.to_nested_csc();
+    x.priors = w.model.priors;
+    const auto first_row = t.row_offset(w.rounds.begin, num_rounds);
+    for (std::size_t i = 0; i < w.num_own_rows; ++i)
+      x.detectors.push_back(first_row + i);
+    if (!w.output.imports.empty())
+      for (auto i = t.row_offset(w.output.imports.begin, num_rounds);
+           i < t.row_offset(w.output.imports.end, num_rounds); ++i)
+        x.detectors.push_back(i);
+    const auto first_column = t.column_offset(w.rounds.begin, num_rounds);
+    for (const auto &group : w.fault_column_sources) {
+      auto &faults = x.faults.emplace_back();
+      for (const auto j : group)
+        faults.push_back(first_column + j);
+    }
+    x.num_fault_columns = w.num_fault_columns;
+    x.num_virtual_outcome_columns = w.num_virtual_outcome_columns;
+    x.num_crossing_columns = w.num_crossing_columns;
+    x.num_logical_error_columns = w.num_logical_error_columns;
+    x.first_commit_column = w.commit_columns.begin;
+    x.end_commit_column = w.commit_columns.end;
+    if (w.rounds.begin > 0) {
+      x.first_crossing_fault = t.column_offset(w.rounds.begin - 1, num_rounds);
+      x.end_crossing_fault = first_column;
+    }
+    for (const auto &d : s.inputs)
+      x.inputs.push_back({d.from_node, d.k, d.to_input, d.exists});
+    out.windows.push_back(std::move(x));
+  } // end - for(s)
+  return out;
+} // end - export_windows()
+
+} // namespace experimental
 
 std::unique_ptr<decoding_task_graph>
 decoding_task_graph::from_topology(std::vector<task_graph_node_config> nodes,

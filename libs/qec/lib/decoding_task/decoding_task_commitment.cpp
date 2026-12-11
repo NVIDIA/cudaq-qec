@@ -775,8 +775,8 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
     const auto *kind = find_task_graph_node_kind(n.kind);
     if (kind && kind->name == "ingest")
       ingests[n.id] = &n;
-    else if (kind && kind->name == "decode_window")
-      windows[n.id] = &n;
+    else if (kind && kind->name == "decode_window" && !n.placed_window)
+      windows[n.id] = &n; // a placed window reads no ingest node
   }
   if (ingests.empty() && windows.empty())
     return layers;
