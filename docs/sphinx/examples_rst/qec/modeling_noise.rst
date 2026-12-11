@@ -3,10 +3,22 @@ Experiments and Noise Modeling
 
 These examples walk through several of the most common numerical error-correction experiments with the CUDA-Q QEC library: modeling noise at the **code-capacity** and **circuit-level**, and running full **memory circuit experiments**. For the background behind each, see :doc:`Experiments and noise modeling </components/qec/numerical_experiments>`.
 
+.. _code_capacity_noise_example:
+
 Code-Capacity Noise Modeling
 ----------------------------
 
-This example implements a code-capacity noise experiment: random ``X``/``Z`` errors are applied directly to the data qubits and decoded with a single-error look-up table. See :ref:`Code-capacity noise modeling <components/qec/numerical_experiments:Code-Capacity Noise Modeling>` for more details.
+This example implements a code-capacity noise experiment: random bit-flip
+(``X``) errors are applied directly to the data qubits and decoded with a
+single-error look-up table. See
+:ref:`Code-capacity noise modeling <components/qec/numerical_experiments:Code-Capacity Noise Modeling>`
+for more details.
+
+The Python example uses the QEC package and NumPy on a CPU, with no GPU or
+QPU required. It samples ten error patterns for the Steane code and compares
+the decoder's predicted logical flips with the actual flips. Unlike the
+:doc:`Quick Start </quickstart/quick_start>`, it can produce uncorrectable
+errors; its logical-error count varies between runs.
 
 CUDA-Q QEC Implementation
 +++++++++++++++++++++++++++++
@@ -14,9 +26,21 @@ Here's how to use CUDA-Q QEC to perform a code capacity noise model experiment i
 
 .. tab:: Python
 
+   :download:`Download code_capacity_noise.py <../../examples/qec/python/code_capacity_noise.py>`
+   and run it in your QEC Python environment:
+
+   .. code-block:: bash
+
+      python3 code_capacity_noise.py
+
    .. literalinclude:: ../../examples/qec/python/code_capacity_noise.py
       :language: python
       :start-after: [Begin Documentation]
+
+   The script prints the sampled data, syndromes, and predicted and actual
+   logical flips, followed by ``N logical errors in 10 shots``. It then shows
+   how to sample a batch with ``sample_code_capacity``. The ten shots illustrate
+   the workflow; they are not enough to estimate a logical error rate reliably.
 
 .. tab:: C++
 
