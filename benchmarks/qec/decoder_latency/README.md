@@ -76,6 +76,14 @@ To compare synchronous and asynchronous task-graph streaming with PyMatching:
   --mode stream
 ```
 
+To compare PyMatching with and without correlated matching on the same shots:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching,pymatching-correlated \
+  --distances 5,7,13
+```
+
 ## Workload and sweep behavior
 
 The benchmark generates a Stim `rotated_memory_z` circuit for every requested
@@ -132,6 +140,37 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
 - `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async parallel-window rows use it: a synchronous row decodes one window at a time whatever its value, and sliding-window rows always build one copy.
+- `--predecoder NAME`: a decoder that runs first on every parallel window and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none). Sliding-window rows ignore it.
+- `--pattern_param PATH=VALUE` (repeatable): any parameter of the `parallel_window` pattern, typed as the pattern's schema declares it. A dotted path names a parameter inside a nested section, such as a predecoder's own parameters. It is applied last, so it overrides the layout options above and `--predecoder`; a parameter the schema does not have is refused. Sliding-window rows ignore it.
+
+`--predecoder NAME` is short for `--pattern_param predecoder=NAME --pattern_param residual_from=parity_check`. Everything else about a predecoder goes through `--pattern_param`. For example, pymatching as the predecoder needs a merge strategy of its own:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async \
+  --distances 7 --rounds 100 \
+  --mode stream --round_interval_us 1 \
+  --predecoder pymatching \
+  --pattern_param predecoder_params.merge_strategy=smallest_weight
+```
+
+A TensorRT engine that returns observables and residual detectors takes one input shape, so each layer names its own engine and only the windows of a shot's interior are predecoded:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async \
+  --distances 7 --rounds 100 \
+  --mode stream --round_interval_us 1 \
+  --pattern_param predecoder=trt_decoder \
+  --pattern_param residual_from=model \
+  --pattern_param predecoder_variants=bulk \
+  --pattern_param predecoder_params_a.onnx_load_path=layer_a.onnx \
+  --pattern_param predecoder_params_a.engine_output_format=observables_and_residual_detectors \
+  --pattern_param predecoder_params_b.onnx_load_path=layer_b.onnx \
+  --pattern_param predecoder_params_b.engine_output_format=observables_and_residual_detectors
+```
 
 For example, to compare windowed decoding with monolithic pymatching on long shots:
 
@@ -232,6 +271,32 @@ replaces zero with a per-instance share of the available CPUs. It reserves
 CPUs for the instance thread so the decoder's worker pool does not contend
 with the thread driving its fork-join work. Explicit nonzero thread counts are
 forwarded unchanged.
+
+## Correlated matching
+
+`pymatching-correlated` is the one `--decoders` name that is not a plugin. It
+builds the `pymatching` plugin with `enable_correlations=true` and reports its
+rows under its own name and id, so listing it beside `pymatching` puts the two
+in one table.
+
+Every other decoder is built from the decomposed detector error model, in
+which Stim has split each error mechanism into graphlike components.
+Correlated matching needs the mechanisms whole, so `pymatching-correlated` is
+built from the same circuit's undecomposed model. Both models describe the same
+circuit and the two decoders are timed on the same sampled shots, so the
+latency and `LER` columns compare directly.
+
+- It works with every `--executions` value, both `--output` forms and both
+  `--source` forms.
+- A `--param merge_strategy=...` is not forwarded to it. Correlated matching
+  merges parallel edges independently and accepts no other strategy, so the
+  value applies to the `pymatching` rows only.
+- A correlated decode runs two matching passes, so expect its latency to be
+  more than twice that of `pymatching`.
+
+Passing `--param enable_correlations=true` to plain `pymatching` is not a
+substitute: on the decomposed model there is nothing left to correlate, so it
+pays for the second pass and decodes exactly as before.
 
 ## What is timed
 
@@ -386,6 +451,8 @@ surface-code matrix input and flat parameter interface.
 The following decoders are supported directly:
 
 - `pymatching`: the default CPU comparison decoder.
+- `pymatching-correlated`: `pymatching` with `enable_correlations`. See
+  [Correlated matching](#correlated-matching).
 - `nv-fusion-decoder`: supports batch and native real-time streaming
   measurements. The CMake option `CUDAQ_QEC_BUILD_FUSION_DECODER` must be
   enabled.

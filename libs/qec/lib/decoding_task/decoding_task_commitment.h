@@ -5,8 +5,9 @@
 
 // Internal header: the window schedule of a shot and commitment validation.
 // A layer is the windows one decode_window node decodes, from one ingest
-// window port; edges between decode_window nodes carry a layer's sends to
-// other layers' receive inputs, with their index maps.
+// window port, read directly or through the stages before the node; edges
+// between decode_window nodes carry a layer's sends to other layers'
+// receive inputs, with their index maps.
 // The build fills both from the topology, calls validate_commitment(), and
 // reports schedule_windows() through describe_schedule(). Never included
 // from a public header.
@@ -29,11 +30,12 @@ namespace cudaq::qec {
 class data_artifact_store;
 
 /// The windows one decode_window node decodes: the request of the ingest
-/// window port that feeds it.
+/// window port that feeds it, or the first of the stages before it.
 struct window_layer {
-  std::string node;       ///< The decode_window node's id
-  std::string port;       ///< The ingest output port: the layer's name
-  window_request request; ///< That port's entry of ingest.windows
+  std::string node;                ///< The decode_window node's id
+  std::string port;                ///< The ingest output port: the layer's name
+  window_request request;          ///< That port's entry of ingest.windows
+  std::vector<std::string> stages; ///< The stages before `node`, in order
 };
 
 /// An input of a scheduled window: the producer instance an edge maps it
@@ -110,9 +112,11 @@ std::size_t commitment_probe_rounds(const experiment_template &context,
 /// one finalizer, that every fault touching it is the finalizer's or
 /// committed elsewhere and delivered to the finalizer by a send covering
 /// the row, and that every detectable fault is committed exactly once
-/// (F1-F4); that sends match receives, none twice; and that no commit
-/// column has an ambiguous parallel column. A row that only unchecked_seams
-/// layers hold may have no finalizer.
+/// (F1-F4); that a window delivers every row of the rounds it commits,
+/// imports or sends to the row's finalizer, unless that is itself; that
+/// sends match receives, none twice; and that no commit column has an
+/// ambiguous parallel column. A row that only unchecked_seams layers hold
+/// may have no finalizer.
 /// @param store Where the layers' windows are built and read, once each, so
 /// the graph's nodes read the very windows checked; null to build them for
 /// the check alone. @p context must be the store's own template.
@@ -131,21 +135,35 @@ unfinalized_rows(const experiment_template &context,
                  const std::vector<window_layer> &layers,
                  const window_schedule &schedule);
 
+/// @p edges with every receive of a layer's earlier stage named as its
+/// layer's decode_window node's: the form validate_commitment() and
+/// schedule_windows() take a layer's sends in.
+/// @param behind By stage before a decode_window node, that node.
+std::vector<task_graph_edge>
+name_receives_by_layer(std::vector<task_graph_edge> edges,
+                       const std::map<std::string, std::string> &behind);
+
 /// Check a topology's windowed decoding before any node is built, and do
-/// nothing for a topology with no ingest or decode_window node. Every ingest
-/// node is fed by measurements alone and has a template. Every decode_window
-/// node is fed by one window port of an ingest node, which gives its layer,
-/// and receives only from decode_window nodes, on ports below its
-/// num_receives, from its own or earlier instances; the receives from the
-/// same instance close no cycle, in which a window would wait on itself. Two
-/// ingest nodes are two shots: no send joins their windows, and ones with
-/// different templates reach no common node. Each ingest node's layers and
-/// sends then pass validate_commitment(); one with unchecked_seams layers
-/// warns how many rows of its longest probe shot no window finalizes.
+/// nothing for a topology with no ingest, decode_window or predecode_window
+/// node. Every ingest node is fed by measurements alone and has a template.
+/// A layer is a chain of stages, each fed by the same instance of the one
+/// before: a predecode_window node, if it has one, then its decode_window
+/// node. Its first stage is fed by one window port of an ingest node, which
+/// gives the layer, and a predecode_window node feeds the input of its
+/// layer's decode_window node alone. The first stage receives only from
+/// decode_window nodes, on ports below its num_receives, from its own or
+/// earlier instances, and a later stage receives nothing; the receives from
+/// the same instance close no cycle, in which a window would wait on
+/// itself. Two ingest nodes are two shots: no
+/// send joins their windows, and ones with different templates reach no
+/// common node. Each ingest node's layers and sends then pass
+/// validate_commitment(); one with unchecked_seams layers warns how many
+/// rows of its longest probe shot no window finalizes.
 /// Each ingest node's template is registered in @p store, and its layers'
 /// windows are built there as validate_commitment() checks them.
 /// @return Each ingest node's layers, by node id: the decode_window nodes
-/// reading it, in id order. Empty for a topology with neither kind.
+/// reading it, in id order, each with the stages before it. Empty for a
+/// topology with none of these kinds.
 /// @throws std::invalid_argument naming the node or edge, or as
 /// experiment_template and validate_commitment() do.
 std::map<std::string, std::vector<window_layer>>
@@ -159,7 +177,9 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
 /// the shot uses: one per copy for the bulk, as an asynchronous graph runs
 /// max_in_flight copies, and one for each prefix or terminal variant, which
 /// the copies share; with the sha256 of each variant and template, as the
-/// store records them. Lowers patterns and validates the windows as
+/// store records them. A stage before a layer's decode_window node is
+/// listed too, for each variant it predecodes. Lowers patterns and
+/// validates the windows as
 /// from_topology() does, but builds no node. Internal until cudaq-edem fixes
 /// what a window is; empty for a topology without windows.
 /// @throws std::invalid_argument as from_topology() does for the layout, or

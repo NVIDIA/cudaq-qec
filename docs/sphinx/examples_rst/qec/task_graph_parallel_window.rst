@@ -134,6 +134,95 @@ Advanced options
        observables: ``reject`` (default) the configuration, or keep the
        ``most_likely``.
 
+Predecoding each window
+~~~~~~~~~~~~~~~~~~~~~~~
+
+A ``predecoder`` is a second decoder that runs first on every window. The
+window's ``inner`` decoder then decodes only the detectors the predecoder
+left unexplained, and is not run at all on a window the predecoder explains
+completely. The two results are combined before the window corrects its
+rounds, so the choice of predecoder does not change which rounds a window
+corrects.
+
+The pattern builds a ``predecode_window`` node for the predecoder in front of
+each layer's ``decode_window`` node. It takes the layer's windows from
+``ingest``, and for layer B the corrections A hands over, and passes each
+window on with what the predecoder found:
+
+.. image:: ../../../../assets/docs/task_graph_parallel_window_predecoder.svg
+   :alt: ingest feeds a predecode_window node in front of each layer:
+         A.pre, which feeds A, and B.pre, which feeds B. A hands corrections
+         to B.pre through its forward and backward ports, and an xor node,
+         sum, adds both layers' corrections for the corrections output.
+
+The nodes that read the logical value are the same as without a predecoder
+and are left out here; see `What the pattern builds`_.
+
+.. literalinclude:: ../../examples/qec/yaml/task_graph_parallel_window_predecoder.yaml
+   :language: yaml
+   :start-at: nodes:
+   :end-before: edges:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Parameter
+     - Meaning
+   * - ``predecoder``
+     - The decoder that runs first on every window.
+   * - ``predecoder_params``
+     - The predecoder's own parameters, as a nested mapping. The predecoder
+       runs on the entry's ``cuda_device_id``, as the inner decoder does.
+   * - ``predecoder_params_a``, ``predecoder_params_b``
+     - Layer A's or layer B's predecoder parameters, in place of
+       ``predecoder_params``, for a predecoder that is built for one
+       layer's windows.
+   * - ``residual_from``
+     - What the predecoder returns. Required with ``predecoder``:
+       ``parity_check``, for a decoder that reports the faults it finds, or
+       ``model``, for one that reports the observables it flips and the
+       detectors it leaves.
+   * - ``predecoder_reach``
+     - The detectors of a window a ``model`` predecoder may change.
+       ``commit`` (default): those of the rounds the window corrects or
+       hands to the other layer. ``window``: any of them; layer A then also
+       hands layer B what changed in the rounds before and after the ones
+       it corrects, which needs ``gap_rounds`` of at least
+       ``buffer_rounds``. ``window`` is accepted only with
+       ``residual_from: model``.
+   * - ``predecoder_variants``
+     - ``all`` (default): predecode every window. ``bulk``: predecode only
+       the windows of a shot's interior, which all share one model; the
+       windows at a shot's start and end go to ``inner`` unchanged.
+   * - ``predecoder_max_in_flight``
+     - Windows of each layer the predecoder may work on at once. Default:
+       ``max_in_flight``.
+
+A predecoder that does not converge on a window leaves that window to
+``inner`` unchanged, as does a ``model`` predecoder that changes a detector
+outside its reach.
+
+``predecoder_reach: window`` needs some care. An A window is only part of
+the shot. Near its first and last rounds, some detectors fire because of
+faults outside the window. The predecoder cannot see those faults, so it may
+explain the detectors wrongly. With the default reach it is not allowed to
+change those rounds. With ``window`` it is, and its changes are kept. A
+predecoder built for whole shots, such as a network trained on complete
+experiments, should therefore leave the first and last few rounds of an A
+window alone. This does not apply to B windows: their neighbors have already
+corrected the rounds on either side.
+
+A TensorRT engine that returns observables and residual detectors
+(``engine_output_format: observables_and_residual_detectors``) is a
+``model`` predecoder. An engine takes one input shape, so each layer names
+its own, for the detectors of its interior windows:
+
+.. literalinclude:: ../../examples/qec/yaml/task_graph_parallel_window_trt_predecoder.yaml
+   :language: yaml
+   :start-at: nodes:
+   :end-before: edges:
+
 Building a graph in code
 ++++++++++++++++++++++++
 

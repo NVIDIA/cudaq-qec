@@ -30,13 +30,16 @@ namespace cudaq::qec {
 /// the gap_rounds before A's commit zone, closed at both ports. Both share
 /// the column options. A's open input with boundary columns takes
 /// boundary_prior, or else, over the detectors faults cross into from the
-/// round before, the largest chance that an odd number of them fire.
+/// round before, the largest chance that an odd number of them fire. With
+/// `predecoder_reach: window`, A's forward send is a delta over its whole
+/// trailing buffer and a third send, `lead`, a delta over its leading one.
 /// @param params The pattern's parameters, which are checked against its
 /// schema first.
 /// @param context The template the windows are built on.
 /// @throws std::runtime_error naming the parameter if one is invalid;
 /// std::invalid_argument if A's input needs a prior and no fault crosses
-/// into the next round with a prior strictly between 0 and 1.
+/// into the next round with a prior strictly between 0 and 1, or if
+/// `predecoder_reach: window` has gap_rounds below buffer_rounds.
 std::pair<experimental::window_request, experimental::window_request>
 parallel_window_requests(const cudaqx::heterogeneous_map &params,
                          const experiment_template &context);
@@ -45,8 +48,14 @@ parallel_window_requests(const cudaqx::heterogeneous_map &params,
 /// appended to @p out in that order, and their edges, appended to
 /// @p edges. The edge into P's input feeds P.ingest instead, and the edges
 /// from P's output leave P.sum, which carries the corrections. With
-/// `output: corrections_and_logical`, P.readout and P.logical are added to
-/// feed the graph's `logical` output; that needs a phase of the template with
+/// `predecoder`, a predecode_window node P.A.pre is added before P.A and
+/// P.B.pre before P.B, with the predecoder and its parameters, a layer's
+/// own (`predecoder_params_a`, `predecoder_params_b`) in place of the
+/// shared ones: each reads its layer's window port, takes the layer's receives
+/// and feeds its layer's node. With `predecoder_reach: window`, A's `lead` send
+/// feeds a third receive of B's same instance. With `output:
+/// corrections_and_logical`, P.readout and P.logical are added to feed the
+/// graph's `logical` output; that needs a phase of the template with
 /// m2o_sparse, an edge from P to the graph's output, and no `logical` output
 /// of the graph's own. A template with a readout map needs `output` set.
 /// The inner decoder, max_in_flight and verify_residual go to both layers.
