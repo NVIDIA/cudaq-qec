@@ -440,13 +440,14 @@ bool sliding_window::decode_window(cancellation_token tok) {
             window_results[s][c];
       }
     }
-    // Back out committed errors from the next window's syndrome by flipping
-    // the rows where the corresponding H columns have a 1. Read directly off
-    // the canonical CSC arrays.
+    // Back out committed errors from the syndrome of every later window by
+    // flipping the rows where the corresponding H columns have a 1. Read
+    // directly off the canonical CSC arrays. A committed column can reach
+    // past the first round of the next window (a DEM whose errors span more
+    // than two rounds), so every row from the next window's start on is
+    // backed out, not only that first round.
     std::size_t syndrome_start_next_window =
         layout.round_start((w + 1) * step_size);
-    std::size_t syndrome_end_next_window =
-        layout.round_start((w + 1) * step_size + 1) - 1;
     const auto &h_ptr = this->H.ptr();
     const auto &h_indices = this->H.indices();
     for (std::size_t s = 0; s < batch_size; ++s) {
@@ -457,8 +458,7 @@ bool sliding_window::decode_window(cancellation_token tok) {
               static_cast<std::size_t>(c + this_window_first_column);
           for (auto p = h_ptr[pcm_col_ix]; p < h_ptr[pcm_col_ix + 1]; ++p) {
             const auto r = h_indices[p];
-            if (r >= syndrome_start_next_window &&
-                r <= syndrome_end_next_window)
+            if (r >= syndrome_start_next_window)
               syndrome_mods[s][r] = syndrome_mods[s][r] ^ true;
           }
         }

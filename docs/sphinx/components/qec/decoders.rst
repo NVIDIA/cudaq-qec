@@ -66,7 +66,7 @@ CUDA-Q QEC provides pre-built decoders for a variety of use cases.
      - Yes
      - Yes
      - Yes
-     - Simple LUT decoders; ``multi_error_lut`` handles up to ``lut_error_depth`` errors
+     - Simple LUT decoders; ``multi_error_lut`` handles up to ``lut_error_depth`` errors. Given ``error_rate_vec``, a syndrome that several error sets produce decodes to the most likely one; otherwise to the lowest-weight one
    * - Sliding Window Decoder
      - `"sliding_window"`
      - Yes
