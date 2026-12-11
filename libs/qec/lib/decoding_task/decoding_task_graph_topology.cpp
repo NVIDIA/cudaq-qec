@@ -48,17 +48,25 @@ constexpr std::size_t async_record_contexts = 16;
 constexpr std::size_t default_async_queue_capacity = 32;
 
 // The queue a windowed graph gets for an async_queue_capacity of 0 (see
-// task_graph_options), never fewer than default_async_queue_capacity.
+// task_graph_options), never fewer than default_async_queue_capacity. A
+// layer's windows in flight are those of every stage of it: its
+// decode_window node and those in front, which @p behind maps to it.
 std::size_t windowed_queue_capacity(
     const std::vector<task_graph_node_config> &nodes,
-    const std::map<std::string, std::pair<std::string, window_request>>
-        &layers) {
+    const std::map<std::string, std::pair<std::string, window_request>> &layers,
+    const std::map<std::string, std::string> &behind) {
   std::size_t capacity = default_async_queue_capacity;
+  std::map<std::string, std::size_t> in_flight; // By decode_window node
   for (const auto &cfg : nodes)
-    if (const auto layer = layers.find(cfg.id); layer != layers.end())
-      capacity = std::max(
-          capacity, (cfg.max_in_flight + 1) *
-                        static_cast<std::size_t>(layer->second.second.period));
+    if (layers.count(cfg.id)) {
+      const auto layer = behind.find(cfg.id);
+      in_flight[layer == behind.end() ? cfg.id : layer->second] +=
+          cfg.max_in_flight;
+    }
+  for (const auto &[node, copies] : in_flight)
+    capacity = std::max(
+        capacity,
+        (copies + 1) * static_cast<std::size_t>(layers.at(node).second.period));
   return capacity;
 } // end - windowed_queue_capacity()
 
@@ -395,6 +403,12 @@ node_build_context prepare_node(task_graph_node_config &cfg,
           where + " of kind '" + kind.name +
           "' handles O at the graph level, so its inner decoder must not be "
           "given one");
+    // A kind that applies O itself withholds it and gets an error frame back.
+    // A decoder that asks (see decoder_takes_window_columns) is given O all
+    // the same, as model data; the output request is unchanged.
+    const bool with_observables =
+        decoder_takes_observables ||
+        decoder_takes_window_columns(cfg.decoder_type);
     auto inputs = [&] {
       // Native consumers need the authoritative recipe to preserve streaming
       // phase/FINAL semantics, not just its finite-window equivalent matrices.
@@ -402,13 +416,13 @@ node_build_context prepare_node(task_graph_node_config &cfg,
       if (native_chunks) {
         auto native =
             decoder_init::from_dem_chunks(std::move(*prepared_chunks), *ctx.d);
-        return decoder_takes_observables ? std::move(native)
-                                         : native.without_observables();
+        return with_observables ? std::move(native)
+                                : native.without_observables();
       }
       if (closed_model)
-        return decoder_takes_observables ? std::move(*closed_model)
-                                         : closed_model->without_observables();
-      return decoder_takes_observables
+        return with_observables ? std::move(*closed_model)
+                                : closed_model->without_observables();
+      return with_observables
                  ? decoder_init(*closed_dem, *ctx.d)
                  : decoder_init(*ctx.h, std::nullopt, closed_dem->error_rates,
                                 *ctx.d, closed_dem->error_ids);
@@ -749,9 +763,12 @@ struct graph_windows {
   data_artifact_store store;
   /// By ingest or logical_readout node.
   std::map<std::string, std::shared_ptr<const experiment_template>> templates;
-  /// By decode_window node: the ingest node it reads, and its layer.
+  /// By stage of a layer: the ingest node it reads, and its layer.
   std::map<std::string, std::pair<std::string, window_request>> layers;
-  /// By decode_window node: its receives' guarantees, by receive index.
+  /// By stage before a decode_window node: that node.
+  std::map<std::string, std::string> behind;
+  /// By the node that takes a layer's receives: their guarantees, by
+  /// receive index.
   std::map<std::string, std::vector<std::optional<std::int64_t>>> guarantees;
 };
 
@@ -773,14 +790,23 @@ void record_graph_windows(
   for (const auto &[ingest, ingest_layers] : layers) {
     // Ingest numbers its publications from its layers' first window.
     auto base = std::numeric_limits<std::int64_t>::max();
+    // A layer is named by any of its stages: a receive lands on its first.
     const auto layer_of = [&](const std::string &node) {
       const auto it = std::find_if(
           ingest_layers.begin(), ingest_layers.end(),
-          [&](const window_layer &layer) { return layer.node == node; });
+          [&](const window_layer &layer) {
+            return layer.node == node ||
+                   std::find(layer.stages.begin(), layer.stages.end(), node) !=
+                       layer.stages.end();
+          });
       return it == ingest_layers.end() ? nullptr : &*it;
     };
     for (const auto &layer : ingest_layers) {
       windows.layers[layer.node] = {ingest, layer.request};
+      for (const auto &stage : layer.stages) {
+        windows.layers[stage] = {ingest, layer.request};
+        windows.behind[stage] = layer.node;
+      }
       base = std::min(base, window_instances(layer.request, 0).begin);
     }
     // A send between two of its layers, into receive_i; validation has
@@ -801,9 +827,9 @@ void record_graph_windows(
 } // end - record_graph_windows()
 
 // Give a windowed node what its builder reads: an ingest node its template
-// and layers (a logical_readout node its template), a decode_window node the
-// store, its ingest node's template, its layer and its inner decoder, which
-// it builds per window variant.
+// and layers (a logical_readout node its template), and each stage of a
+// layer the store, its ingest node's template, its layer and its decoder
+// recipe, which a decode_window node builds per window variant.
 void attach_windows(const task_graph_node_config &cfg,
                     const graph_windows &windows, node_build_context &ctx) {
   if (const auto t = windows.templates.find(cfg.id);
@@ -950,8 +976,12 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
     const auto ingest_cfg =
         std::find_if(nodes.begin(), nodes.end(),
                      [&](const auto &cfg) { return cfg.id == ingest; });
+    std::map<std::string, std::string> behind;
     std::vector<task_graph_edge> sends;
-    for (const auto &e : edges)
+    for (const auto &layer : layers)
+      for (const auto &stage : layer.stages)
+        behind[stage] = layer.node;
+    for (const auto &e : name_receives_by_layer(edges, behind))
       if (is_layer(e.from_node) && is_layer(e.to_node))
         sends.push_back(e);
     const auto context = store.add_template(*ingest_cfg->dem);
@@ -960,6 +990,12 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
                  layers.begin(), layers.end(),
                  [&](const window_layer &layer) { return layer.node == node; })
           ->request;
+    };
+    const auto stages_of = [&](const std::string &node) -> const auto & {
+      return std::find_if(
+                 layers.begin(), layers.end(),
+                 [&](const window_layer &layer) { return layer.node == node; })
+          ->stages;
     };
     auto schedule = schedule_windows(context, layers, sends, num_rounds);
     out.templates[ingest] = store.template_sha256(*context);
@@ -973,16 +1009,31 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
                                          return d.node == window.node &&
                                                 d.variant == window.variant;
                                        });
-      if (!counted)
+      if (!counted) {
+        const auto sha256 = store.window_sha256(*context, layer_of(window.node),
+                                                window.variant);
+        // The copies a node builds of this variant's decoder.
+        const auto copies = [&](const task_graph_node_config &cfg) {
+          return options.async_streaming && window.variant.bulk()
+                     ? cfg.max_in_flight
+                     : std::size_t{1};
+        };
         out.decoders.push_back(
-            {window.node, window.variant,
-             options.async_streaming && window.variant.bulk()
-                 ? node->max_in_flight
-                 : std::size_t{1},
-             store.window_sha256(*context, layer_of(window.node),
-                                 window.variant)});
+            {window.node, window.variant, copies(*node), sha256});
+        // A stage before the node builds a predecoder for each variant it
+        // predecodes.
+        for (const auto &stage : stages_of(window.node)) {
+          const auto pre =
+              std::find_if(nodes.begin(), nodes.end(),
+                           [&](const auto &cfg) { return cfg.id == stage; });
+          if (window.variant.bulk() ||
+              pre->node_params.get<std::string>("variants", "all") != "bulk")
+            out.decoders.push_back(
+                {stage, window.variant, copies(*pre), sha256});
+        }
+      } // end - if(!counted)
       out.windows.push_back(std::move(window));
-    }
+    } // end - for(window)
   } // end - for(ingest, layers)
   std::sort(out.decoders.begin(), out.decoders.end(),
             [](const auto &a, const auto &b) {
@@ -1128,7 +1179,7 @@ decoding_task_graph::from_topology(std::vector<task_graph_node_config> nodes,
   if (options.async_streaming && options.async_queue_capacity == 0 &&
       !windows.layers.empty())
     options.async_queue_capacity =
-        windowed_queue_capacity(nodes, windows.layers);
+        windowed_queue_capacity(nodes, windows.layers, windows.behind);
   return assemble(std::move(i), options);
 }
 

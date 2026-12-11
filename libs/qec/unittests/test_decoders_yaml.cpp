@@ -7026,6 +7026,30 @@ TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering) {
       }
 } // end - TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering)
 
+// The docs' parallel_window example with a predecoder decodes as the
+// example without one: every single data-qubit flip, at the start, middle
+// and end of shots of every length up to 40 rounds, gives the correction
+// the repetition code's observable needs, and the logical measurement
+// reads 0.
+TEST(DocsExamples, ParallelWindowPredecoderYamlDecodes) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  const auto config = cfg::multi_decoder_config::from_yaml_str(
+      docs_yaml("task_graph_parallel_window_predecoder.yaml"));
+  auto graph = build_task_graph(config.decoders.at(0));
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  for (std::size_t rounds = 3; rounds <= 40; ++rounds)
+    for (const std::size_t from : {std::size_t{0}, rounds / 2, rounds - 1})
+      for (std::size_t qubit = 0; qubit < 5; ++qubit) {
+        SCOPED_TRACE("rounds " + std::to_string(rounds) + ", qubit " +
+                     std::to_string(qubit) + " from " + std::to_string(from));
+        const std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>
+            want{{qubit == 0}, {0}};
+        EXPECT_EQ(stream_rep5_shot(*graph, rounds, qubit, from), want);
+      }
+} // end - TEST(DocsExamples, ParallelWindowPredecoderYamlDecodes)
+
 // The docs' predecoder graph streams, and its corrections add the
 // predecoder's and the global decoder's: a data-qubit flip in a shot's last
 // round is corrected only when it flips the observable.

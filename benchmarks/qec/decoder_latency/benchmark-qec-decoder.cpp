@@ -21,7 +21,11 @@
 //
 // Run with --help for the available knobs.
 //
-// Examples, where <decoder> is any name the plugin registry resolves:
+// Examples, where <decoder> is any name the plugin registry resolves, or
+// pymatching-correlated: pymatching with enable_correlations, on the model
+// with its correlated error mechanisms left whole. Listing it beside
+// pymatching compares the two on the same shots:
+//   benchmark-qec-decoder --decoders pymatching,pymatching-correlated
 //   benchmark-qec-decoder --decoders <decoder>,<decoder>
 //   benchmark-qec-decoder \
 //     --decoders <decoder>,<decoder> \
@@ -133,6 +137,25 @@ bool is_windowed(execution_kind kind) {
          kind == execution_kind::parallel_window_async || is_sliding(kind);
 }
 
+// A --decoders entry: the label its rows carry, the plugin that decodes them
+// and whether it runs correlated matching.
+struct decoder_entry {
+  std::string label;
+  std::string plugin;
+  bool correlated = false;
+};
+
+// The one --decoders label that is not a plugin name. It builds pymatching
+// with enable_correlations, which splits each error mechanism that fires more
+// than two detectors itself, so it is given the undecomposed model.
+const char *const correlated_pymatching = "pymatching-correlated";
+
+decoder_entry resolve_decoder(const std::string &label) {
+  if (label == correlated_pymatching)
+    return {label, "pymatching", true};
+  return {label, label, false};
+}
+
 // ── Options
 // ───────────────────────────────────────────────────────────────────
 
@@ -179,6 +202,9 @@ struct options {
   // pattern's accuracy test streams with; only async parallel-window rows
   // use more than 1.
   std::size_t max_in_flight = 4;
+  // A decoder that runs first on every parallel window; empty for none. It
+  // returns fault columns, and the window's decoder decodes what it leaves.
+  std::string predecoder;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
   cudaq::qec::decode_result_type output =
@@ -209,7 +235,10 @@ void print_usage(const char *argv0) {
   std::cout
       << "Usage: " << argv0 << " [options]\n"
       << "  --decoders NAME[,...]      plugins to compare (default: "
-         "pymatching)\n"
+         "pymatching).\n"
+      << "                             pymatching-correlated is pymatching\n"
+      << "                             with enable_correlations, on the\n"
+      << "                             undecomposed model\n"
       << "  --distance N               single distance (default 5)\n"
       << "  --distances N[,N,...]      distances to sweep\n"
       << "  --rounds N[,N,...]         round counts to sweep "
@@ -279,6 +308,9 @@ void print_usage(const char *argv0) {
       << "  --max_in_flight N          parallel-window copies of each layer\n"
       << "                             (default 4; async parallel-window\n"
       << "                             rows only)\n"
+      << "  --predecoder NAME          decoder that runs first on every\n"
+      << "                             parallel window, returning the faults\n"
+      << "                             it finds (default: none)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -454,6 +486,8 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
       opts.gap_rounds = std::stoull(val);
     } else if (arg == "--max_in_flight") {
       opts.max_in_flight = std::stoull(val);
+    } else if (arg == "--predecoder") {
+      opts.predecoder = val;
     } else if (arg == "--output") {
       if (val == "observables") {
         opts.output = cudaq::qec::decode_result_type::observables;
@@ -703,6 +737,19 @@ measurements_per_round(const circuit_records &records,
   return widths;
 } // end - measurements_per_round()
 
+// The circuit's detector error model: with @p decompose_errors every error
+// mechanism split into graphlike components, as uncorrelated matching needs,
+// and without it each mechanism whole, as correlated matching needs.
+stim::DetectorErrorModel circuit_dem(const stim::Circuit &circuit,
+                                     bool decompose_errors) {
+  return stim::ErrorAnalyzer::circuit_to_detector_error_model(
+      circuit, decompose_errors, /*fold_loops=*/true,
+      /*allow_gauge_detectors=*/false,
+      /*approximate_disjoint_errors_threshold=*/0,
+      /*ignore_decomposition_failures=*/false,
+      /*block_decomposition_from_introducing_remnant_edges=*/false);
+}
+
 benchmark_data generate_data(const options &opts, std::size_t distance,
                              std::size_t rounds, double noise) {
   stim::CircuitGenParameters gen(rounds, distance, "rotated_memory_z");
@@ -764,12 +811,7 @@ benchmark_data generate_data(const options &opts, std::size_t distance,
       data.observable_masks[s] ^= uint64_t{1};
   }
 
-  data.dem = stim::ErrorAnalyzer::circuit_to_detector_error_model(
-      data.circuit, /*decompose_errors=*/true, /*fold_loops=*/true,
-      /*allow_gauge_detectors=*/false,
-      /*approximate_disjoint_errors_threshold=*/0,
-      /*ignore_decomposition_failures=*/false,
-      /*block_decomposition_from_introducing_remnant_edges=*/false);
+  data.dem = circuit_dem(data.circuit, /*decompose_errors=*/true);
   return data;
 } // end - generate_data()
 
@@ -787,10 +829,12 @@ struct dem_matrices {
   std::optional<cudaq::qec::dem_chunks_spec> window_chunks;
 };
 
-// Extract H, O, and priors from the decomposed DEM without depending on
-// PyMatching internals.  Stim's decompose_errors=true splits hyperedges
-// into graphlike components separated by ^ (is_separator()) targets; each
-// component becomes one column of H with 1 or 2 non-zero rows.
+// Extract H, O, and priors from a DEM without depending on PyMatching
+// internals.  Stim's decompose_errors=true splits hyperedges into graphlike
+// components separated by ^ (is_separator()) targets; each component becomes
+// one column of H with 1 or 2 non-zero rows.  An undecomposed DEM has no
+// separators, so each error mechanism is one column, however many detectors
+// it fires.
 dem_matrices make_matrices(const stim::DetectorErrorModel &dem) {
   struct edge {
     double p = 0.0;
@@ -857,11 +901,11 @@ std::vector<int32_t> detector_round_map(const stim::Circuit &circuit) {
 }
 
 // Give every detector round the widest round's width, renumbering detector d
-// of round r to r * width + d, in the matrices, the sampled syndromes and @p
-// dr. Chunked models carry one detector width per round, and Stim's first and
-// last rounds hold fewer detectors than the bulk; the added detectors flip
-// with no fault, so they never fire.
-void pad_rounds(dem_matrices &m, benchmark_data &data,
+// of round r to r * width + d, in every model's matrices, the sampled
+// syndromes and @p dr. Chunked models carry one detector width per round, and
+// Stim's first and last rounds hold fewer detectors than the bulk; the added
+// detectors flip with no fault, so they never fire.
+void pad_rounds(const std::vector<dem_matrices *> &models, benchmark_data &data,
                 std::vector<int32_t> &dr) {
   if (!std::is_sorted(dr.begin(), dr.end()))
     throw std::runtime_error("--source chunks needs detectors numbered round "
@@ -881,13 +925,15 @@ void pad_rounds(dem_matrices &m, benchmark_data &data,
   }
   const std::size_t nd = num_rounds * width;
 
-  auto columns = m.H.to_nested_csc();
-  for (auto &column : columns)
-    for (auto &det : column)
-      det = padded[det];
-  m.H = cudaq::qec::sparse_binary_matrix::from_nested_csc(
-      static_cast<index_type>(nd), static_cast<index_type>(columns.size()),
-      columns);
+  for (auto *m : models) {
+    auto columns = m->H.to_nested_csc();
+    for (auto &column : columns)
+      for (auto &det : column)
+        det = padded[det];
+    m->H = cudaq::qec::sparse_binary_matrix::from_nested_csc(
+        static_cast<index_type>(nd), static_cast<index_type>(columns.size()),
+        columns);
+  }
   for (std::size_t s = 0; s < data.soft_syndromes.size(); ++s) {
     std::vector<cudaq::qec::float_t> soft(nd, 0.0);
     std::vector<uint8_t> hard(nd, 0);
@@ -1198,11 +1244,17 @@ std::size_t auto_thread_share(const options &opts, std::size_t instances,
 //                 explicitly lists them.  This silently skips a knob for every
 //                 decoder that does not declare it, without warnings or
 //                 validation failures.
+//
+//   Correlated -- a pymatching-correlated row gets enable_correlations, and
+//                 not a merge_strategy typed for the uncorrelated rows:
+//                 correlated matching merges independently and refuses any
+//                 other strategy.
 cudaqx::heterogeneous_map build_decoder_params(
-    const std::string &name, const std::vector<int32_t> &dr,
+    const decoder_entry &entry, const std::vector<int32_t> &dr,
     std::size_t block_leaf,
     const std::vector<std::pair<std::string, std::string>> &extra,
     std::size_t auto_threads) {
+  const std::string &name = entry.plugin;
   const auto *schema = cudaq::qec::decoding::config::find_decoder_schema(name);
 
   auto in_schema = [&](const std::string &key) -> bool {
@@ -1251,7 +1303,7 @@ cudaqx::heterogeneous_map build_decoder_params(
       p.insert(key, static_cast<uint64_t>(std::stoull(val)));
       continue;
     }
-    if (!in_schema(key))
+    if (!in_schema(key) || (entry.correlated && key == "merge_strategy"))
       continue;
 
     bool inserted = false;
@@ -1288,6 +1340,8 @@ cudaqx::heterogeneous_map build_decoder_params(
       insert_typed(p, key, val);
   }
 
+  if (entry.correlated)
+    p.insert("enable_correlations", true);
   return p;
 } // end - build_decoder_params()
 
@@ -1337,7 +1391,9 @@ double elapsed_us(clock_type::time_point a, clock_type::time_point b) {
 // One point of the sweep: everything that identifies a row of the report.
 struct sweep_point {
   int decoder_id = 0;
+  // The plugin that decodes the row, and whether it runs correlated matching.
   std::string decoder_name;
+  bool correlated = false;
   std::string name;
   execution_kind execution = execution_kind::decoder;
   std::size_t distance = 0;
@@ -1789,8 +1845,9 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
   node.params = dec_params;
   // A window decodes to errors, whose columns pymatching's default
   // `disallow` strategy rejects when two share a detector pair; the app
-  // examples keep the lighter of such edges.
-  if (point.decoder_name == "pymatching" &&
+  // examples keep the lighter of such edges. Correlated matching merges
+  // such columns independently and takes no other strategy.
+  if (point.decoder_name == "pymatching" && !point.correlated &&
       !node.params.contains("merge_strategy"))
     node.params.insert("merge_strategy", std::string("smallest_weight"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
@@ -1804,6 +1861,10 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
       {"buffer_rounds", or_default(opts.buffer_rounds, d)},
       {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
       {"output", std::string("corrections")}};
+  if (!opts.predecoder.empty()) {
+    node.node_params.insert("predecoder", opts.predecoder);
+    node.node_params.insert("residual_from", std::string("parity_check"));
+  }
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},
@@ -2229,6 +2290,13 @@ int main(int argc, char **argv) {
               << " is narrower than width " << opts.cores.width
               << ", so instances share CPUs\n";
 
+  std::vector<decoder_entry> entries;
+  for (const auto &label : opts.decoders)
+    entries.push_back(resolve_decoder(label));
+  const bool any_correlated =
+      std::any_of(entries.begin(), entries.end(),
+                  [](const decoder_entry &entry) { return entry.correlated; });
+
   // Accumulate all rows first so each mode's table is printed contiguously.
   std::vector<measurement> batch_rows, stream_rows;
   const std::size_t mode_count = static_cast<std::size_t>(opts.run_batch) +
@@ -2280,29 +2348,45 @@ int main(int argc, char **argv) {
 
       for (const double noise : opts.noises) {
         auto data = generate_data(opts, distance, rounds, noise);
-        auto matrices = make_matrices(data.dem);
+        // The decomposed model, which every decoder but correlated matching
+        // decodes, and beside it the undecomposed one when a row needs it.
+        // Both describe the same circuit, so they share the sampled shots.
+        std::vector<dem_matrices> models;
+        models.push_back(make_matrices(data.dem));
+        if (any_correlated)
+          models.push_back(make_matrices(
+              circuit_dem(data.circuit, /*decompose_errors=*/false)));
         auto dr = detector_round_map(data.circuit);
         if (opts.source == cudaq::qec::decoder_model_source::dem_chunks) {
-          pad_rounds(matrices, data, dr);
-          add_chunks(matrices, dr);
+          std::vector<dem_matrices *> to_pad;
+          for (auto &model : models)
+            to_pad.push_back(&model);
+          pad_rounds(to_pad, data, dr);
+          for (auto &model : models)
+            add_chunks(model, dr);
         }
         // A model the chunker cannot split, such as a shot too short to
-        // repeat a round, skips this point's windowed rows only.
-        std::string window_error;
+        // repeat a round, skips its windowed rows only.
+        std::vector<std::string> window_errors(models.size());
         if (std::any_of(opts.executions.begin(), opts.executions.end(),
                         is_windowed)) {
-          try {
-            add_window_chunks(matrices, data, distance, rounds);
-          } catch (const std::exception &e) {
-            window_error = e.what();
+          for (std::size_t i = 0; i < models.size(); ++i) {
+            try {
+              add_window_chunks(models[i], data, distance, rounds);
+            } catch (const std::exception &e) {
+              window_errors[i] = e.what();
+            }
           }
         }
         const auto &round_widths = data.round_widths;
-        const std::vector<int32_t> param_dr =
-            matrices.chunks ? std::vector<int32_t>{} : dr;
 
-        for (int id = 0; id < static_cast<int>(opts.decoders.size()); ++id) {
-          const auto &name = opts.decoders[static_cast<std::size_t>(id)];
+        for (int id = 0; id < static_cast<int>(entries.size()); ++id) {
+          const auto &entry = entries[static_cast<std::size_t>(id)];
+          const auto &name = entry.label;
+          const auto &matrices = models[entry.correlated ? 1 : 0];
+          const auto &window_error = window_errors[entry.correlated ? 1 : 0];
+          const std::vector<int32_t> param_dr =
+              matrices.chunks ? std::vector<int32_t>{} : dr;
           try {
             for (const auto execution : opts.executions) {
               if (is_windowed(execution) && !window_error.empty()) {
@@ -2320,14 +2404,15 @@ int main(int argc, char **argv) {
                 // shot's detector rounds do not describe its model.
                 const cudaqx::heterogeneous_map dec_params =
                     build_decoder_params(
-                        name,
+                        entry,
                         is_windowed(execution) ? std::vector<int32_t>{}
                                                : param_dr,
                         block_leaf, opts.extra_params,
                         auto_thread_share(opts, instances, execution));
                 sweep_point point;
                 point.decoder_id = id;
-                point.decoder_name = name;
+                point.decoder_name = entry.plugin;
+                point.correlated = entry.correlated;
                 point.execution = execution;
                 point.name = execution == execution_kind::decoder
                                  ? name

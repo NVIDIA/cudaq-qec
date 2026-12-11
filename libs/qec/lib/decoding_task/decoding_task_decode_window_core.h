@@ -10,7 +10,9 @@
 // name: the canonical workload, into a slot sized beforehand for every
 // variant. Fires into different slots may run at once. Sends carry their
 // rows' place in the shot, so a receive needs neither instance's model.
-// Never included from a public header.
+// A layer with a predecode_window node hands the core its windows already
+// received; the checking and applying of receives is declared here for
+// both cores. Never included from a public header.
 
 #pragma once
 
@@ -22,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -69,6 +72,42 @@ inline void copy_send(const window_send_value &from, window_send_payload &to) {
 inline window_send_value receive_of(const window_send_payload &payload) {
   return {payload.values, payload.send, payload.first_row};
 }
+
+/// Check that a window of @p variant, spanning @p rounds from shot row
+/// @p first_row, is window @p k of the layer @p request on @p context: its
+/// rounds are the request's zones at k's anchor, clipped to the shot, whose
+/// end a terminal variant gives. The decode_window and predecode_window
+/// cores both check a window so. Allocates nothing for a window that passes.
+/// @param span zone_span() of @p request, which a core finds once.
+/// @param kind The node kind the error names.
+/// @throws std::invalid_argument naming @p kind and what differs.
+void check_layer_window(const experiment_template &context,
+                        const window_request &request, round_range span,
+                        std::int64_t k, const variant_key &variant,
+                        round_range rounds, std::size_t first_row,
+                        const char *kind);
+
+/// Check @p window's rows and @p receives against its variant @p w, before
+/// anything is written: a delta lands on an own row and a residual on an
+/// imported one, and every imported row is reached.
+/// @param receives One per receive port: the producer instance's send, or
+/// null when that instance does not exist.
+/// @param covered Scratch, of at least @p w's imported rows.
+/// @param kind The node kind the error names.
+/// @throws std::invalid_argument naming @p kind, if @p window does not hold
+/// the variant's own rows, a received send reaches a row the window does not
+/// take in its mode, or an imported row receives no residual.
+void check_receives(const decoding_window &w, const window_rows &window,
+                    std::span<const window_send_value *const> receives,
+                    std::vector<std::uint8_t> &covered, const char *kind);
+
+/// Write @p window's detectors after @p receives, which check_receives()
+/// has passed, to @p detectors: its own rows, each delta applied, then its
+/// imported rows, as their residuals set them. Allocates nothing.
+/// @param detectors One per row of @p w's model.
+void apply_receives(const decoding_window &w, const window_rows &window,
+                    std::span<const window_send_value *const> receives,
+                    std::vector<std::uint8_t> &detectors);
 
 /// One fire's results, held in its slot until the slot fires again. A
 /// prefix or terminal variant's detectors, solution and sends lie in its
@@ -146,6 +185,16 @@ public:
   const window_fire &fire(std::size_t slot, const window_rows &window,
                           std::span<const window_send_value *const> receives);
 
+  /// Fire the window @p received holds into @p slot, as fire() above does a
+  /// window and its receives: a predecode_window node has applied them,
+  /// and a window it predecoded is finished by solve_predecoded_window().
+  /// @throws std::invalid_argument if the slot does not exist, or the
+  /// window is not this layer's window k, of one of its variants, holding
+  /// every row of that variant and, if predecoded, an estimate for every
+  /// decoder column and a residual for every row; std::logic_error as
+  /// fire() above does.
+  const window_fire &fire(std::size_t slot, const predecode_result &received);
+
   /// Start a new shot: no slot holds a fire, so held() shows none of an
   /// earlier shot's windows.
   void reset();
@@ -172,6 +221,9 @@ public:
   std::size_t num_variants() const { return variants_.size(); }
   /// The slots.
   std::size_t num_slots() const { return fires_.size(); }
+  /// The CUDA device the decoders are pinned to, if any: all are built
+  /// from one set of parameters, so they share it.
+  std::optional<int> cuda_device_id() const;
   /// The most rows send @p s has in any variant.
   std::size_t max_send_rows(std::size_t s) const;
 
@@ -191,8 +243,20 @@ private:
   [[noreturn]] void fail(const std::string &what) const;
   /// Throws std::invalid_argument unless @p slot exists.
   void check_slot(std::size_t slot) const;
-  /// The shot row where @p window's first round starts.
-  std::size_t first_row(const window_rows &window) const;
+  /// The index of the variant @p key, which window @p k carries.
+  /// @throws std::invalid_argument if it is none of this layer's.
+  std::size_t variant_index(const variant_key &key, std::int64_t k) const;
+  /// Decode and commit window @p k, of variant @p v, into @p slot. The
+  /// window and what it receives have been checked. @p fill writes its
+  /// detectors, one per row of the variant's model, once the variant's
+  /// decoder is claimed and the slot is marked unfired.
+  /// @param predecoded The window as a predecode_window node predecoded
+  /// it; null, or with no estimate, for a window that was not.
+  template <typename Fill>
+  const window_fire &decode(std::size_t slot, std::size_t v, std::int64_t k,
+                            round_range rounds, std::size_t first_row,
+                            Fill &&fill,
+                            const predecode_result *predecoded = nullptr);
 
   std::shared_ptr<const experiment_template> context_;
   window_request request_;

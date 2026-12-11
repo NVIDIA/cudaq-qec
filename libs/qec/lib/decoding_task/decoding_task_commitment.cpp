@@ -759,6 +759,19 @@ void warn_unchecked_seams(const std::string &ingest,
 
 } // namespace
 
+// A receive lands on the node that applies it, the first stage of its
+// layer, but the commitment is the layer's, which its decode_window node
+// names.
+std::vector<task_graph_edge>
+name_receives_by_layer(std::vector<task_graph_edge> edges,
+                       const std::map<std::string, std::string> &behind) {
+  for (auto &e : edges)
+    if (const auto layer = behind.find(e.to_node);
+        layer != behind.end() && e.to_input != "input")
+      e.to_node = layer->second;
+  return edges;
+}
+
 // Shape first, so a mistake is named for what it is rather than as the
 // commitment failure it causes; then validate_commitment() per ingest node.
 std::map<std::string, std::vector<window_layer>>
@@ -766,19 +779,39 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
                          const std::vector<task_graph_edge> &edges,
                          data_artifact_store &store) {
   std::map<std::string, const task_graph_node_config *> ingests;
+  // Every stage, and the decode_window nodes among them, which end a layer.
+  std::map<std::string, const task_graph_node_config *> stages;
   std::map<std::string, const task_graph_node_config *> windows;
   std::map<std::string, std::shared_ptr<const experiment_template>> templates;
+  // What feeds a stage: its layer's ingest window port, which a
+  // decode_window node is given too, or the stage before it.
   std::map<std::string, std::pair<std::string, std::string>> fed_by;
+  std::map<std::string, std::string> before;
+  // The stages before a decode_window node, in order, and that node by
+  // each of them.
+  std::map<std::string, std::vector<std::string>> in_front;
+  std::map<std::string, std::string> behind;
   std::map<std::string, std::vector<window_layer>> layers;
   std::map<std::string, std::vector<task_graph_edge>> sends;
+  // Whether @p id is a stage that does not end its layer.
+  const auto hands_on = [&](const std::string &id) {
+    return stages.count(id) && !windows.count(id);
+  };
+  // The registered name of stage @p id's kind.
+  const auto kind_of = [&](const std::string &id) {
+    return find_task_graph_node_kind(stages.at(id)->kind)->name;
+  };
   for (const auto &n : nodes) {
     const auto *kind = find_task_graph_node_kind(n.kind);
     if (kind && kind->name == "ingest")
       ingests[n.id] = &n;
-    else if (kind && kind->name == "decode_window")
+    else if (kind && (kind->name == "decode_window" ||
+                      kind->name == "predecode_window"))
+      stages[n.id] = &n;
+    if (kind && kind->name == "decode_window")
       windows[n.id] = &n;
   }
-  if (ingests.empty() && windows.empty())
+  if (ingests.empty() && stages.empty())
     return layers;
 
   for (const auto &[id, n] : ingests) {
@@ -800,7 +833,8 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
     templates[id] = store.add_template(*n->dem);
   } // end - for(ingests)
 
-  for (const auto &[id, n] : windows) {
+  for (const auto &[id, n] : stages) {
+    const auto what = kind_of(id) + " node '" + id + "'";
     const auto num_receives =
         n->node_params.contains("num_receives")
             ? n->node_params.get<std::size_t>("num_receives")
@@ -811,47 +845,96 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
       const auto receive = receive_index(e.to_input);
       if (e.to_input == "input") {
         const auto ingest = ingests.find(e.from_node);
-        if (ingest == ingests.end() ||
-            !layer_request(*ingest->second, e.from_output))
-          reject_topology("decode_window node '" + id + "' is fed by '" +
-                          e.from_node + "." + e.from_output +
+        // Only a decode_window node reads a stage.
+        const bool staged = windows.count(id) && hands_on(e.from_node);
+        if (!staged && (ingest == ingests.end() ||
+                        !layer_request(*ingest->second, e.from_output)))
+          reject_topology(what + " is fed by '" + e.from_node + "." +
+                          e.from_output +
                           "', which is not a window port of an ingest node");
         // Commitment checks the window request as configured on the ingest
         // node, so an offset here would hand window k another instance's
         // window while it keeps its own boundary dependencies.
         if (e.index_offset != 0)
-          reject_topology(describe(e) + " has a nonzero index_offset: a window "
-                                        "is fed by the same instance of its "
-                                        "ingest node");
-        if (fed_by.count(id))
-          reject_topology("decode_window node '" + id +
-                          "' is fed by more than one window port");
-        fed_by[id] = {e.from_node, e.from_output};
+          reject_topology(describe(e) +
+                          " has a nonzero index_offset: a window "
+                          "is fed by the same instance of its " +
+                          (staged ? kind_of(e.from_node) : "ingest") + " node");
+        if (fed_by.count(id) || before.count(id))
+          reject_topology(what + " is fed by more than one window port");
+        if (staged)
+          before[id] = e.from_node;
+        else
+          fed_by[id] = {e.from_node, e.from_output};
       } else if (!receive) {
-        reject_topology("decode_window node '" + id + "' has no input '" +
-                        e.to_input + "'");
+        reject_topology(what + " has no input '" + e.to_input + "'");
       } else if (*receive >= num_receives) {
-        reject_topology("decode_window node '" + id + "' has num_receives " +
+        reject_topology(what + " has num_receives " +
                         std::to_string(num_receives) +
                         ", so it has no input '" + e.to_input + "'");
       } else if (!windows.count(e.from_node)) {
-        reject_topology("decode_window node '" + id + "' receives on '" +
-                        e.to_input + "' from '" + e.from_node +
-                        "', which is not a decode_window node");
+        reject_topology(what + " receives on '" + e.to_input + "' from '" +
+                        e.from_node + "', which is not a decode_window node");
       } else if (e.index_offset > 0) {
         reject_topology(describe(e) + " has a positive index_offset: a window "
                                       "receives only from its own or earlier "
                                       "instances");
       }
     } // end - for(e)
-    if (!fed_by.count(id))
-      reject_topology("decode_window node '" + id +
-                      "' needs an input from a window port of an ingest node");
-  } // end - for(windows)
+    if (!fed_by.count(id) && !before.count(id))
+      reject_topology(what +
+                      " needs an input from a window port of an ingest node");
+    // The receives are applied once, before any stage reads the window.
+    if (before.count(id) && num_receives != 0)
+      reject_topology(what + " is fed by " + kind_of(before.at(id)) +
+                      " node '" + before.at(id) +
+                      "', so the first node of its layer takes the layer's "
+                      "receives and its num_receives must be 0; it is " +
+                      std::to_string(num_receives));
+  } // end - for(stages)
+
+  // A chain does not fork: a stage that does not end its layer hands its
+  // window to the next stage alone.
+  for (const auto &[id, n] : stages) {
+    std::size_t feeds = 0;
+    std::size_t other = 0;
+    if (!hands_on(id))
+      continue;
+    for (const auto &e : edges) {
+      if (e.from_node != id)
+        continue;
+      if (const auto next = before.find(e.to_node);
+          next != before.end() && next->second == id && e.to_input == "input")
+        ++feeds;
+      else
+        ++other;
+    }
+    if (feeds != 1 || other != 0)
+      reject_topology(kind_of(id) + " node '" + id +
+                      "' must feed the input of exactly one decode_window "
+                      "node; it feeds " +
+                      std::to_string(feeds) +
+                      (other != 0
+                           ? " and " + std::to_string(other) + " other inputs"
+                           : ""));
+  } // end - for(stages)
+  // A layer reads the window port its first stage does. No chain forks, so
+  // the walk back from a decode_window node repeats no stage.
+  for (const auto &[id, n] : windows) {
+    auto &chain = in_front[id];
+    for (auto at = before.find(id); at != before.end();
+         at = before.find(at->second))
+      chain.insert(chain.begin(), at->second);
+    fed_by[id] = fed_by.at(chain.empty() ? id : chain.front());
+    for (const auto &stage : chain)
+      behind[stage] = id;
+  }
+  const auto layer_edges = name_receives_by_layer(edges, behind);
 
   // Receives at index_offset 0 that close a cycle leave every window on it
   // waiting on its own index.
-  if (const auto cycle = same_index_cycle(windows, edges); !cycle.empty()) {
+  if (const auto cycle = same_index_cycle(windows, layer_edges);
+      !cycle.empty()) {
     std::string nodes = "'" + cycle.front() + "'";
     for (std::size_t i = 1; i < cycle.size(); ++i)
       nodes += " -> '" + cycle[i] + "'";
@@ -861,7 +944,7 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
                     "receives a negative index_offset");
   }
 
-  for (const auto &e : edges)
+  for (const auto &e : layer_edges)
     if (windows.count(e.to_node) && e.to_input != "input") {
       const auto &from = fed_by.at(e.from_node).first;
       const auto &to = fed_by.at(e.to_node).first;
@@ -882,9 +965,12 @@ validate_window_topology(const std::vector<task_graph_node_config> &nodes,
                           "'");
     }
 
-  for (const auto &[id, fed] : fed_by)
+  for (const auto &[id, n] : windows) {
+    const auto &fed = fed_by.at(id);
     layers[fed.first].push_back(
-        {id, fed.second, *layer_request(*ingests.at(fed.first), fed.second)});
+        {id, fed.second, *layer_request(*ingests.at(fed.first), fed.second),
+         in_front.at(id)});
+  }
   for (const auto &[id, ingest_layers] : layers) {
     validate_commitment(templates.at(id), ingest_layers, sends[id], &store);
     warn_unchecked_seams(id, templates.at(id), ingest_layers, sends[id]);
