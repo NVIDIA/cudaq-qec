@@ -1149,6 +1149,27 @@ TEST(DecoderPlugins, MultiErrorLutPrefersLikelierErrorOnSharedSyndrome) {
       cudaq::qec::decoder::get("multi_error_lut", std::move(init2), params2);
   auto result2 = decoder2->decode(std::vector<cudaq::qec::float_t>{1.0, 1.0});
   EXPECT_EQ(result2.result, (std::vector<cudaq::qec::float_t>{0.0, 1.0, 1.0}));
+
+  // Rates of exactly 0 and 1 must not poison the ranking. Every pair below
+  // gives syndrome 11, and {0, 1} is enumerated first. Its rate-1 and rate-0
+  // errors once gave odds inf * 0 = NaN, which no later pair could outrank.
+  // Error 0 is certain and error 1 all but impossible, so error 0 with error 3
+  // must win.
+  cudaqx::tensor<uint8_t> pcm3({2, 4});
+  pcm3.at({0, 0}) = 1; // rate 1
+  pcm3.at({1, 1}) = 1; // rate 0
+  pcm3.at({0, 2}) = 1; // rate 0.1
+  pcm3.at({1, 3}) = 1; // rate 0.1
+  cudaqx::heterogeneous_map params3;
+  params3.insert("lut_error_depth", 2);
+  cudaq::qec::decoder_init init3(cudaq::qec::sparse_binary_matrix(pcm3),
+                                 std::nullopt,
+                                 std::vector<double>{1.0, 0.0, 0.1, 0.1});
+  auto decoder3 =
+      cudaq::qec::decoder::get("multi_error_lut", std::move(init3), params3);
+  auto result3 = decoder3->decode(std::vector<cudaq::qec::float_t>{1.0, 1.0});
+  EXPECT_EQ(result3.result,
+            (std::vector<cudaq::qec::float_t>{1.0, 0.0, 0.0, 1.0}));
 }
 
 TEST(SteaneLutDecoder, checkAPI) {

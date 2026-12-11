@@ -139,6 +139,10 @@ public:
         err_sig[r] = err_sig[r] == '1' ? '0' : '1';
     };
 
+    // Keep rates away from 0 and 1 when ranking, so the odds stay finite and
+    // never NaN (a rate of 1 alone gives inf, and with a rate of 0, inf * 0).
+    constexpr double min_ranked_rate = 1e-12;
+
     // For each qubit with a possible error, calculate an error signature.
     for (std::size_t k = 1; k <= lut_error_depth; k++) {
       std::string bitmask(block_size, 0);
@@ -157,7 +161,9 @@ public:
             error_list.push_back(qErr);
             if (qErr < error_rate_vec.size()) {
               p *= error_rate_vec[qErr];
-              odds *= error_rate_vec[qErr] / (1.0 - error_rate_vec[qErr]);
+              const double rate = std::clamp(
+                  error_rate_vec[qErr], min_ranked_rate, 1.0 - min_ranked_rate);
+              odds *= rate / (1.0 - rate);
             }
           }
         }
