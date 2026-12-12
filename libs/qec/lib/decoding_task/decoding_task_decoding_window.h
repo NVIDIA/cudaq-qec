@@ -17,6 +17,7 @@
 #include "cuda-qx/core/heterogeneous_map.h"
 #include "decoding_task_experiment_template.h"
 #include "cudaq/qec/decoder.h"
+#include "cudaq/qec/decoding_task_types.h"
 #include "cudaq/qec/detector_error_model.h"
 #include "cudaq/qec/sparse_binary_matrix.h"
 #include "cudaq/qec/window_request.h"
@@ -37,6 +38,7 @@ using experimental::parallel_resolution;
 using experimental::port_disposition;
 using experimental::round_range;
 using experimental::send_mode;
+using experimental::soundness_class;
 using experimental::window_request;
 using experimental::window_round_limit;
 
@@ -260,6 +262,14 @@ struct window_rows {
   variant_key variant;       ///< Its model among the layer's variants
   std::size_t first_row = 0; ///< Its first round's first row in the shot
   std::vector<std::uint8_t> detectors; ///< Its own rows, round by round
+};
+
+/// A copy owns its rows' detectors.
+template <>
+struct edge_value_storage<window_rows> {
+  static std::size_t bytes(const window_rows &value) {
+    return sizeof(value) + value.detectors.size();
+  }
 };
 
 /// A shot length past which a layer gains no variant: every key appears in

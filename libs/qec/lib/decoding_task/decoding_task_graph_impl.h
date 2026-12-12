@@ -14,6 +14,7 @@
 #include "thread_pool.h"
 #include "cudaq/qec/decoding_task_graph.h"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -221,7 +222,8 @@ struct decoding_task_graph::impl {
   // waits in `pending` until the frontier reaches its first round. The
   // contributors' deltas never go through latest_node_corrections. Its
   // intervals are preallocated, and `pending` and `spare` index them, so
-  // staging allocates nothing.
+  // staging allocates nothing unless every interval waits; then
+  // stage_delta() adds one rather than fail.
   struct output_stager {
     struct interval {
       std::uint64_t begin = 0;
@@ -235,10 +237,11 @@ struct decoding_task_graph::impl {
     std::vector<uint8_t> bits;  ///< the frame at the frontier
     std::vector<uint8_t> whole; ///< whole-shot deltas held until FINAL
     bool has_whole = false;
-    std::vector<interval> intervals;  ///< capacity of them, bits sized
+    std::vector<interval> intervals;  ///< capacity or more, bits sized
     std::vector<std::size_t> pending; ///< waiting, sorted by begin round
     std::vector<std::size_t> spare;   ///< free intervals
-    std::size_t capacity = 0;         ///< fixed at build; overflow is a bug
+    std::size_t capacity = 0;         ///< preallocated at build
+    bool grew = false; ///< whether intervals outgrew capacity, said once
     /// Return every waiting interval to the spares.
     void clear_pending() {
       spare.insert(spare.end(), pending.begin(), pending.end());
@@ -336,6 +339,10 @@ struct decoding_task_graph::impl {
     std::atomic<std::uint32_t> producer_waiters{0};
     std::atomic<std::uint32_t> completion_waiters{0};
     std::atomic<bool> coordinator_waiting{false};
+    // The coordinator holds the pool, across sessions, and a caller that
+    // runs on the pool itself wants it back.
+    std::atomic<bool> pool_held{false};
+    std::atomic<bool> pool_wanted{false};
     uint64_t finish_target = 0;
     /// Admit queued rounds together: record_bytes is nonzero.
     bool coalesce = false;
@@ -430,8 +437,18 @@ struct decoding_task_graph::impl {
   void retire_record_context(record_context &c);
   /// Worker zero of an asynchronous session: admit and retire records.
   void dispatch_async_session();
-  /// Run one asynchronous session on the pool until finish, cancel, or failure.
+  /// Run one asynchronous session, on the pool the coordinator holds, until
+  /// finish, cancel, or failure.
   void run_async_session();
+  /// Hold the pool, its workers parked between sessions, while the
+  /// coordinator serves sessions; returns as serve_async_sessions() does.
+  void hold_async_pool(uint64_t &observed_epoch) noexcept;
+  /// Run each session as it begins. Returns on shutdown, when another
+  /// caller wants the pool, or when a session names another CUDA device.
+  void serve_async_sessions(uint64_t &observed_epoch) noexcept;
+  /// Take the pool back from an idle coordinator. The caller holds the
+  /// in-flight token, so no session begins meanwhile.
+  void release_async_pool();
   /// Process one streaming record and update public result progress.
   bool process_streaming_record(const uint8_t *syndrome, std::size_t len,
                                 std::optional<round_type> type);
@@ -459,18 +476,20 @@ struct decoding_task_graph::impl {
   void wake_async_stream() noexcept;
   /// Wake a parked coordinator after publishing one queue record.
   void wake_async_stream_for_record() noexcept;
-  /// Spin up to `pause_iters`; true when the epoch moved past `observed`.
-  bool spin_for_async_wake(uint64_t observed,
-                           std::size_t pause_iters) const noexcept;
+  /// Spin `pause_iters` pause hints, then for `min_spin`; true when the
+  /// epoch moved past `observed`.
+  bool spin_for_async_wake(uint64_t observed, std::size_t pause_iters,
+                           std::chrono::nanoseconds min_spin) const noexcept;
   /// Park the coordinator until the wake epoch moves or `work_ready()` holds.
   /// The waiting flag is advertised before the check, so a producer either
   /// sees it and wakes us or we see its record.
   template <typename WorkReady>
   void wait_for_async_wake(uint64_t &observed_epoch, WorkReady &&work_ready,
-                           std::size_t pause_iters) {
+                           std::size_t pause_iters,
+                           std::chrono::nanoseconds min_spin = {}) {
     auto &state = async_streaming;
     if (state.active.load(std::memory_order_acquire) &&
-        spin_for_async_wake(observed_epoch, pause_iters)) {
+        spin_for_async_wake(observed_epoch, pause_iters, min_spin)) {
       observed_epoch = state.wake_epoch.load(std::memory_order_acquire);
       return;
     }

@@ -67,14 +67,16 @@ for a usage or schema error. Each problem names the location in the document
 
 Checked: key names and placement, value types, which model form a decoder
 entry uses (`H_sparse`/`O_sparse`/`D_sparse`, `dem_chunks`, or
-`stim_dem_path`), the parameter names of each decoder type, and the
+`stim_dem`/`stim_dem_path`), the parameter names of each decoder type, and the
 cross-field rules the server applies while parsing: the five flat-form
 fields must all be present, `H_sparse` must not be empty and `block_size`
 not zero, `H_sparse` and `D_sparse` rows (counted by `-1` terminators) must
 equal `syndrome_size`, `H_sparse`/`O_sparse` entries must be below
 `block_size`, no `D_sparse` row may be empty, and a form that derives a
-field (`dem_chunks`, `stim_dem_path`) rejects that field when it is also
-given. For the `dem_chunks` form the shape of `seam`, `connections` and
+field (`dem_chunks`, `stim_dem`, `stim_dem_path`) rejects that field when it is also
+given, an `error_rate_vec` in a nested parameter section included,
+and `error_rate_vec` may be given in one place only.
+For the `dem_chunks` form the shape of `seam`, `connections` and
 `phases` (names, `spec` with `num_faults` and matching `error_rates` in
 [0, 1], every connection naming a phase that has a spec), its connection
 graph (each connection listed once, one start phase, at least one terminal
@@ -86,7 +88,9 @@ them.
 Not checked: per-decoder validation hooks (for example `sliding_window`'s
 `step_size` against `window_size`), the DEM-chunk seam checks made when the
 chunks are built and the `phases_supply_D_sparse` rule, and the `D_sparse`
-row count of a `stim_dem_path` decoder. Those run only when the server
+row count of a `stim_dem` or `stim_dem_path` decoder,
+and whether the `data_artifacts` entry a `stim_dem` or `dem_chunks` names exists.
+Those run only when the server
 loads the configuration, so a file that passes here may still be rejected
 at load.
 Task-graph configurations are reported as invalid unless

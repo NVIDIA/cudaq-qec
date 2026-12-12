@@ -201,6 +201,16 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
         this->H, num_syndromes_per_round, start_round, end_round,
         straddle_start_round, straddle_end_round, /*pcm_is_canonical=*/true,
         num_boundary_syndromes);
+    // An empty window leaves get_pcm_for_rounds with sentinel column indices
+    // (first_column = UINT32_MAX, last_column = 0); reject it before using
+    // them for iterator arithmetic below.
+    if (H_round.shape()[1] == 0 || first_column > last_column ||
+        last_column >= error_rate_vec.size()) {
+      throw std::invalid_argument(
+          fmt::format("sliding_window constructor: rounds {}-{} contain no "
+                      "valid error columns",
+                      start_round, end_round));
+    }
     first_columns.push_back(first_column);
 
     // Slice model rates to the same error-column basis as the window H.
@@ -391,8 +401,8 @@ bool sliding_window::decode_window(cancellation_token tok) {
       // Apply the accumulated syndrome mods from the previously committed
       // windows.
       for (std::size_t r = 0; r < num_window_syndromes; ++r)
-        syn[r] = static_cast<float_t>(static_cast<std::uint8_t>(syn[r]) ^
-                                      syndrome_mods[s][syndrome_start + r]);
+        if (syndrome_mods[s][syndrome_start + r])
+          syn[r] = 1 - syn[r];
     }
   }
   auto t4 = std::chrono::high_resolution_clock::now();
