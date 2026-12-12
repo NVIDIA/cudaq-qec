@@ -18,7 +18,7 @@ show_help() {
     echo "                    (default: \$HOME/.cudaq)"
     echo "  --python-version  Python version to build wheel for (e.g. 3.11)"
     echo "  --tensorrt-path   Path to TensorRT installation directory"
-    echo "                    (default: /trt_download/TensorRT-10.13.3.9)"
+    echo "                    (default: /trt_download/TensorRT-11.5.0.63)"
     echo "  --devdeps         Build wheels suitable for internal testing"
     echo "                    (not suitable for distribution but sometimes"
     echo "                    helpful for debugging)"
@@ -105,7 +105,7 @@ parse_options() {
 cudaq_prefix=$HOME/.cudaq
 build_type=Release
 python_version=3.11
-tensorrt_path=/trt_download/TensorRT-10.13.3.9
+tensorrt_path=/trt_download/TensorRT-11.5.0.63
 devdeps=false
 wheels_version=0.0.0
 cuda_version=12
@@ -181,8 +181,8 @@ $python -m auditwheel -v repair dist/*.whl $CUDAQ_EXCLUDE_LIST \
   --wheel-dir /wheels \
   --exclude libcudart.so.${cuda_version} \
   --exclude libcustabilizer.so.0 \
-  --exclude libnvinfer.so.10 \
-  --exclude libnvonnxparser.so.10 \
+  --exclude libnvinfer.so.11 \
+  --exclude libnvonnxparser.so.11 \
   --exclude libcudaq-qec.so \
   --exclude libcudaq-qec-realtime-decoding.so \
   --exclude libcudaq-qec-decoders.so \
