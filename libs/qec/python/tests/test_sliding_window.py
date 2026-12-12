@@ -245,3 +245,18 @@ def test_pymatching_parallel_edges_use_observable_faults():
     assert result.result.shape[0] == 1
     assert result.result.shape[1] > 0
     assert result.converged.tolist() == [True]
+
+
+def test_float_window_size_is_rejected():
+    # A float for an integer option raises, instead of building the decoder
+    # with the default window of 1.
+    H = np.kron(np.eye(6, dtype=np.uint8),
+                np.array([[1, 1, 0], [0, 1, 1]], dtype=np.uint8))
+    with pytest.raises(RuntimeError, match="window_size"):
+        qec.get_decoder("sliding_window",
+                        H,
+                        window_size=3.0,
+                        step_size=1,
+                        num_syndromes_per_round=2,
+                        error_rate_vec=[0.01] * H.shape[1],
+                        inner_decoder_name="single_error_lut")

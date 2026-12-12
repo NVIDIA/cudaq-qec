@@ -623,12 +623,12 @@ def test_trt_decoder_default_global_params_materialized():
     nv_qldpc_schema_missing,
     reason="nv-qldpc-decoder plugin (and its parameter schema) not available")
 def test_validate_custom_args_checks_value_kinds():
-    # A dict assigned before `type` is set takes the generic conversion
-    # (ints stored as size_t), which an f64 param cannot read back at
-    # emission. validate_custom_args must name the offending key instead of
+    # A dict assigned before `type` is set takes the generic conversion,
+    # which does not check value kinds.
+    # validate_custom_args must name the offending key instead of
     # letting emission fail with a low-context error later.
     dc = qec.decoder_config()
-    dc.decoder_custom_args = {"clip_value": 2}  # type not set yet
+    dc.decoder_custom_args = {"clip_value": "oops"}  # type not set yet
     dc.type = "nv-qldpc-decoder"
     with pytest.raises(RuntimeError, match="clip_value"):
         dc.validate_custom_args()
