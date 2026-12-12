@@ -90,7 +90,9 @@ enum class execution_kind {
   parallel_window,
   parallel_window_async,
   sliding_window,
-  sliding_window_async
+  sliding_window_async,
+  guard_window,
+  guard_window_async
 };
 
 // Render one execution selector in row names and configuration output.
@@ -110,6 +112,10 @@ std::string execution_name(execution_kind kind) {
     return "sliding-window";
   case execution_kind::sliding_window_async:
     return "sliding-window-async";
+  case execution_kind::guard_window:
+    return "guard-window";
+  case execution_kind::guard_window_async:
+    return "guard-window-async";
   }
   return "unknown";
 }
@@ -118,7 +124,8 @@ std::string execution_name(execution_kind kind) {
 bool is_async(execution_kind kind) {
   return kind == execution_kind::task_graph_async ||
          kind == execution_kind::parallel_window_async ||
-         kind == execution_kind::sliding_window_async;
+         kind == execution_kind::sliding_window_async ||
+         kind == execution_kind::guard_window_async;
 }
 
 // Whether @p kind decodes through a sequential sliding window.
@@ -127,10 +134,17 @@ bool is_sliding(execution_kind kind) {
          kind == execution_kind::sliding_window_async;
 }
 
+// Whether @p kind decodes through a guard sliding window.
+bool is_guard(execution_kind kind) {
+  return kind == execution_kind::guard_window ||
+         kind == execution_kind::guard_window_async;
+}
+
 // Whether @p kind decodes in windows over per-round chunks.
 bool is_windowed(execution_kind kind) {
   return kind == execution_kind::parallel_window ||
-         kind == execution_kind::parallel_window_async || is_sliding(kind);
+         kind == execution_kind::parallel_window_async || is_sliding(kind) ||
+         is_guard(kind);
 }
 
 // ── Options
@@ -176,8 +190,8 @@ struct options {
   std::size_t buffer_rounds = 0;
   std::size_t gap_rounds = 0;
   // Copies of each window layer that may decode at once. 4, as the
-  // pattern's accuracy test streams with; only async parallel-window rows
-  // use more than 1.
+  // pattern's accuracy test streams with; only async rows use more than 1,
+  // and not the sequential sliding-window ones.
   std::size_t max_in_flight = 4;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
@@ -244,7 +258,8 @@ void print_usage(const char *argv0) {
          "task-graph-async,\n"
       << "                             parallel-window,\n"
       << "                             parallel-window-async, sliding-window,\n"
-      << "                             or sliding-window-async (default "
+      << "                             sliding-window-async, guard-window,\n"
+      << "                             or guard-window-async (default "
          "decoder)\n"
       << "  --async_queue_capacity N   rounds an async graph's producer may "
          "queue ahead\n"
@@ -272,13 +287,13 @@ void print_usage(const char *argv0) {
       << "                             sliding window's step (default:\n"
       << "                             distance)\n"
       << "  --buffer_rounds N          window buffer rounds: on each side of\n"
-      << "                             a parallel window, after a sliding\n"
-      << "                             one (default: distance)\n"
+      << "                             a parallel or guard window, after a\n"
+      << "                             sequential one (default: distance)\n"
       << "  --gap_rounds N             parallel-window rounds between A\n"
       << "                             windows (default: 3 * distance)\n"
-      << "  --max_in_flight N          parallel-window copies of each layer\n"
-      << "                             (default 4; async parallel-window\n"
-      << "                             rows only)\n"
+      << "  --max_in_flight N          window copies of each layer\n"
+      << "                             (default 4; async rows only, and\n"
+      << "                             not the sequential sliding-window)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -336,11 +351,16 @@ std::vector<execution_kind> parse_executions(const std::string &text) {
       out.push_back(execution_kind::sliding_window);
     else if (value == "sliding-window-async")
       out.push_back(execution_kind::sliding_window_async);
+    else if (value == "guard-window")
+      out.push_back(execution_kind::guard_window);
+    else if (value == "guard-window-async")
+      out.push_back(execution_kind::guard_window_async);
     else
       throw std::invalid_argument(
           "--executions entries must be decoder, task-graph, "
           "task-graph-async, parallel-window, parallel-window-async, "
-          "sliding-window, or sliding-window-async");
+          "sliding-window, sliding-window-async, guard-window, "
+          "guard-window-async");
   }
   return out;
 }
@@ -783,7 +803,7 @@ struct dem_matrices {
   // The same model as per-round chunks, for --source chunks.
   std::optional<cudaq::qec::dem_chunks_spec> chunks;
   // The model as one chunk per measurement round, with its D, for
-  // parallel-window rows.
+  // windowed rows.
   std::optional<cudaq::qec::dem_chunks_spec> window_chunks;
 };
 
@@ -1075,7 +1095,7 @@ void add_window_chunks(dem_matrices &m, const benchmark_data &data,
       static_cast<std::size_t>(data.circuit.count_measurements());
   std::vector<std::int64_t> h_sparse, d_sparse;
   if (total != rounds * per_round + num_data)
-    throw std::runtime_error("parallel-window execution expected " +
+    throw std::runtime_error("windowed execution expected " +
                              std::to_string(rounds * per_round + num_data) +
                              " measurements, d^2 - 1 per round and d^2 at "
                              "readout, but the circuit has " +
@@ -1766,11 +1786,48 @@ std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
       graph_options);
 } // end - make_sliding_graph()
 
-// One parallel_window node over the per-round chunks, or a sequential
-// sliding window for sliding-window rows, decoding each window with the
-// point's decoder and reporting observable corrections. An unset layout
-// takes the app examples' d committed rounds, d buffer rounds, and gaps of
-// 3d.
+// A guard sliding window over the per-round chunks, written out: windows
+// commit c rounds between b buffer rounds on each side, one every c rounds,
+// with an open input at @p prior and no sends, so they decode independently;
+// the first round of each commit zone has no finalizer, so the layer declares
+// unchecked seams.
+std::unique_ptr<cudaq::qec::decoding_task_graph>
+make_guard_graph(const dem_matrices &matrices, const std::string &decoder_type,
+                 const cudaqx::heterogeneous_map &params, std::size_t c,
+                 std::size_t b, double prior, std::size_t max_in_flight,
+                 const cudaq::qec::task_graph_options &graph_options) {
+  namespace exp = cudaq::qec::experimental;
+  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
+  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
+  exp::window_request request;
+  request.period = rounds(c);
+  request.commit = exp::round_range{0, rounds(c)};
+  request.buffers = {{-rounds(b), 0}, {rounds(c), rounds(c + b)}};
+  request.input = {exp::port_disposition::open, prior};
+  request.output = {exp::port_disposition::open, std::nullopt};
+  request.soundness = exp::soundness_class::unchecked_seams;
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].dem = *matrices.window_chunks;
+  nodes[0].windows = {{"W", request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = decoder_type;
+  nodes[1].params = params;
+  nodes[1].max_in_flight = max_in_flight;
+  return cudaq::qec::decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "ingest", "input"},
+       {"ingest", "W", "W", "input"},
+       {"W", "output", "output", "input"}},
+      graph_options);
+} // end - make_guard_graph()
+
+// One parallel_window node over the per-round chunks, or the sliding window
+// a sliding-window or guard-window row names, decoding
+// each window with the point's decoder and reporting observable corrections. An
+// unset layout takes the app examples' d committed rounds, d buffer rounds, and
+// gaps of 3d.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
@@ -1788,17 +1845,30 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
   node.decoder_type = point.decoder_name;
   node.params = dec_params;
   // A window decodes to errors, whose columns pymatching's default
-  // `disallow` strategy rejects when two share a detector pair; the app
-  // examples keep the lighter of such edges.
+  // `disallow` strategy rejects when two share a detector pair. Merge them
+  // as `independent`, the monolithic row's default for observable output,
+  // so the rows' logical error rates compare like for like.
   if (point.decoder_name == "pymatching" &&
       !node.params.contains("merge_strategy"))
-    node.params.insert("merge_strategy", std::string("smallest_weight"));
+    node.params.insert("merge_strategy", std::string("independent"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
   node.max_in_flight = is_async(point.execution) ? opts.max_in_flight : 1;
   if (is_sliding(point.execution))
     return make_sliding_graph(matrices, node.decoder_type, node.params,
                               or_default(opts.commit_rounds, d),
                               or_default(opts.buffer_rounds, d), graph_options);
+  // The open input's prior: the model's largest, as the pattern's default
+  // takes the largest among the faults crossing a seam.
+  if (is_guard(point.execution)) {
+    if (matrices.priors.empty())
+      throw std::runtime_error(
+          "guard-window execution needs a model with at least one fault");
+    return make_guard_graph(
+        matrices, node.decoder_type, node.params,
+        or_default(opts.commit_rounds, d), or_default(opts.buffer_rounds, d),
+        *std::max_element(matrices.priors.begin(), matrices.priors.end()),
+        node.max_in_flight, graph_options);
+  }
   node.node_params = cudaqx::heterogeneous_map{
       {"commit_rounds", or_default(opts.commit_rounds, d)},
       {"buffer_rounds", or_default(opts.buffer_rounds, d)},
@@ -2189,7 +2259,7 @@ int main(int argc, char **argv) {
               << "  buffer=" << rounds_or_d(opts.buffer_rounds, "d")
               << "  gap=" << rounds_or_d(opts.gap_rounds, "3d")
               << " (parallel)  max_in_flight=" << opts.max_in_flight
-              << " (async parallel)\n";
+              << " (async: not sequential)\n";
   }
   std::cout << "instances: ";
   for (std::size_t i = 0; i < opts.instances_list.size(); ++i)

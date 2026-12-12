@@ -7026,6 +7026,46 @@ TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering) {
       }
 } // end - TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering)
 
+// The docs' hand-written sliding windows, sequential and guard, decode every
+// single data-qubit flip, at the start, middle and end of shots of every
+// length up to 40 rounds, as the parallel window does: synchronously with one
+// copy of the window, and asynchronously with four.
+TEST(DocsExamples, SlidingWindowYamlsCorrectEveryFlip) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  for (const auto *name :
+       {"task_graph_sliding_window.yaml", "task_graph_guard_window.yaml"}) {
+    SCOPED_TRACE(name);
+    const auto config =
+        cfg::multi_decoder_config::from_yaml_str(docs_yaml(name));
+    ASSERT_EQ(config.syndrome_mapping.size(), 2u);
+    EXPECT_EQ(config.syndrome_mapping.at(1).type, "final");
+    for (const bool async : {false, true}) {
+      SCOPED_TRACE(async ? "asynchronous, four copies" : "synchronous");
+      auto decoder = config.decoders.at(0);
+      ASSERT_TRUE(decoder.task_graph.has_value());
+      decoder.task_graph->options.async_streaming = async;
+      for (auto &node : decoder.task_graph->nodes)
+        if (node.id == "W")
+          node.max_in_flight = async ? 4 : 1;
+      auto graph = build_task_graph(decoder);
+      ASSERT_TRUE(graph->supports_streaming())
+          << graph->streaming_incompatibility_reason();
+      for (std::size_t rounds = 3; rounds <= 40; ++rounds)
+        for (const std::size_t from : {std::size_t{0}, rounds / 2, rounds - 1})
+          for (std::size_t qubit = 0; qubit < 5; ++qubit) {
+            SCOPED_TRACE("rounds " + std::to_string(rounds) + ", qubit " +
+                         std::to_string(qubit) + " from " +
+                         std::to_string(from));
+            const std::pair<std::vector<std::uint8_t>,
+                            std::vector<std::uint8_t>>
+                want{{qubit == 0}, {0}};
+            EXPECT_EQ(stream_rep5_shot(*graph, rounds, qubit, from), want);
+          }
+    } // end - for(async)
+  } // end - for(name)
+} // end - TEST(DocsExamples, SlidingWindowYamlsCorrectEveryFlip)
+
 // The docs' predecoder graph streams, and its corrections add the
 // predecoder's and the global decoder's: a data-qubit flip in a shot's last
 // round is corrected only when it flips the observable.
