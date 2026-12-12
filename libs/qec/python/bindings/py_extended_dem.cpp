@@ -130,8 +130,10 @@ void bindExtendedDem(nb::module_ &mod) {
   mod.def("extended_dem_from_css_matrices", &extended_dem_from_css_matrices,
           nb::arg("code"), nb::arg("noise"),
           "Build a one-round ExtendedDem from CSS generator matrices.\n\n"
-          "H has seam bands for prev_round and next_round (identical for a\n"
-          "one-round chunk). O holds the observable-flip rows.\n\n"
+          "H has seam bands for prev_round (this round's detectors) and\n"
+          "next_round (the next round's). Data faults appear only in the\n"
+          "prev_round band; measurement errors appear in both. O holds the\n"
+          "observable-flip rows.\n\n"
           "Args:\n"
           "    code:  CssCodes instance.\n"
           "    noise: CssNoise instance.\n"
