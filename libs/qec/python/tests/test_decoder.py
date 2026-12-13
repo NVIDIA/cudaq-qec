@@ -744,6 +744,34 @@ def test_single_error_lut_opt_results():
         assert "decoding_time" not in opt_results
 
 
+@pytest.mark.parametrize("name", ["single_error_lut", "multi_error_lut"])
+def test_lut_opt_results_zero_syndrome(name):
+    H = np.array([[1, 1, 0], [0, 1, 1]], dtype=np.uint8)
+    opt = {"error_probability": True, "syndrome_weight": True}
+    decoder = qec.get_decoder(name, H, opt_results=opt)
+
+    result = decoder.decode([0.0, 0.0])
+    assert result.converged
+    assert result.opt_results == {
+        "error_probability": 1.0,
+        "syndrome_weight": 0
+    }
+
+    # A batch whose zero-syndrome shot used to return None.
+    batch = decoder.decode_batch(np.array([[1, 0], [0, 0]], dtype=np.uint8))
+    assert [o["syndrome_weight"] for o in batch.opt_results] == [1, 0]
+
+
+@pytest.mark.parametrize("name", ["single_error_lut", "multi_error_lut"])
+def test_lut_opt_results_only_requested_keys(name):
+    H = np.array([[1, 1, 0], [0, 1, 1]], dtype=np.uint8)
+    opt = {"error_probability": True, "syndrome_weight": False}
+    decoder = qec.get_decoder(name, H, opt_results=opt)
+    for syndrome in ([0.0, 0.0], [1.0, 0.0], [1.0, 1.0]):
+        assert set(
+            decoder.decode(syndrome).opt_results) == {"error_probability"}
+
+
 def test_decoder_pymatching_results():
     pcm = qec.generate_random_pcm(n_rounds=2,
                                   n_errs_per_round=10,

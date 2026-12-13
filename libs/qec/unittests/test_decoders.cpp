@@ -1271,6 +1271,55 @@ TEST(SteaneLutDecoder, checkAPI) {
   ASSERT_GT(result_dt.opt_results->get<double>("decoding_time"), 0.0);
 }
 
+TEST(DecoderPlugins, LutOptResultsForEverySyndrome) {
+  using cudaq::qec::float_t;
+  // | 1 1 0 |
+  // | 0 1 1 |
+  std::vector<uint8_t> H_vec = {1, 1, 0, 0, 1, 1};
+  cudaqx::tensor<uint8_t> H;
+  H.copy(H_vec.data(), {2, 3});
+
+  for (const std::string name : {"single_error_lut", "multi_error_lut"}) {
+    SCOPED_TRACE(name);
+    // An all-zero syndrome still returns every requested key.
+    cudaqx::heterogeneous_map all_opt;
+    all_opt.insert("error_probability", true);
+    all_opt.insert("syndrome_weight", true);
+    all_opt.insert("decoding_time", true);
+    cudaqx::heterogeneous_map all_args;
+    all_args.insert("opt_results", all_opt);
+    auto d = cudaq::qec::decoder::get(name, H, all_args);
+
+    auto zero = d->decode(std::vector<float_t>{0.0, 0.0});
+    EXPECT_TRUE(zero.converged);
+    EXPECT_EQ(zero.result, std::vector<float_t>(3, 0.0));
+    ASSERT_TRUE(zero.opt_results.has_value());
+    EXPECT_EQ(zero.opt_results->get<int>("syndrome_weight"), 0);
+    EXPECT_EQ(zero.opt_results->get<double>("error_probability"), 1.0);
+    EXPECT_TRUE(zero.opt_results->contains("decoding_time"));
+
+    auto one = d->decode(std::vector<float_t>{1.0, 0.0});
+    ASSERT_TRUE(one.opt_results.has_value());
+    EXPECT_EQ(one.opt_results->get<int>("syndrome_weight"), 1);
+
+    // Keys that were not requested stay out, whatever the syndrome weight.
+    cudaqx::heterogeneous_map prob_opt;
+    prob_opt.insert("error_probability", true);
+    prob_opt.insert("syndrome_weight", false);
+    cudaqx::heterogeneous_map prob_args;
+    prob_args.insert("opt_results", prob_opt);
+    auto d2 = cudaq::qec::decoder::get(name, H, prob_args);
+    for (auto syn :
+         {std::vector<float_t>{0.0, 0.0}, std::vector<float_t>{1.0, 1.0}}) {
+      auto r = d2->decode(syn);
+      ASSERT_TRUE(r.opt_results.has_value());
+      EXPECT_TRUE(r.opt_results->contains("error_probability"));
+      EXPECT_FALSE(r.opt_results->contains("syndrome_weight"));
+      EXPECT_FALSE(r.opt_results->contains("decoding_time"));
+    }
+  }
+}
+
 void check_pcm_equality(const cudaqx::tensor<uint8_t> &a,
                         const cudaqx::tensor<uint8_t> &b,
                         bool use_assert = true) {
