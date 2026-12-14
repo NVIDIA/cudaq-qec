@@ -141,10 +141,10 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
 - `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async rows use it, and not the sequential sliding-window ones: a synchronous row decodes one window at a time whatever its value, and sequential sliding-window rows always build one copy.
-- `--predecoder NAME`: a decoder that runs first on every parallel window and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none). Sliding-window and guard-window rows ignore it.
-- `--pattern_param PATH=VALUE` (repeatable): any parameter of the `parallel_window` pattern, typed as the pattern's schema declares it. A dotted path names a parameter inside a nested section, such as a predecoder's own parameters. It is applied last, so it overrides the layout options above and `--predecoder`; a parameter the schema does not have is refused before any row runs. Sliding-window and guard-window rows ignore it.
+- `--predecoder NAME`: a decoder that runs first on every window of a parallel-window, sliding-window or guard-window row and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none).
+- `--pattern_param PATH=VALUE` (repeatable): any parameter of a windowed row's pattern (`parallel_window`, or `sliding_window_pattern` for sliding-window and guard-window rows), typed as that pattern's schema declares it. A dotted path names a parameter inside a nested section, such as a predecoder's own parameters. It is applied last, so it overrides the layout options above and `--predecoder`; a parameter the row's pattern does not have is refused, so give a parameter of one pattern only with that pattern's executions.
 
-The run summary prints, for each distance, the `parallel_window` parameters the rows are built with once these overrides are applied, predecoder and its parameters included, so a run's configuration can be read back from its output.
+The run summary prints, for each distance, the parameters each windowed row's pattern is built with once these overrides are applied, predecoder and its parameters included, so a run's configuration can be read back from its output. A guard-window row's default `boundary_prior` comes from its model and is not listed.
 
 `--predecoder NAME` is short for `--pattern_param predecoder=NAME --pattern_param residual_from=parity_check`. Everything else about a predecoder goes through `--pattern_param`. For example, pymatching as the predecoder needs a merge strategy of its own:
 
