@@ -134,6 +134,8 @@ Advanced options
        observables: ``reject`` (default) the configuration, or keep the
        ``most_likely``.
 
+.. _task_graph_parallel_window_predecoder:
+
 Predecoding each window
 ~~~~~~~~~~~~~~~~~~~~~~~
 

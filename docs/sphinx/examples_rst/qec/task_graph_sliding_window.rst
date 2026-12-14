@@ -131,6 +131,26 @@ before it:
 ``conflicting_parallel`` applies to both forms, as for
 :doc:`task_graph_parallel_window`.
 
+Predecoding each window
++++++++++++++++++++++++
+
+A ``predecoder`` runs first on every window of either form, as it does for a
+:ref:`parallel window <task_graph_parallel_window_predecoder>`: the window's
+``inner`` decoder then decodes only what the predecoder left unexplained.
+The sequential window with one:
+
+.. literalinclude:: ../../examples/qec/yaml/task_graph_sliding_window_predecoder.yaml
+   :language: yaml
+   :start-at: nodes:
+   :end-before: edges:
+
+``predecoder``, ``predecoder_params``, ``residual_from``,
+``predecoder_variants`` and ``predecoder_max_in_flight`` are as described
+for a parallel window. A sequential window takes one copy of its
+predecoder, as of its decoder. ``predecoder_reach`` and the parameters of
+one layer are the parallel window's alone; a ``model`` predecoder here has
+the default reach, ``commit``.
+
 Choosing a form
 +++++++++++++++
 
@@ -164,7 +184,9 @@ What the pattern builds
 ``sliding_window_pattern`` is a pattern: it builds one ``ingest`` layer of
 windows feeding one ``decode_window`` node. Written out node by node, the
 graphs of the two examples are below. The keys of ``ingest``'s ``windows``
-block are provisional.
+block are provisional. With a ``predecoder``, the pattern also builds a
+``predecode_window`` node between the two, which takes ``W``'s receive in
+its place.
 
 .. include:: task_graph_provisional.rst
 
@@ -234,3 +256,7 @@ The pattern also decodes models whose rounds have different numbers of
 measurements, such as a circuit-level memory experiment with its final data
 readout. Its corrections can differ from the node's on individual shots:
 each window gets a model of its own rounds.
+
+A ``sliding_window`` node that decodes a ``predecoder`` node's residual
+decodes one block of rounds of fixed length. The pattern takes the
+predecoder itself, on shots of any length; see `Predecoding each window`_.

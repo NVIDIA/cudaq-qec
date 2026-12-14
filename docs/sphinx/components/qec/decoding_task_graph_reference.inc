@@ -29,7 +29,7 @@ Node Kinds
    * - ``ingest``, ``decode_window``, ``predecode_window``
      - The nodes ``parallel_window`` and ``sliding_window_pattern`` build:
        ``ingest`` cuts rounds into windows and ``decode_window`` decodes
-       them, after ``predecode_window`` when ``parallel_window`` names a
+       them, after ``predecode_window`` when the pattern names a
        ``predecoder``.
    * - ``xor``
      - XORs its inputs: ports ``a`` and ``b``, or ``in_0`` to ``in_{N-1}``
