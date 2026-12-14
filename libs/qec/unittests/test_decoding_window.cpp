@@ -2050,11 +2050,11 @@ TEST(Commitment, RejectsAMissingSendEdge) {
                "A[0] commits fault", "no send of A[0] to B[1] covers round 2");
 }
 
-// A window hands every row of the rounds it commits, imports or sends to
-// the window that finalizes it, so that whatever it changes there is seen.
-// Here A sends both of its buffers whole. Without the edge that carries
-// the leading one to B[k], which finalizes its rows, what A changed there
-// would be lost.
+// A window that commits detectors hands every row of the rounds it
+// commits, imports or sends to the window that finalizes it, so that
+// whatever it changes there is seen. Here A sends both of its buffers
+// whole. Without the edge that carries the leading one to B[k], which
+// finalizes its rows, what was changed there would be lost.
 TEST(Commitment, RejectsASendThatMissesItsRowsFinalizer) {
   auto requests = layered(2, 2, 3);
   requests.a.sends = {{"forward", send_mode::delta, {{2, 4}}},
@@ -2062,12 +2062,45 @@ TEST(Commitment, RejectsASendThatMissesItsRowsFinalizer) {
                       {"lead", send_mode::delta, {{-2, 0}}}};
   auto g = parallel_graph(requests);
   const auto spec = arbitrary_memory_spec(5);
+  g.layers[0].commits_detectors = true;
   expect_error([&] { validate(spec, g); }, "validate_commitment: row",
                "finalized by B[1]", "A[1] commits, imports or sends its round",
                "no send of A[1] to B[1] covers round 3");
   g.edges.push_back({"A", "lead", "B", "receive_2", 0});
   validate(spec, g);
 } // end - TEST(Commitment, RejectsASendThatMissesItsRowsFinalizer)
+
+// Only a window that commits detectors can change a row its committed
+// faults do not touch. Here A commits a period's first round, B the second
+// and C the third, with the second as its leading buffer, and A sends C a
+// delta over that round, which B finalizes. No fault crosses rounds, so the
+// delta is always zero and B needs nothing from A. Were A to commit
+// detectors, what it may change in that round would have to reach B.
+TEST(Commitment, OnlyDetectorCommitsMustReachTheirFinalizer) {
+  window_graph g;
+  window_request a;
+  window_request b;
+  window_request c;
+  a.period = 3;
+  a.commit = round_range{0, 1};
+  a.input = {port_disposition::closed, std::nullopt};
+  a.output = {port_disposition::open, std::nullopt};
+  b = a;
+  b.offset = 1;
+  c = a;
+  c.offset = 2;
+  c.buffers = {{-1, 0}};
+  a.buffers = {{1, 2}};
+  a.sends = {{"ahead", send_mode::delta, {{1, 2}}}};
+  g.layers = {{"A", "a", a}, {"B", "b", b}, {"C", "c", c}};
+  g.edges = {{"A", "ahead", "C", "receive_0", 0}};
+  EXPECT_NO_THROW(validate(single_round_spec(), g));
+  g.layers[0].commits_detectors = true;
+  expect_error([&] { validate(single_round_spec(), g); },
+               "validate_commitment: row", "finalized by B[0]",
+               "A[0] commits, imports or sends its round",
+               "no send of A[0] to B[0] covers round 1");
+} // end - TEST(Commitment, OnlyDetectorCommitsMustReachTheirFinalizer)
 
 // F4: a second layer commits a round the sliding window commits, and sends
 // it a delta there, so every row still has one finalizer and sees every
@@ -7522,6 +7555,43 @@ TEST(WindowedGraph, PatternWidensItsSendsForAModelPredecodersReach) {
   EXPECT_EQ(plain_nodes.at(3).node_params.get<std::size_t>("num_receives"), 2u);
   EXPECT_FALSE(has(plain_edges, {"P.A", "lead", "P.B.pre", "receive_2"}));
 } // end - TEST(WindowedGraph, PatternWidensItsSendsForAModelPredecodersReach)
+
+// The builder takes a layer's windows to commit detectors when its
+// predecoder returns residual detectors, and holds them to delivering what
+// they may change. Here A sends both of its buffers whole, and the edge
+// that carries the leading one to B's first node is taken away: with a
+// model predecoder the graph is rejected, and with one that returns fault
+// columns, which changes only what its windows commit, it builds.
+TEST(WindowedGraph, OnlyAModelPredecodedLayerMustDeliverItsReach) {
+  // The lowered pattern with wide sends, less its lead edge, predecoded by
+  // @p predecoder, which returns @p residual_from.
+  const auto build = [](const std::string &predecoder,
+                        const std::string &residual_from) {
+    std::vector<task_graph_node_config> nodes;
+    auto edges = pattern_edges();
+    lower_parallel_window(
+        pattern_node(wide_readout_spec(), model_pattern_params("window")),
+        nodes, edges);
+    edges.erase(
+        std::remove(edges.begin(), edges.end(),
+                    task_graph_edge{"P.A", "lead", "P.B.pre", "receive_2"}),
+        edges.end());
+    for (auto &node : nodes) {
+      if (node.kind != "predecode_window")
+        continue;
+      node.decoder_type = predecoder;
+      node.node_params.insert("residual_from", residual_from);
+      if (node.id == "P.B.pre")
+        node.node_params.insert("num_receives", std::size_t{2});
+    }
+    return decoding_task_graph::from_topology(std::move(nodes),
+                                              std::move(edges));
+  };
+  expect_error([&] { build("whole_fault_oracle", "model"); },
+               "validate_commitment: row", "finalized by P.B[",
+               "commits, imports or sends its round", "no send of P.A[");
+  EXPECT_NO_THROW(build("single_error_lut", "parity_check"));
+} // end - TEST(WindowedGraph, OnlyAModelPredecodedLayerMustDeliverItsReach)
 
 // The pattern with a model predecoder streams as the reference decodes the
 // pattern without one, whichever reach it has: with window, what the
