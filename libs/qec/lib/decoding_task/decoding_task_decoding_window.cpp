@@ -65,6 +65,13 @@ const round_range *trailing_buffer(const window_request &request) {
   return nullptr;
 }
 
+// Whether the request's windows tile the shot with a buffer after each:
+// the next window's commit zone starts where this one's ends.
+bool tiles_with_trailing_buffer(const window_request &request) {
+  return trailing_buffer(request) &&
+         request.period == request.commit->end - request.commit->begin;
+}
+
 // Every zone of the request, sorted by first round.
 std::vector<round_range> sorted_zones(const window_request &request) {
   std::vector<round_range> zones = request.buffers;
@@ -575,8 +582,21 @@ round_range model_reach(const experiment_template &t,
   return {span.begin - 1, std::max(span.end + m, imports_end)};
 }
 
+// A window of a tiling layer whose trailing buffer reaches the shot's end
+// commits through the end: the windows after it would decode those rounds
+// again.
+round_range commit_rounds(const window_request &request, std::int64_t anchor,
+                          std::int64_t end) {
+  auto commit = clip_rounds(*request.commit, anchor, end);
+  if (!commit.empty() && tiles_with_trailing_buffer(request) &&
+      anchor + trailing_buffer(request)->end >= end)
+    commit.end = end;
+  return commit;
+}
+
 // The first k whose clipped commit zone ends after round 0, to the first
-// whose commit zone starts at or past R.
+// whose commit zone starts at or past R, or for a tiling layer the one
+// after the first window that commits through the shot's end.
 index_range window_instances(const window_request &request,
                              std::size_t num_rounds) {
   check_anchor(request);
@@ -587,6 +607,12 @@ index_range window_instances(const window_request &request,
   out.begin = floor_div(-request.offset - commit.end, period) + 1;
   out.end = floor_div(R - request.offset - commit.begin + period - 1, period);
   out.end = std::max(out.end, out.begin);
+  if (R > 0 && tiles_with_trailing_buffer(request)) {
+    const auto last = floor_div(R - request.offset -
+                                    trailing_buffer(request)->end + period - 1,
+                                period);
+    out.end = std::min(out.end, std::max(last, out.begin) + 1);
+  }
   return out;
 }
 
@@ -611,15 +637,19 @@ decoding_window place_window(std::shared_ptr<const experiment_template> context,
   w.context = context;
   w.k = k;
   w.shot_rounds = num_rounds;
-  w.commit = clip(*request.commit);
-  if (w.commit.empty())
+  w.commit = commit_rounds(request, anchor, R);
+  const bool to_end = w.commit.end > anchor + request.commit->end;
+  // A window after one that commits through the end has commit rounds in
+  // the shot, but is not one of the layer's.
+  if (const auto instances = window_instances(request, num_rounds);
+      k < instances.begin || k >= instances.end)
     throw std::invalid_argument("place_window: window " + std::to_string(k) +
                                 " has no commit round in a " +
                                 std::to_string(R) + "-round shot");
   w.rounds = w.commit;
   for (const auto &buffer : request.buffers) {
     const auto clipped = clip(buffer);
-    if (clipped.empty())
+    if (clipped.empty() || (to_end && clipped.begin >= w.commit.begin))
       continue;
     w.buffers.push_back(clipped);
     w.rounds.begin = std::min(w.rounds.begin, clipped.begin);
@@ -664,7 +694,9 @@ decoding_window place_window(std::shared_ptr<const experiment_template> context,
               });
     for (const auto &relative : rounds) {
       const auto clipped = clip(relative);
-      if (clipped.empty())
+      // No window follows one that commits through the end.
+      if (clipped.empty() ||
+          (to_end && clipped.begin >= anchor + request.commit->end))
         continue;
       send.rounds.push_back(clipped);
       for (auto i = row(clipped.begin); i < row(clipped.end); ++i)

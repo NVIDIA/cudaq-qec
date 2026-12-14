@@ -176,6 +176,13 @@ inline round_range clip_rounds(round_range zone, std::int64_t anchor,
           std::min(end, anchor + zone.end)};
 }
 
+/// The rounds the window of @p request anchored at @p anchor commits in a
+/// shot of @p end rounds: its commit zone, clipped, and through the shot's
+/// end when its trailing buffer reaches it and the layer's commit zones
+/// tile the shot.
+round_range commit_rounds(const window_request &request, std::int64_t anchor,
+                          std::int64_t end);
+
 /// The rounds the model of a window of @p request reads, relative to its
 /// anchor: from the round before its first, whose measurements give v_in,
 /// to the end of the chunks it stitches. A window whose reach meets the

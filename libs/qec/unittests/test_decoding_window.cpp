@@ -518,6 +518,72 @@ TEST(DecodingWindow, CommitZonesTileEveryShot) {
   } // end - for(R)
 }
 
+// A sliding window's commit zones tile the shot, so a window whose trailing
+// buffer reaches the shot's end commits through the end, with no buffer
+// after its commit zone, no output port and nothing to send, and no window
+// follows it. Every round is still committed exactly once.
+TEST(DecodingWindow, AWindowReachingTheShotsEndCommitsThroughIt) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  const auto request = sliding(2, 5);
+  // 10 rounds: W[2] reads rounds 4 to 8 and W[3] rounds 6 to 9.
+  auto instances = window_instances(request, 10);
+  auto w = window_from_dem_chunks(tmpl, request, 2, 10);
+  EXPECT_EQ(instances.begin, 0);
+  EXPECT_EQ(instances.end, 4);
+  EXPECT_EQ(w.commit, (round_range{4, 6}));
+  EXPECT_EQ(w.buffers, (std::vector<round_range>{{6, 9}}));
+  EXPECT_TRUE(w.output.exists);
+  EXPECT_EQ(w.sends.at(0).rounds, (std::vector<round_range>{{6, 7}}));
+  w = window_from_dem_chunks(tmpl, request, 3, 10);
+  EXPECT_EQ(w.rounds, (round_range{6, 10}));
+  EXPECT_EQ(w.commit, (round_range{6, 10}));
+  EXPECT_TRUE(w.buffers.empty());
+  EXPECT_FALSE(w.output.exists);
+  EXPECT_TRUE(w.sends.at(0).rounds.empty());
+  EXPECT_THROW(window_from_dem_chunks(tmpl, request, 4, 10),
+               std::invalid_argument);
+  // 9 rounds: W[2]'s buffer ends with the shot.
+  instances = window_instances(request, 9);
+  w = window_from_dem_chunks(tmpl, request, 2, 9);
+  EXPECT_EQ(instances.end, 3);
+  EXPECT_EQ(w.commit, (round_range{4, 9}));
+  EXPECT_TRUE(w.buffers.empty());
+
+  for (std::size_t R = tmpl->min_rounds(); R <= 30; ++R) {
+    for (const auto &tiling : {sliding(2, 5), sliding(1, 4), guard(2, 1, 3)}) {
+      std::vector<int> covered(R, 0);
+      instances = window_instances(tiling, R);
+      for (auto k = instances.begin; k < instances.end; ++k) {
+        w = window_from_dem_chunks(tmpl, tiling, k, R);
+        for (auto r = w.commit.begin; r < w.commit.end; ++r)
+          ++covered[r];
+      }
+      EXPECT_EQ(covered, std::vector<int>(R, 1)) << "R=" << R;
+    }
+  } // end - for(R)
+} // end - TEST(DecodingWindow, AWindowReachingTheShotsEndCommitsThroughIt)
+
+// A guard window keeps its lead buffer when it commits through the end.
+// Layers that do not tile the shot, or have no buffer after their commit
+// zone, keep a window for every commit zone the shot holds.
+TEST(DecodingWindow, OnlyATilingLayersLastWindowCommitsThroughTheEnd) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  const auto layers = layered(2, 2, 3);
+  const auto w = window_from_dem_chunks(tmpl, guard(2, 1, 1), 9, 21);
+  EXPECT_EQ(w.commit, (round_range{18, 21}));
+  EXPECT_EQ(w.buffers, (std::vector<round_range>{{17, 18}}));
+  EXPECT_EQ(window_instances(guard(2, 1, 1), 21).end, 10);
+  // No trailing buffer: W[10] commits round 20.
+  EXPECT_EQ(window_instances(guard(2, 1, 0), 21).end, 11);
+  // A's period is 5 and its commit zone 2 rounds: A[2] commits rounds 10
+  // and 11 and keeps round 12 as its buffer.
+  const auto a = window_from_dem_chunks(tmpl, layers.a, 2, 13);
+  EXPECT_EQ(a.commit, (round_range{10, 12}));
+  EXPECT_EQ(a.buffers.back(), (round_range{12, 13}));
+} // end - TEST(DecodingWindow, OnlyATilingLayersLastWindowCommitsThroughTheEnd)
+
 // An open input adds one virtual-outcome column per seam detector, then one
 // logical-error column per observable, all with the port's prior and never
 // committed. The inner decoder sees only the virtual-outcome columns.
@@ -1691,11 +1757,29 @@ void validate(const dem_chunks_spec &spec, const window_graph &g) {
 
 // Whether window k of request has a commit round in an R-round shot,
 // computed from the anchor alone.
-bool has_commit(const window_request &request, std::int64_t k, std::int64_t R) {
+bool has_commit_round(const window_request &request, std::int64_t k,
+                      std::int64_t R) {
   const auto anchor = request.offset + k * request.period;
   return std::max<std::int64_t>(0, anchor + request.commit->begin) <
          std::min<std::int64_t>(R, anchor + request.commit->end);
 }
+
+// Whether window k of request exists in an R-round shot: it has a commit
+// round, and the window before it does not commit through the shot's end,
+// as one of a layer whose commit zones tile the shot does when the buffer
+// after its commit zone reaches the end.
+bool has_commit(const window_request &request, std::int64_t k, std::int64_t R) {
+  const auto before = request.offset + (k - 1) * request.period;
+  if (!has_commit_round(request, k, R))
+    return false;
+  if (request.period != request.commit->end - request.commit->begin ||
+      !has_commit_round(request, k - 1, R))
+    return true;
+  for (const auto &buffer : request.buffers)
+    if (buffer.begin == request.commit->end && before + buffer.end >= R)
+      return false;
+  return true;
+} // end - has_commit()
 
 // For every shot length, the schedule lists exactly the windows with a
 // commit round, by layer then k, with the built window's zones, ports and
@@ -9094,13 +9178,14 @@ TEST(WindowedGraph, BuildsAGuardLayoutOnlyWithUncheckedSeams) {
 
 // The schedule lists the rows no window finalizes: every row of the first
 // round of each commit zone but W[0]'s, where W[k-1]'s trailing buffer and
-// W[k]'s lead buffer meet.
+// W[k]'s lead buffer meet. A shot's last round is no seam: the window whose
+// trailing buffer would hold it commits it.
 TEST(WindowedGraph, DescribesTheRowsItLeavesUnfinalized) {
   const experiment_template tmpl(wide_readout_spec());
   for (auto R = tmpl.min_rounds(); R <= 20; ++R) {
     SCOPED_TRACE("R=" + std::to_string(R));
     std::vector<std::size_t> expected;
-    for (std::size_t q = 2; q < R; q += 2)
+    for (std::size_t q = 2; q + 1 < R; q += 2)
       for (auto row = tmpl.row_offset(q, R); row < tmpl.row_offset(q + 1, R);
            ++row)
         expected.push_back(row);
@@ -9114,7 +9199,7 @@ TEST(WindowedGraph, DescribesTheRowsItLeavesUnfinalized) {
 
 // Building a graph with an unchecked layer warns, naming its ingest node and
 // layer, how many rows of its longest probe shot no window finalizes: the
-// rows of rounds 2, 4, ..., 12 of 13 rounds, 4 rows a round. A graph with
+// rows of rounds 2, 4, ..., 10 of 13 rounds, 4 rows a round. A graph with
 // only exact layers does not warn.
 TEST(WindowedGraph, WarnsOfTheRowsItLeavesUnchecked) {
   std::vector<task_graph_node_config> exact;
@@ -9125,7 +9210,7 @@ TEST(WindowedGraph, WarnsOfTheRowsItLeavesUnchecked) {
   EXPECT_EQ(
       unchecked_seam_warnings(guard_nodes(guard(2, 1, 1)), guard_edges()),
       std::vector<std::string>{
-          "task graph: ingest node 'ingest', unchecked_seams layers 'W': 24 "
+          "task graph: ingest node 'ingest', unchecked_seams layers 'W': 20 "
           "of the 52 detector rows of the 13-round probe shot have no "
           "finalizer, so verify_residual does not cover the committed "
           "correction there"});
@@ -9138,7 +9223,7 @@ TEST(WindowedGraph, WarnsOfTheRowsItLeavesUnchecked) {
 // decoding at once, in records of a round or of 5 measurements. Its open
 // input takes boundary columns, or truncates the previous round's crossing
 // faults, with no prior. Every shot's last window is cut short; an odd
-// length cuts its commit zone too.
+// length's commits the round its trailing buffer would hold.
 TEST(WindowedGraph, StreamsAGuardWindowAsTheReference) {
   task_graph_options async;
   async.async_streaming = true;
@@ -9147,8 +9232,8 @@ TEST(WindowedGraph, StreamsAGuardWindowAsTheReference) {
           std::make_shared<const experiment_template>(wide_readout_spec()),
           guard_graph(2, 1, 1).layers, {}, 21)
           .windows.back();
-  EXPECT_EQ(last.rounds, (round_range{19, 21}));
-  EXPECT_EQ(last.commit, (round_range{20, 21}));
+  EXPECT_EQ(last.rounds, (round_range{17, 21}));
+  EXPECT_EQ(last.commit, (round_range{18, 21}));
   for (const bool truncate : {false, true}) {
     SCOPED_TRACE(truncate ? "truncate" : "columns");
     auto g = guard_graph(2, 1, 1);
