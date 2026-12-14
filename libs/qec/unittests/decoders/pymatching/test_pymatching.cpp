@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1510,6 +1511,25 @@ TEST(PyMatchingDecoder, WindowColumnParametersAreValidated) {
   cudaqx::heterogeneous_map fractional;
   fractional.insert("truncated_columns", std::vector<double>{1.5});
   EXPECT_NE(correlated_rejection(inputs, fractional).find("truncated_columns"),
+            std::string::npos);
+  // A double that is no index at all is refused as it stands: one that is
+  // not finite, or too large for any integer, has no defined conversion to
+  // one, so it must not reach the check against the number of columns.
+  for (const double bad :
+       {std::numeric_limits<double>::infinity(), 1e100, 18446744073709551616.0,
+        std::numeric_limits<double>::quiet_NaN(), -1.0}) {
+    cudaqx::heterogeneous_map not_an_index;
+    not_an_index.insert("truncated_columns", std::vector<double>{bad});
+    EXPECT_NE(correlated_rejection(inputs, not_an_index)
+                  .find("truncated_columns must hold column indices"),
+              std::string::npos)
+        << bad;
+  }
+  // A whole number past the last column is an index, of no column.
+  cudaqx::heterogeneous_map past_the_end;
+  past_the_end.insert("truncated_columns", std::vector<double>{3.0});
+  EXPECT_NE(correlated_rejection(inputs, past_the_end)
+                .find("truncated_columns names column 3, but H has 3 columns"),
             std::string::npos);
 
   // A truncated column's observables are not its own, so an observable
