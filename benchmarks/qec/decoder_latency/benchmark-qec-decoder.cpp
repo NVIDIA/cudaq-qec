@@ -2063,10 +2063,13 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
   // copy of its layer.
   if (is_sliding(point.execution))
     node.max_in_flight = 1;
-  // A guard row's open input takes the model's largest prior, unless a
-  // parameter gave one.
+  // A guard row's open input takes the model's largest prior for its
+  // boundary columns, unless a parameter gave one or truncated the input,
+  // which then has no boundary columns.
   if (is_guard(point.execution) &&
-      !node.node_params.contains("boundary_prior")) {
+      !node.node_params.contains("boundary_prior") &&
+      node.node_params.get<std::string>("input_boundary", "columns") !=
+          "truncate") {
     if (matrices.priors.empty())
       throw std::runtime_error(
           "guard-window execution needs a model with at least one fault");

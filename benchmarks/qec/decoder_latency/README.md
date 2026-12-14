@@ -201,7 +201,7 @@ A window decodes to error mechanisms, so pymatching in a window needs a merge st
   --shots 1000 --csv
 ```
 
-`guard-window` and `guard-window-async` decode through a guard sliding window, a `sliding_window_pattern` node with `handoff: none`: each window commits `--commit_rounds` rounds between `--buffer_rounds` on each side, with an open input at the model's largest prior and nothing passed between windows, so up to `--max_in_flight` windows decode at once. The first round of each commit zone has no finalizing window, so the layer declares `soundness_class: unchecked_seams`. Compare the layouts' logical error rates against the monolithic `decoder` row:
+`guard-window` and `guard-window-async` decode through a guard sliding window, a `sliding_window_pattern` node with `handoff: none`: each window commits `--commit_rounds` rounds between `--buffer_rounds` on each side, with an open input at the model's largest prior and nothing passed between windows, so up to `--max_in_flight` windows decode at once. `--pattern_param boundary_prior=P` gives the input another prior, and `--pattern_param input_boundary=truncate` an input with no boundary columns, which takes none. The first round of each commit zone has no finalizing window, so the layer declares `soundness_class: unchecked_seams`. Compare the layouts' logical error rates against the monolithic `decoder` row:
 
 ```bash
 ./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
