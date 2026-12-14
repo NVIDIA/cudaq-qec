@@ -810,6 +810,12 @@ def _round6_cases():
                 "      merge_strategy: smallest_weight\n",
                 "      merge_strategy: smallest_weight\n      error_rate_vec: [0.1]\n"
             ),
+        "chunks with nested error_rate_vec":
+            _chunks(
+                "      merge_strategy: smallest_weight\n",
+                "      inner_decoder_name: pymatching\n"
+                "      inner_decoder_params:\n        error_rate_vec: [0.1]\n"
+            ).replace("type: pymatching", "type: sliding_window"),
         "chunks with stim_dem_path":
             _chunks("    dem_chunks:",
                     "    stim_dem_path: x.dem\n    dem_chunks:"),
@@ -1050,10 +1056,19 @@ _DEM = _doc().replace(
     "    H_sparse: [0, -1, 1, -1, 2, -1]\n    O_sparse: [0, -1, 1, -1, 2, -1]\n",
     "    stim_dem_path: /no/such/file.dem\n").replace(
         "      error_rate_vec: [0.1, 0.1, 0.1]\n", "")
+_DEM_TEXT = _DEM.replace("    stim_dem_path: /no/such/file.dem\n",
+                         "    stim_dem: \"error(0.1) D0 L0\"\n")
 _SW_NESTED = _doc(type="sliding_window",
                   args="      inner_decoder_name: pymatching\n"
                   "      window_size: 2\n      step_size: 1\n"
                   "      error_rate_vec: [0.1, 0.1, 0.1]\n{inner}")
+_SW_RATES = _SW_NESTED.replace(
+    "      error_rate_vec: [0.1, 0.1, 0.1]\n",
+    "").format(inner="      inner_decoder_params:\n"
+               "        merge_strategy: smallest_weight\n"
+               "        error_rate_vec: [0.1, 0.1, 0.1]\n")
+_SW_FLAT = ("    H_sparse: [0, -1, 1, -1, 2, -1]\n"
+            "    O_sparse: [0, -1, 1, -1, 2, -1]\n")
 
 
 def _h(new):
@@ -1299,6 +1314,47 @@ def _more_cases():
             _env("    stim_dem_path: ~\n"),
         "stim_dem_path empty":
             _env("    stim_dem_path: ''\n"),
+        # stim_dem form
+        "dem text form":
+            _DEM_TEXT,
+        "dem text without D_sparse":
+            _DEM_TEXT.replace("    D_sparse: [0, -1, 1, -1, 2, -1]\n", ""),
+        "dem text with H_sparse":
+            _DEM_TEXT.replace(
+                "    D_sparse:",
+                "    H_sparse: [0, -1, 1, -1, 2, -1]\n    D_sparse:"),
+        "dem text and dem_chunks":
+            _DEM_TEXT.replace(
+                "    D_sparse:",
+                "    dem_chunks: {seam: {}, connections: [], phases: []}\n    D_sparse:"
+            ),
+        "dem text and dem path":
+            _DEM_TEXT.replace(
+                "    D_sparse:",
+                "    stim_dem_path: /no/such/file.dem\n    D_sparse:"),
+        "dem text sliding_window":
+            _SW_RATES.replace("        error_rate_vec: [0.1, 0.1, 0.1]\n",
+                              "").replace(
+                                  _SW_FLAT,
+                                  "    stim_dem: \"error(0.1) D0 L0\"\n"),
+        "dem text with nested error_rate_vec":
+            _SW_RATES.replace(_SW_FLAT, "    stim_dem: \"error(0.1) D0 L0\"\n"),
+        "dem path with nested error_rate_vec":
+            _SW_RATES.replace(_SW_FLAT,
+                              "    stim_dem_path: /no/such/file.dem\n"),
+        # error_rate_vec in a nested parameter section
+        "sw nested error_rate_vec":
+            _SW_RATES,
+        "sw error_rate_vec in args and nested":
+            _SW_RATES.replace(
+                "      inner_decoder_name:",
+                "      error_rate_vec: [0.1, 0.1, 0.1]\n      inner_decoder_name:"
+            ),
+        "sw error_rate_vec top-level and nested":
+            _SW_RATES.replace(
+                "    decoder_custom_args:",
+                "    error_rate_vec: [0.1, 0.1, 0.1]\n    decoder_custom_args:"
+            ),
         # envelope fields
         "dispatch bogus":
             _env("    dispatch: gpu\n"),
@@ -1558,6 +1614,34 @@ def test_problem_location_points_at_the_failing_decoder(tool, live_validator,
     match = re.search(r"decoder (\d+)", _server_error(text))
     assert match, f"{label}: server did not name a decoder"
     assert where.startswith(f"decoders/{match.group(1)}"), (label, where)
+
+
+# --- a decoder that fits no model form gets the parser's message -------------
+#
+# The schema's oneOf over the model forms rejects these before the parser's
+# cross-field checks run, and its own message only dumps the decoder entry.
+
+_MODEL_FORM_CASES = {
+    "both stim_dem and stim_dem_path":
+        _DEM_TEXT.replace(
+            "    D_sparse:",
+            "    stim_dem_path: /no/such/file.dem\n    D_sparse:"),
+    "stim_dem without D_sparse":
+        _DEM_TEXT.replace("    D_sparse: [0, -1, 1, -1, 2, -1]\n", ""),
+    "stim_dem_path without D_sparse":
+        _DEM.replace("    D_sparse: [0, -1, 1, -1, 2, -1]\n", ""),
+    "stim_dem with H_sparse":
+        _DEM_TEXT.replace("    D_sparse:",
+                          "    H_sparse: [0, -1, 1, -1, 2, -1]\n    D_sparse:"),
+}
+
+
+@pytest.mark.parametrize("label, text", sorted(_MODEL_FORM_CASES.items()))
+def test_model_form_problem_has_the_parser_message(tool, live_validator, label,
+                                                   text):
+    validator, known = live_validator
+    problems = tool.validate_text(text, validator, False, known)
+    assert problems == [("decoders/0", _server_error(text))], label
 
 
 # --- mutation fuzz: random edits of valid documents, both sides must agree ----
