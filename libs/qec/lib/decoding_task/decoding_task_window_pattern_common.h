@@ -6,9 +6,11 @@
 // Internal header: what the window patterns (parallel_window,
 // sliding_window_pattern) share. Each is written as one node, wired
 // measurements -> <id> -> output, and lowers into an ingest node, its
-// decode_window layers and, with a readout map, a logical_readout node. Here
-// are the parameters they have in common, the default prior of an open
-// input, and the handling of a pattern's outer edges and logical output.
+// decode_window layers and, with a readout map, a logical_readout node; a
+// pattern that names a predecoder puts a predecode_window node in front of
+// each layer. Here are the parameters they have in common, a predecoder's
+// among them, the default prior of an open input, and the handling of a
+// pattern's outer edges and logical output.
 // Never included from a public header.
 
 #pragma once
@@ -45,6 +47,28 @@ void add_window_pattern_params(decoding::config::decoder_schema &schema);
 /// @throws std::runtime_error naming @p kind and the parameter.
 void check_window_pattern_params(const std::string &kind,
                                  const cudaqx::heterogeneous_map &p);
+
+/// Append the parameters of a predecoder, a decoder that runs first on
+/// every window, to @p schema: predecoder, predecoder_params, residual_from,
+/// predecoder_variants and predecoder_max_in_flight.
+void add_predecoder_params(decoding::config::decoder_schema &schema);
+
+/// Check the parameters add_predecoder_params() declares, for pattern
+/// @p kind: a predecoder declares residual_from, and the others are set
+/// only with a predecoder, as are @p also, the pattern's own predecoder
+/// parameters.
+/// @throws std::runtime_error naming @p kind and the parameter.
+void check_predecoder_params(const std::string &kind,
+                             const cudaqx::heterogeneous_map &p,
+                             std::initializer_list<std::string_view> also = {});
+
+/// The predecode_window node @p id that pattern @p cfg, which names a
+/// predecoder, puts in front of a layer: the predecoder with @p params, on
+/// the entry's device, in predecoder_max_in_flight copies, by default the
+/// pattern's max_in_flight. The caller gives it the layer's receives.
+task_graph_node_config
+predecode_node_config(const std::string &id, const task_graph_node_config &cfg,
+                      const cudaqx::heterogeneous_map &params);
 
 /// The column options @p params set: merge_identical and
 /// conflicting_parallel.

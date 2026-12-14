@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// What the window patterns share: their common parameters, the default
-// prior of an open input, and the handling of a pattern's outer edges and
-// logical output. See the header.
+// What the window patterns share: their common parameters, a predecoder's
+// among them, the default prior of an open input, and the handling of a
+// pattern's outer edges and logical output. See the header.
 
 #include "decoding_task_window_pattern_common.h"
 #include "decoding_task_graph_node.h"
+#include "decoding_task_predecode_window_node.h"
 #include "decoding_task_window_kind_params.h"
 #include <algorithm>
 #include <stdexcept>
@@ -73,6 +74,69 @@ void check_window_pattern_params(const std::string &kind,
   }
   verify_residual_of(p, kind);
 } // end - check_window_pattern_params()
+
+// The predecoder's own parameters are checked against its schema, which
+// `predecoder` selects; unset, they are not materialized.
+void add_predecoder_params(decoding::config::decoder_schema &schema) {
+  using decoding::config::param_kind;
+  schema.params.push_back({"predecoder", param_kind::string});
+  schema.params.push_back({"predecoder_params", param_kind::discriminated,
+                           false, "", "predecoder",
+                           /*materialize_empty=*/false});
+  schema.params.push_back({"residual_from", param_kind::string});
+  schema.params.push_back({"predecoder_variants", param_kind::string});
+  schema.params.push_back({"predecoder_max_in_flight", param_kind::uint64});
+}
+
+// residual_from is asked for here, though the predecode_window nodes it is
+// passed to check it too, so that a rejection names the pattern and not a
+// node of its lowering.
+void check_predecoder_params(const std::string &kind,
+                             const cudaqx::heterogeneous_map &p,
+                             std::initializer_list<std::string_view> also) {
+  // Throws if @p key is set without a predecoder.
+  const auto needs_predecoder = [&](std::string_view key) {
+    if (p.contains(std::string(key)) && !p.contains("predecoder"))
+      throw std::runtime_error(kind + ": " + std::string(key) +
+                               " is for a predecoder; set predecoder");
+  };
+  if (p.contains("predecoder") && !p.contains("residual_from"))
+    throw std::runtime_error(kind +
+                             ": a predecoder must declare "
+                             "residual_from, which says what it returns");
+  if (p.contains("residual_from"))
+    (void)validate_residual_from(p.get<std::string>("residual_from"), kind);
+  for (const std::string_view key :
+       {"predecoder_params", "residual_from", "predecoder_variants",
+        "predecoder_max_in_flight"})
+    needs_predecoder(key);
+  for (const auto key : also)
+    needs_predecoder(key);
+  check_pattern_choice(kind, p, "predecoder_variants", {"all", "bulk"});
+} // end - check_predecoder_params()
+
+// The entry's device arrives among the inner decoder's parameters, and the
+// predecoder's parameters cannot name one, so the predecoder takes it: a
+// layer's two nodes share a device.
+task_graph_node_config
+predecode_node_config(const std::string &id, const task_graph_node_config &cfg,
+                      const cudaqx::heterogeneous_map &params) {
+  task_graph_node_config pre;
+  pre.id = id;
+  pre.kind = "predecode_window";
+  pre.decoder_type = cfg.node_params.get<std::string>("predecoder");
+  pre.params = params;
+  if (cfg.params.contains("cuda_device_id"))
+    pre.params.insert("cuda_device_id", cfg.params.get<int>("cuda_device_id"));
+  pre.max_in_flight = cfg.node_params.get<std::size_t>(
+      "predecoder_max_in_flight", cfg.max_in_flight);
+  pre.node_params.insert("residual_from",
+                         cfg.node_params.get<std::string>("residual_from"));
+  if (cfg.node_params.contains("predecoder_variants"))
+    pre.node_params.insert(
+        "variants", cfg.node_params.get<std::string>("predecoder_variants"));
+  return pre;
+} // end - predecode_node_config()
 
 // Unset options keep the request's defaults.
 experimental::window_request::column_options
