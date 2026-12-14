@@ -1289,7 +1289,8 @@ void bindDecoder(nb::module_ &mod) {
   qecmod.def(
       "simplify_pcm",
       [](const nb::ndarray<nb::numpy, uint8_t> &H,
-         const nb::ndarray<nb::numpy, double> &weights,
+         const nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::c_contig>
+             &weights,
          std::uint32_t num_syndromes_per_round) {
         auto tensor_H = pcmToTensor(H);
         const auto *w_ptr = static_cast<const double *>(weights.data());

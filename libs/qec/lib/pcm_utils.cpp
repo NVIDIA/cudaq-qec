@@ -559,6 +559,15 @@ std::pair<cudaqx::tensor<uint8_t>, std::vector<double>>
 simplify_pcm(const cudaqx::tensor<uint8_t> &pcm,
              const std::vector<double> &weights,
              std::uint32_t num_syndromes_per_round) {
+  if (pcm.rank() != 2) {
+    throw std::invalid_argument("simplify_pcm: PCM must be a 2D tensor");
+  }
+  if (weights.size() != pcm.shape()[1]) {
+    throw std::invalid_argument(
+        "simplify_pcm: weights must have one entry per PCM column; got " +
+        std::to_string(weights.size()) + " weights for " +
+        std::to_string(pcm.shape()[1]) + " columns");
+  }
   auto row_indices = dense_to_sparse(pcm);
   auto column_order =
       get_sorted_pcm_column_indices(pcm, num_syndromes_per_round);
