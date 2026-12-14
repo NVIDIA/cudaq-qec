@@ -21060,6 +21060,134 @@ TEST(SlidingWindowLowering, AForwardHandoffTakesNoLeadOpenInputOrCopies) {
                                      {"lead_rounds", std::size_t{0}}}));
 } // end - TEST(AForwardHandoffTakesNoLeadOpenInputOrCopies)
 
+// A pattern that names a predecoder lowers a predecode_window node, P.W.pre,
+// in front of P.W: it reads the layer's window port, takes the predecoder
+// with its parameters, and feeds P.W, which keeps the inner decoder. With a
+// forward hand-off it takes the layer's receive too, so window k - 1's
+// forward send feeds it. A guard window's takes the pattern's copies, or
+// its own.
+TEST(SlidingWindowLowering, LowersItsPredecoder) {
+  const auto spec = arbitrary_memory_spec(5);
+  cudaqx::heterogeneous_map lut;
+  cudaqx::heterogeneous_map forward{
+      {"commit_rounds", std::size_t{3}},
+      {"buffer_rounds", std::size_t{2}},
+      {"predecoder", std::string("multi_error_lut")},
+      {"residual_from", std::string("parity_check")},
+      {"predecoder_variants", std::string("bulk")}};
+  cudaqx::heterogeneous_map none{
+      {"commit_rounds", std::size_t{3}},
+      {"buffer_rounds", std::size_t{2}},
+      {"handoff", std::string("none")},
+      {"boundary_prior", 0.02},
+      {"predecoder", std::string("single_error_lut")},
+      {"residual_from", std::string("parity_check")}};
+  lut.insert("lut_error_depth", 1);
+  forward.insert("predecoder_params", lut);
+  const lowered_sliding_pattern p(spec, forward);
+  ASSERT_EQ(p.nodes.size(), 3u);
+  EXPECT_EQ(p.nodes[0].id, "P.ingest");
+  EXPECT_EQ(p.nodes[0].windows, (std::vector<experimental::ingest_window>{
+                                    {"W", sliding(3, 5), ""}}));
+  const auto &pre = p.nodes[1];
+  const auto &w = p.nodes[2];
+  EXPECT_EQ(pre.id, "P.W.pre");
+  EXPECT_EQ(pre.kind, "predecode_window");
+  EXPECT_FALSE(pre.dem.has_value());
+  EXPECT_EQ(pre.decoder_type, "multi_error_lut");
+  EXPECT_EQ(pre.params.get<int>("lut_error_depth"), 1);
+  EXPECT_FALSE(pre.params.contains("lut_size"));
+  EXPECT_EQ(pre.max_in_flight, 1u);
+  EXPECT_EQ(pre.node_params.get<std::string>("residual_from"), "parity_check");
+  EXPECT_EQ(pre.node_params.get<std::string>("variants"), "bulk");
+  EXPECT_EQ(pre.node_params.get<std::size_t>("num_receives"), 1u);
+  EXPECT_EQ(w.id, "P.W");
+  EXPECT_EQ(w.kind, "decode_window");
+  EXPECT_EQ(w.decoder_type, "single_error_lut");
+  EXPECT_EQ(w.params.get<std::size_t>("lut_size"), 7u);
+  EXPECT_FALSE(w.node_params.contains("num_receives"));
+  EXPECT_EQ(p.edges, (std::vector<task_graph_edge>{
+                         {"measurements", "output", "P.ingest", "input"},
+                         {"P.W", "output", "output", "input"},
+                         {"P.ingest", "W", "P.W.pre", "input"},
+                         {"P.W.pre", "output", "P.W", "input"},
+                         {"P.W", "forward", "P.W.pre", "receive_0", -1}}));
+
+  const lowered_sliding_pattern q(spec, none, /*max_in_flight=*/4);
+  ASSERT_EQ(q.nodes.size(), 3u);
+  EXPECT_EQ(q.nodes[1].id, "P.W.pre");
+  EXPECT_EQ(q.nodes[1].max_in_flight, 4u);
+  EXPECT_FALSE(q.nodes[1].node_params.contains("num_receives"));
+  EXPECT_FALSE(q.nodes[1].node_params.contains("variants"));
+  EXPECT_EQ(q.nodes[2].max_in_flight, 4u);
+  EXPECT_EQ(q.edges, (std::vector<task_graph_edge>{
+                         {"measurements", "output", "P.ingest", "input"},
+                         {"P.W", "output", "output", "input"},
+                         {"P.ingest", "W", "P.W.pre", "input"},
+                         {"P.W.pre", "output", "P.W", "input"}}));
+  none.insert("predecoder_max_in_flight", std::size_t{2});
+  const lowered_sliding_pattern own(spec, none, /*max_in_flight=*/4);
+  EXPECT_EQ(own.nodes[1].max_in_flight, 2u);
+  EXPECT_EQ(own.nodes[2].max_in_flight, 4u);
+} // end - TEST(SlidingWindowLowering, LowersItsPredecoder)
+
+// A predecoder's parameters are checked as parallel_window's are, naming
+// this pattern. A forward hand-off's windows decode one at a time, so it
+// takes one copy of its predecoder, and the parameters of parallel_window's
+// two layers are not this pattern's.
+TEST(SlidingWindowLowering, ChecksItsPredecoderParameters) {
+  const auto spec = arbitrary_memory_spec(5);
+  // Lowering P with commit and buffer zones and @p extra.
+  const auto with =
+      [&](std::initializer_list<std::pair<const char *, std::string>> extra,
+          std::size_t predecoder_copies = 0) {
+        cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}}};
+        for (const auto &[key, value] : extra)
+          params.insert(key, value);
+        if (predecoder_copies != 0)
+          params.insert("predecoder_max_in_flight", predecoder_copies);
+        return [=] { lowered_sliding_pattern(spec, params); };
+      };
+  expect_lowering_error(with({{"predecoder", "single_error_lut"}}),
+                        "sliding_window_pattern: a predecoder must declare "
+                        "residual_from");
+  expect_lowering_error(with({{"residual_from", "parity_check"}}),
+                        "sliding_window_pattern: residual_from is for a "
+                        "predecoder; set predecoder");
+  expect_lowering_error(with({{"predecoder_variants", "bulk"}}),
+                        "sliding_window_pattern: predecoder_variants is for a "
+                        "predecoder; set predecoder");
+  expect_lowering_error(with({}, 1),
+                        "sliding_window_pattern: predecoder_max_in_flight is "
+                        "for a predecoder; set predecoder");
+  expect_lowering_error(
+      with({{"predecoder", "single_error_lut"}, {"residual_from", "guess"}}),
+      "sliding_window_pattern: residual_from must be 'parity_check'");
+  expect_lowering_error(with({{"predecoder", "single_error_lut"},
+                              {"residual_from", "parity_check"},
+                              {"predecoder_variants", "most"}}),
+                        "sliding_window_pattern: predecoder_variants must be "
+                        "all or bulk; got 'most'");
+  expect_lowering_error(with({{"predecoder", "single_error_lut"},
+                              {"residual_from", "parity_check"}},
+                             2),
+                        "sliding_window_pattern: predecoder_max_in_flight "
+                        "above 1 is for handoff: none");
+  EXPECT_NO_THROW(with(
+      {{"predecoder", "single_error_lut"}, {"residual_from", "parity_check"}},
+      1)());
+  EXPECT_NO_THROW(with({{"predecoder", "single_error_lut"},
+                        {"residual_from", "parity_check"},
+                        {"handoff", "none"}},
+                       2)());
+  for (const char *key : {"predecoder_reach", "predecoder_params_a"})
+    expect_lowering_error(with({{"predecoder", "single_error_lut"},
+                                {"residual_from", "parity_check"},
+                                {key, "window"}}),
+                          std::string("Unknown key '") + key + "'");
+} // end - TEST(SlidingWindowLowering, ChecksItsPredecoderParameters)
+
 // `output` is as parallel_window's: required with a readout map, and
 // corrections_and_logical only where the pattern can wire the graph's
 // logical output.

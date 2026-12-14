@@ -347,11 +347,12 @@ std::vector<std::uint8_t> graph_flips(decoding_task_graph &graph,
 
 // The sliding_window_pattern over the experiment's chunks: commit @p c
 // rounds and read @p b after them, with hand-off @p handoff. An open input,
-// under `none`, is at @p prior, and its layer has @p copies.
+// under `none`, is at @p prior, and its layer has @p copies. With
+// @p predecoded, pymatching also runs first on every window.
 std::unique_ptr<decoding_task_graph>
 sliding_pattern(const memory_experiment &e, std::size_t c, std::size_t b,
                 const std::string &handoff, double prior = 0.0,
-                std::size_t copies = 1) {
+                std::size_t copies = 1, bool predecoded = false) {
   std::vector<task_graph_node_config> nodes(1);
   nodes[0].id = "sw";
   nodes[0].kind = "sliding_window_pattern";
@@ -365,6 +366,11 @@ sliding_pattern(const memory_experiment &e, std::size_t c, std::size_t b,
                                 {"output", std::string("corrections")}};
   if (handoff == "none")
     nodes[0].node_params.insert("boundary_prior", prior);
+  if (predecoded) {
+    nodes[0].node_params.insert("predecoder", std::string("pymatching"));
+    nodes[0].node_params.insert("predecoder_params", pymatching_params());
+    nodes[0].node_params.insert("residual_from", std::string("parity_check"));
+  }
   nodes[0].max_in_flight = copies;
   return decoding_task_graph::from_topology(
       std::move(nodes), {{"measurements", "output", "sw", "input"},
@@ -482,6 +488,27 @@ TEST(WindowAccuracy, PatternDecodesAsTheHandWrittenLayouts) {
           << "none, " << copies << " copies";
   } // end - for(d)
 } // end - TEST(WindowAccuracy, PatternDecodesAsTheHandWrittenLayouts)
+
+// A predecoder that explains a window leaves its decoder nothing to add:
+// with pymatching as both, the pattern predicts the observable flip it
+// predicts without a predecoder, on every shot of circuit-level noise and
+// under either hand-off.
+TEST(WindowAccuracy, AMatchingPredecoderChangesNoFlip) {
+  constexpr double noise = 0.004; // as the gate below
+  constexpr std::size_t shots = 4000;
+  for (const std::size_t d : {std::size_t{3}, std::size_t{5}}) {
+    SCOPED_TRACE("d " + std::to_string(d));
+    const auto e = sample_memory(d, 6 * d, noise, shots);
+    const double prior = *std::max_element(e.priors.begin(), e.priors.end());
+    EXPECT_EQ(
+        graph_flips(*sliding_pattern(e, d, d, "forward", 0.0, 1, true), e),
+        graph_flips(*sliding_pattern(e, d, d, "forward"), e))
+        << "forward";
+    EXPECT_EQ(graph_flips(*sliding_pattern(e, d, d, "none", prior, 4, true), e),
+              graph_flips(*sliding_pattern(e, d, d, "none", prior, 4), e))
+        << "none";
+  } // end - for(d)
+} // end - TEST(WindowAccuracy, AMatchingPredecoderChangesNoFlip)
 
 // `handoff: forward` stands for the sliding_window node kind with
 // arbitrary_length, whose guards carry each window's committed corrections

@@ -5305,6 +5305,47 @@ TEST(SlidingWindowPattern, BuildingLowersThePatternAndValidatesIt) {
       "one at a time, so max_in_flight must be 1");
 } // end - TEST(SlidingWindowPattern, BuildingLowersThePatternAndValidatesIt)
 
+// A predecoder parses with its parameters, its own nested ones included,
+// and the document round-trips. Built, either hand-off streams with a
+// predecode_window node in front of its layer, a guard window's in copies
+// of its own.
+TEST(SlidingWindowPattern, ParsesAndBuildsWithAPredecoder) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string predecoder =
+      "          predecoder: multi_error_lut\n"
+      "          predecoder_params: {lut_error_depth: 1}\n"
+      "          residual_from: parity_check\n"
+      "          predecoder_variants: bulk\n";
+  const auto forward = sliding_pattern_yaml(predecoder, /*copies=*/false);
+  const auto guard = sliding_pattern_yaml("          handoff: none\n"
+                                          "          boundary_prior: 0.01\n"
+                                          "          predecoder_max_in_flight: "
+                                          "2\n" +
+                                              predecoder,
+                                          /*copies=*/true);
+  auto parsed = cfg::multi_decoder_config::from_yaml_str(forward);
+  const auto &params =
+      parsed.decoders.at(0).task_graph->nodes.at(0).node_params.map();
+  const auto emitted = parsed.to_yaml_str(200);
+  EXPECT_EQ(params.get<std::string>("predecoder"), "multi_error_lut");
+  EXPECT_EQ(params.get<std::string>("residual_from"), "parity_check");
+  EXPECT_EQ(params.get<std::string>("predecoder_variants"), "bulk");
+  EXPECT_TRUE(params.get<cudaqx::heterogeneous_map>("predecoder_params")
+                  .contains("lut_error_depth"));
+  EXPECT_EQ(cfg::multi_decoder_config::from_yaml_str(emitted), parsed)
+      << emitted;
+  EXPECT_EQ(cfg::multi_decoder_config::from_yaml_str(guard)
+                .decoders.at(0)
+                .task_graph->nodes.at(0)
+                .node_params.map()
+                .get<std::size_t>("predecoder_max_in_flight"),
+            2u);
+  expect_streams(
+      cfg::multi_decoder_config::from_yaml_str(with_twin_faults(forward)));
+  expect_streams(
+      cfg::multi_decoder_config::from_yaml_str(with_twin_faults(guard)));
+} // end - TEST(SlidingWindowPattern, ParsesAndBuildsWithAPredecoder)
+
 // Filling the store from the pattern holds every variant of its layer's
 // window, under either hand-off.
 TEST(SlidingWindowPattern, FillsTheStoreWithItsWindows) {
@@ -5359,6 +5400,24 @@ TEST(SlidingWindowPattern, RejectsBadParameters) {
   expect_parse_error(everything,
                      "sliding_window_pattern: output must be corrections or "
                      "corrections_and_logical; got 'everything'");
+  // A predecoder says what it returns, a forward hand-off takes one copy of
+  // it, and parallel_window's own predecoder parameters are not this
+  // pattern's.
+  const std::string predecoder = "          predecoder: single_error_lut\n"
+                                 "          residual_from: parity_check\n";
+  expect_parse_error(forward("          predecoder: single_error_lut\n"),
+                     "sliding_window_pattern: a predecoder must declare "
+                     "residual_from");
+  expect_parse_error(forward("          residual_from: parity_check\n"),
+                     "sliding_window_pattern: residual_from is for a "
+                     "predecoder; set predecoder");
+  expect_parse_error(
+      forward(predecoder + "          predecoder_max_in_flight: 2\n"),
+      "sliding_window_pattern: predecoder_max_in_flight above 1 is for "
+      "handoff: none");
+  expect_parse_error(forward(predecoder + "          predecoder_reach: "
+                                          "window\n"),
+                     "predecoder_reach");
 } // end - TEST(SlidingWindowPattern, RejectsBadParameters)
 
 // Bad pool options are rejected when parsed, and the graph rejects set ones
@@ -7273,6 +7332,30 @@ TEST(DocsExamples, SlidingWindowYamlsMatchTheirLowerings) {
   } // end - for(form)
 } // end - TEST(DocsExamples, SlidingWindowYamlsMatchTheirLowerings)
 
+// The docs' sliding_window_pattern example with a predecoder decodes as the
+// example without one: every single data-qubit flip, at the start, middle
+// and end of shots of every length up to 40 rounds, gives the correction
+// the repetition code's observable needs, and the logical measurement
+// reads 0.
+TEST(DocsExamples, SlidingWindowPredecoderYamlDecodes) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  const auto config = cfg::multi_decoder_config::from_yaml_str(
+      docs_yaml("task_graph_sliding_window_predecoder.yaml"));
+  auto graph = build_task_graph(config.decoders.at(0));
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  for (std::size_t rounds = 3; rounds <= 40; ++rounds)
+    for (const std::size_t from : {std::size_t{0}, rounds / 2, rounds - 1})
+      for (std::size_t qubit = 0; qubit < 5; ++qubit) {
+        SCOPED_TRACE("rounds " + std::to_string(rounds) + ", qubit " +
+                     std::to_string(qubit) + " from " + std::to_string(from));
+        const std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>
+            want{{qubit == 0}, {0}};
+        EXPECT_EQ(stream_rep5_shot(*graph, rounds, qubit, from), want);
+      }
+} // end - TEST(DocsExamples, SlidingWindowPredecoderYamlDecodes)
+
 // The docs' predecoder graph streams, and its corrections add the
 // predecoder's and the global decoder's: a data-qubit flip in a shot's last
 // round is corrected only when it flips the observable.
@@ -7305,6 +7388,95 @@ TEST(DocsExamples, PredecoderYamlStreamsAndCorrects) {
     EXPECT_EQ(graph->get_obs_corrections()[0], qubit == 0 ? 1 : 0);
   }
 } // end - TEST(DocsExamples, PredecoderYamlStreamsAndCorrects)
+
+// A sliding_window_pattern whose one window spans the shot corrects as the
+// same predecoder and decoder written as nodes do (a predecoder node, a
+// single_window node on its residual, and their xor), over the model of the
+// docs' sliding-window examples: on every six-round shot with at most two
+// measurements set. The nodes do not stream a model whose readout round is
+// wider than the others, so each graph decodes a shot in one call.
+TEST(DocsExamples, PredecodedWindowSpanningAShotDecodesAsPredecoderNodes) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  constexpr std::size_t rounds = 6; // the shot, and the nodes' window_size
+  const std::string pattern = R"(    task_graph:
+      nodes:
+        - id: sw
+          type: sliding_window_pattern
+          commit_rounds: 6
+          buffer_rounds: 1
+          output: corrections
+          predecoder: single_error_lut
+          residual_from: parity_check
+          inner: {type: multi_error_lut, lut_error_depth: 2}
+      edges:
+        - {from: measurements, to: sw}
+        - {from: sw, to: output}
+
+)";
+  const std::string as_nodes = R"(    task_graph:
+      nodes:
+        - id: pre
+          type: predecoder
+          window_size: 6
+          residual_from: parity_check
+          inner: {type: single_error_lut}
+        - id: global
+          type: single_window
+          window_size: 6
+          inner: {type: multi_error_lut, lut_error_depth: 2}
+        - id: sum
+          type: xor
+      edges:
+        - {from: measurements, to: pre}
+        - {from: pre.pre_L, to: sum.a}
+        - {from: pre.residual, to: global}
+        - {from: global, to: sum.b}
+        - {from: sum, to: output}
+
+)";
+  const auto yaml = docs_yaml("task_graph_sliding_window_predecoder.yaml");
+  const auto graph_at = yaml.find("    task_graph:");
+  const auto mapping_at = yaml.find("syndrome_mapping:");
+  std::size_t corrected = 0; // shots whose correction is not zero
+  ASSERT_NE(graph_at, std::string::npos);
+  ASSERT_NE(mapping_at, std::string::npos);
+  // The docs' model and syndrome mapping around @p graph.
+  const auto build = [&](const std::string &graph) {
+    return build_task_graph(
+        cfg::multi_decoder_config::from_yaml_str(
+            yaml.substr(0, graph_at) + graph + yaml.substr(mapping_at))
+            .decoders.at(0));
+  };
+  auto by_pattern = build(pattern);
+  auto by_nodes = build(as_nodes);
+  ASSERT_TRUE(by_pattern->supports_streaming())
+      << by_pattern->streaming_incompatibility_reason();
+  // A round of checks, but for the last, which reads the five data qubits.
+  const std::size_t bits =
+      (rounds - 1) * by_pattern->get_num_msyn_per_round() + 5;
+  // The correction of @p graph for the shot @p shot.
+  const auto decode = [](cudaq::qec::decoding_task_graph &graph,
+                         const std::vector<std::uint8_t> &shot) {
+    cudaq::qec::measurement_results measurements;
+    measurements.bits = shot;
+    return graph.run(measurements).bits.at(0);
+  };
+  // Measurements a and b set; a == b sets one, and both == bits none.
+  for (std::size_t a = 0; a <= bits; ++a)
+    for (std::size_t b = a; b <= bits; ++b) {
+      std::vector<std::uint8_t> shot(bits, 0);
+      if ((a == bits) != (b == bits))
+        continue;
+      if (a < bits)
+        shot[a] = shot[b] = 1;
+      const auto want = decode(*by_nodes, shot);
+      corrected += want != 0;
+      EXPECT_EQ(decode(*by_pattern, shot), want)
+          << "measurements " << a << " and " << b;
+    }
+  EXPECT_GT(corrected, 0u);
+} // end - TEST(PredecodedWindowSpanningAShotDecodesAsPredecoderNodes)
 
 TEST(DecoderSchemaTest, F64MatrixAndSubschemaRoundTripAndJsonSchema) {
   using namespace cudaq::qec::decoding::config;
