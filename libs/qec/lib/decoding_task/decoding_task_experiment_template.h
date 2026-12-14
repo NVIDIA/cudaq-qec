@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "cuda-qx/core/heterogeneous_map.h"
 #include "cudaq/qec/extended_dem.h"
 #include <cstddef>
 #include <cstdint>
@@ -155,5 +156,40 @@ dem_chunks_spec whole_shot_spec_from_stim_dem(
     const std::string &stim_dem,
     const std::vector<std::vector<uint32_t>> &d_sparse,
     const std::string &what);
+
+/// Whether a node's @p params state the rounds of its flat matrices:
+/// num_syndromes_per_round, num_rounds or num_final_measurements.
+bool states_flat_rounds(const cudaqx::heterogeneous_map &params);
+
+/// The model flat matrices describe for a node with @p params. With
+/// num_syndromes_per_round the shot is split into its rounds
+/// (details::split_rounds()): every round holds that many measurements, or
+/// with num_rounds every round but the last, which holds
+/// num_final_measurements, by default the rest of those d_sparse reads.
+/// The rounds that repeat become one bulk phase, so the model admits shots
+/// of any length. Without num_syndromes_per_round the model is
+/// whole_shot_spec_from_flat()'s.
+/// @throws std::invalid_argument naming @p what as
+/// whole_shot_spec_from_flat() and details::split_rounds() do, or if
+/// num_rounds is set without num_syndromes_per_round or
+/// num_final_measurements without num_rounds, the rounds do not fit the
+/// measurements d_sparse reads, or the model has more than 64 observables.
+dem_chunks_spec
+spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
+               const std::vector<std::vector<uint32_t>> &o_sparse,
+               const std::vector<std::vector<uint32_t>> &h_sparse,
+               const std::vector<double> &error_rates,
+               const cudaqx::heterogeneous_map &params,
+               const std::string &what);
+
+/// spec_from_flat() for a model given as Stim DEM text, as
+/// whole_shot_spec_from_stim_dem() is whole_shot_spec_from_flat()'s.
+/// @throws std::invalid_argument as spec_from_flat() does, or if the text
+/// does not parse.
+dem_chunks_spec
+spec_from_stim_dem(const std::string &stim_dem,
+                   const std::vector<std::vector<uint32_t>> &d_sparse,
+                   const cudaqx::heterogeneous_map &params,
+                   const std::string &what);
 
 } // namespace cudaq::qec

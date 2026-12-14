@@ -243,9 +243,13 @@ struct task_graph_node_config {
   /// `dem` in a windowed topology.
   ///
   /// An `ingest` node takes them as one phase holding the whole shot, which
-  /// one window spans. That needs `h_sparse` and `error_rates`, which the
-  /// window's decoder is built from, or `stim_dem` in place of `h_sparse`,
-  /// `o_sparse` and `error_rates`: the text carries all three, and
+  /// one window spans, or, when its `node_params` state the rounds
+  /// (`num_syndromes_per_round`, with `num_rounds` for a last round of
+  /// another width, which `num_final_measurements` gives when the round
+  /// holds measurements no detector reads), split into a phase per round,
+  /// which windows slide over. Either needs `h_sparse` and `error_rates`, which
+  /// the windows' decoders are built from, or `stim_dem` in place of
+  /// `h_sparse`, `o_sparse` and `error_rates`: the text carries all three, and
   /// `d_sparse` stays the measurement map.
   std::vector<std::vector<uint32_t>> d_sparse, o_sparse, h_sparse;
 

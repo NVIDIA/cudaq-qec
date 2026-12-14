@@ -9,7 +9,9 @@
 
 #include "decoding_task_experiment_template.h"
 #include "sparse_dem_from_stim_text.h"
+#include "cudaq/qec/dem_chunks_memory.h"
 #include <algorithm>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -220,32 +222,20 @@ std::size_t experiment_template::measurement_offset(std::size_t r,
   });
 }
 
-// The measurement count is the highest index a detector reads, plus one:
+namespace {
+
+// Check that flat matrices agree in shape, and return the measurements
+// d_sparse reads: the highest index a detector reads, plus one, since
 // sparse rows carry no width of their own.
-dem_chunks_spec
-whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
-                          const std::vector<std::vector<uint32_t>> &o_sparse,
-                          const std::vector<std::vector<uint32_t>> &h_sparse,
-                          const std::vector<double> &error_rates,
-                          const std::string &what) {
-  // Rows as a -1-terminated list, the phases' form.
-  const auto flat = [](const std::vector<std::vector<uint32_t>> &rows) {
-    std::vector<std::int64_t> out;
-    for (const auto &row : rows) {
-      out.insert(out.end(), row.begin(), row.end());
-      out.push_back(-1);
-    }
-    return out;
-  };
-  dem_chunks_spec spec;
-  dem_chunk_spec shot;
+// @throws std::invalid_argument naming @p what if d_sparse and h_sparse
+// differ in rows, a row names a fault column past error_rates, or no
+// detector reads a measurement.
+uint64_t flat_measurements(const std::vector<std::vector<uint32_t>> &d_sparse,
+                           const std::vector<std::vector<uint32_t>> &o_sparse,
+                           const std::vector<std::vector<uint32_t>> &h_sparse,
+                           const std::vector<double> &error_rates,
+                           const std::string &what) {
   uint64_t measurements = 0;
-  spec.seam = {seam_name::next_round, seam_name::prev_round};
-  if (h_sparse.empty() || error_rates.empty())
-    throw std::invalid_argument(
-        what +
-        " takes flat matrices as one phase holding the whole shot, which "
-        "needs h_sparse and error_rates to build its window's decoder");
   if (d_sparse.size() != h_sparse.size())
     throw std::invalid_argument(
         what + ": d_sparse has " + std::to_string(d_sparse.size()) +
@@ -264,12 +254,42 @@ whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
       measurements = std::max<uint64_t>(measurements, measurement + 1);
   if (measurements == 0)
     throw std::invalid_argument(what + ": d_sparse reads no measurement");
+  return measurements;
+} // end - flat_measurements()
+
+} // namespace
+
+// One phase with no connections: its rows and columns are the matrices'.
+dem_chunks_spec
+whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
+                          const std::vector<std::vector<uint32_t>> &o_sparse,
+                          const std::vector<std::vector<uint32_t>> &h_sparse,
+                          const std::vector<double> &error_rates,
+                          const std::string &what) {
+  // Rows as a -1-terminated list, the phases' form.
+  const auto flat = [](const std::vector<std::vector<uint32_t>> &rows) {
+    std::vector<std::int64_t> out;
+    for (const auto &row : rows) {
+      out.insert(out.end(), row.begin(), row.end());
+      out.push_back(-1);
+    }
+    return out;
+  };
+  dem_chunks_spec spec;
+  dem_chunk_spec shot;
+  spec.seam = {seam_name::next_round, seam_name::prev_round};
+  if (h_sparse.empty() || error_rates.empty())
+    throw std::invalid_argument(
+        what +
+        " takes flat matrices as one phase holding the whole shot, which "
+        "needs h_sparse and error_rates to build its window's decoder");
+  shot.num_measurements =
+      flat_measurements(d_sparse, o_sparse, h_sparse, error_rates, what);
   shot.num_faults = error_rates.size();
   shot.seam_specs = {{spec.seam.to_seam, {flat(h_sparse), {}}}};
   shot.O_sparse = flat(o_sparse);
   shot.error_rates = error_rates;
   shot.D_sparse = flat(d_sparse);
-  shot.num_measurements = measurements;
   spec.phases = {{phase_id::from_name("shot"), std::move(shot)}};
   spec.validate();
   return spec;
@@ -284,6 +304,118 @@ dem_chunks_spec whole_shot_spec_from_stim_dem(
   return whole_shot_spec_from_flat(
       d_sparse, parsed.observables_flips_matrix.to_nested_csr(),
       parsed.detector_error_matrix.to_nested_csr(), parsed.error_rates, what);
+}
+
+bool states_flat_rounds(const cudaqx::heterogeneous_map &params) {
+  return params.contains("num_syndromes_per_round") ||
+         params.contains("num_rounds") ||
+         params.contains("num_final_measurements");
+}
+
+// The split takes each fault's detectors and observables, where the
+// matrices list each detector's and observable's faults. It keeps the
+// shot's length, which is dropped here: its bulk repeats, so the model
+// admits any.
+dem_chunks_spec
+spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
+               const std::vector<std::vector<uint32_t>> &o_sparse,
+               const std::vector<std::vector<uint32_t>> &h_sparse,
+               const std::vector<double> &error_rates,
+               const cudaqx::heterogeneous_map &params,
+               const std::string &what) {
+  // A fault's observables are one bit each in the split's model.
+  constexpr std::size_t max_observables =
+      std::numeric_limits<std::uint64_t>::digits;
+  details::round_split_model model;
+  if (!params.contains("num_syndromes_per_round")) {
+    for (const char *key : {"num_rounds", "num_final_measurements"})
+      if (params.contains(key))
+        throw std::invalid_argument(
+            what + ": " + key +
+            " needs num_syndromes_per_round, the measurements in each round "
+            "before the last");
+    return whole_shot_spec_from_flat(d_sparse, o_sparse, h_sparse, error_rates,
+                                     what);
+  }
+  const auto per_round = params.get<std::size_t>("num_syndromes_per_round");
+  if (h_sparse.empty() || error_rates.empty())
+    throw std::invalid_argument(
+        what + " takes flat matrices split into rounds, which needs "
+               "h_sparse and error_rates to build its windows' decoders");
+  const std::size_t read =
+      flat_measurements(d_sparse, o_sparse, h_sparse, error_rates, what);
+  if (o_sparse.size() > max_observables)
+    throw std::invalid_argument(
+        what + ": flat matrices split into rounds have at most " +
+        std::to_string(max_observables) + " observables; o_sparse has " +
+        std::to_string(o_sparse.size()));
+  if (per_round == 0)
+    throw std::invalid_argument(what +
+                                ": num_syndromes_per_round must be at least 1");
+  if (!params.contains("num_rounds")) {
+    if (params.contains("num_final_measurements"))
+      throw std::invalid_argument(
+          what + ": num_final_measurements needs num_rounds, which says "
+                 "where the last round starts");
+    if (read % per_round != 0)
+      throw std::invalid_argument(
+          what + ": num_syndromes_per_round " + std::to_string(per_round) +
+          " does not divide the " + std::to_string(read) +
+          " measurements d_sparse reads; give num_rounds for a last round "
+          "of another width");
+    model.round_widths.assign(read / per_round, per_round);
+  } else {
+    const auto rounds = params.get<std::size_t>("num_rounds");
+    if (rounds == 0 || rounds - 1 > (read - 1) / per_round)
+      throw std::invalid_argument(
+          what + ": num_rounds " + std::to_string(rounds) + " of " +
+          std::to_string(per_round) +
+          " measurements leave the last round none of the " +
+          std::to_string(read) + " that d_sparse reads");
+    // The last round holds the rest of what d_sparse reads, or, stated,
+    // also measurements no detector reads, which the matrices cannot show.
+    const std::size_t rest = read - (rounds - 1) * per_round;
+    const auto last = params.get<std::size_t>("num_final_measurements", rest);
+    if (last < rest)
+      throw std::invalid_argument(
+          what + ": num_final_measurements is " + std::to_string(last) +
+          ", but d_sparse reads " + std::to_string(rest) +
+          " measurements of the last round");
+    model.round_widths.assign(rounds - 1, per_round);
+    model.round_widths.push_back(last);
+  } // end - else
+  model.error_rates = error_rates;
+  model.num_observables = o_sparse.size();
+  model.fault_detectors.resize(error_rates.size());
+  model.fault_observables.assign(error_rates.size(), 0);
+  for (std::size_t detector = 0; detector < h_sparse.size(); ++detector)
+    for (const auto fault : h_sparse[detector])
+      model.fault_detectors[fault].push_back(detector);
+  for (std::size_t observable = 0; observable < o_sparse.size(); ++observable)
+    for (const auto fault : o_sparse[observable])
+      model.fault_observables[fault] |= std::uint64_t{1} << observable;
+  // The split takes each detector's measurements in ascending order.
+  for (const auto &row : d_sparse) {
+    auto &sorted =
+        model.detector_measurements.emplace_back(row.begin(), row.end());
+    std::sort(sorted.begin(), sorted.end());
+  }
+  auto spec = details::split_rounds(model, what);
+  spec.num_rounds.reset();
+  return spec;
+} // end - spec_from_flat()
+
+// Parsed straight to sparse matrices, as for the whole shot.
+dem_chunks_spec
+spec_from_stim_dem(const std::string &stim_dem,
+                   const std::vector<std::vector<uint32_t>> &d_sparse,
+                   const cudaqx::heterogeneous_map &params,
+                   const std::string &what) {
+  const auto parsed = details::sparse_dem_from_stim_text(stim_dem);
+  return spec_from_flat(d_sparse,
+                        parsed.observables_flips_matrix.to_nested_csr(),
+                        parsed.detector_error_matrix.to_nested_csr(),
+                        parsed.error_rates, params, what);
 }
 
 } // namespace cudaq::qec

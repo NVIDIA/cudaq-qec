@@ -462,9 +462,16 @@ std::optional<cudaq::qec::dem_chunks_spec>
 node_template(const config::decoder_config &cfg,
               const config::decoder_config::task_graph_spec::node_spec &ns,
               const std::string &where) {
+  // A node with layers may state a flat model's rounds, and only that.
+  const bool rounds = !ns.windows.empty() &&
+                      cudaq::qec::states_flat_rounds(ns.node_params.map());
   std::vector<double> rates;
   if (!ns.D_sparse.empty())
     return std::nullopt;
+  if ((ns.dem_chunks || (cfg.dem_chunks && cfg.H_sparse.empty())) && rounds)
+    throw std::runtime_error(
+        where + " states the rounds of flat matrices, but has a dem_chunks "
+                "template, which gives its rounds itself");
   if (ns.dem_chunks)
     return ns.dem_chunks;
   if (cfg.dem_chunks)
@@ -478,11 +485,25 @@ node_template(const config::decoder_config &cfg,
     throw std::runtime_error(fmt::format(
         "{}: error_rate_vec size is not equal to block_size: {} != {}", where,
         rates.size(), cfg.block_size));
-  return cudaq::qec::whole_shot_spec_from_flat(
+  return cudaq::qec::spec_from_flat(
       parse_flat_sparse_rows(cfg.D_sparse, "D_sparse"),
       parse_flat_sparse_rows(cfg.O_sparse, "O_sparse"),
-      parse_flat_sparse_rows(cfg.H_sparse, "H_sparse"), rates, where);
+      parse_flat_sparse_rows(cfg.H_sparse, "H_sparse"), rates,
+      ns.node_params.map(), where);
 } // end - node_template()
+
+// @p params without the keys that state a flat model's rounds: the
+// template built from them carries the rounds, and the graph builder
+// refuses a template beside them.
+cudaqx::heterogeneous_map
+without_flat_rounds(const cudaqx::heterogeneous_map &params) {
+  cudaqx::heterogeneous_map out;
+  for (const auto &[key, value] : params)
+    if (key != "num_syndromes_per_round" && key != "num_rounds" &&
+        key != "num_final_measurements")
+      out.insert(key, value);
+  return out;
+}
 
 } // namespace
 
@@ -544,9 +565,11 @@ cudaq::qec::task_graph_node_config translate_task_graph_node(
       node.o_sparse = parse_flat_sparse_rows(ns.O_sparse, "O_sparse");
       if (!ns.H_sparse.empty())
         node.h_sparse = parse_flat_sparse_rows(ns.H_sparse, "H_sparse");
-    } else if (auto tmpl = node_template(cfg, ns, where))
+    } else if (auto tmpl = node_template(cfg, ns, where)) {
       node.dem = std::move(*tmpl);
-    else if (flat) {
+      if (!ns.windows.empty())
+        node.node_params = without_flat_rounds(node.node_params);
+    } else if (flat) {
       if (cfg.D_sparse.empty() || cfg.O_sparse.empty())
         throw std::runtime_error(
             where + " runs on the flat DEM, which requires D_sparse and "
