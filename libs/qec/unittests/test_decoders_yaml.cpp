@@ -5366,6 +5366,105 @@ TEST(FlatMatricesIntoIngest, PriorsMatchBlockSize) {
   }
 } // end - TEST(FlatMatricesIntoIngest, PriorsMatchBlockSize)
 
+namespace {
+
+// A decoder described by the flat matrices of five rounds of one check: a
+// data fault flips its round's detector and the observable, and a
+// measurement fault its round's detector and the next. Its ingest node
+// states the rounds, one measurement each, and a sequential window commits
+// two rounds and reads the two after them.
+std::string flat_rounds_yaml() {
+  return R"(
+decoders:
+  - id: 0
+    block_size: 9
+    syndrome_size: 5
+    H_sparse: [0, 1, -1, 1, 2, 3, -1, 3, 4, 5, -1, 5, 6, 7, -1, 7, 8, -1]
+    O_sparse: [0, 2, 4, 6, 8, -1]
+    D_sparse: [0, -1, 0, 1, -1, 1, 2, -1, 2, 3, -1, 3, 4, -1]
+    error_rate_vec: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+    task_graph:
+      nodes:
+        - id: ingest
+          type: ingest
+          num_syndromes_per_round: 1
+          windows:
+            W:
+              period: 2
+              zones: {buffers: [[2, 4]], commit: [0, 2]}
+              ports:
+                input: {disposition: closed}
+                output: {disposition: open}
+              sends: [{id: forward}]
+        - id: W
+          type: decode_window
+          num_receives: 1
+          inner: {type: single_error_lut}
+      edges:
+        - {from: measurements, to: ingest}
+        - {from: ingest.W, to: W}
+        - {from: W.forward, to: W.receive_0, index_offset: -1}
+        - {from: W, to: output}
+)";
+}
+
+} // namespace
+
+// An ingest node that states the rounds of its decoder's flat matrices
+// runs on them split into rounds: the graph builds, a data fault in any
+// round of shots of three to nine rounds is corrected, and the artifact
+// store holds the template and its windows.
+TEST(FlatMatricesIntoIngest, SplitIntoRoundsFromYaml) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  const auto parsed =
+      cfg::multi_decoder_config::from_yaml_str(flat_rounds_yaml());
+  auto graph = build_task_graph(parsed.decoders.at(0));
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  for (std::size_t rounds = 3; rounds <= 9; ++rounds)
+    for (std::size_t from = 0; from < rounds; ++from) {
+      SCOPED_TRACE("rounds " + std::to_string(rounds) + ", from " +
+                   std::to_string(from));
+      // A data fault in round `from` flips the check from then on.
+      graph->reset_decoder();
+      for (std::size_t r = 0; r < rounds; ++r) {
+        const std::uint8_t check = r >= from;
+        graph->enqueue_syndrome(&check, 1,
+                                r + 1 == rounds ? cudaq::qec::round_type::FINAL
+                                                : cudaq::qec::round_type::BULK);
+      }
+      EXPECT_EQ(graph->get_obs_corrections()[0], 1);
+    }
+
+  const auto store = fill_data_artifact_store(parsed, ".");
+  EXPECT_EQ(records_of(store, "dem_chunks").size(), 1u);
+  EXPECT_FALSE(records_of(store, "window").empty());
+} // end - TEST(FlatMatricesIntoIngest, SplitIntoRoundsFromYaml)
+
+// A node's rounds must fit its matrices, and a decoder described by
+// dem_chunks gives its rounds itself.
+TEST(FlatMatricesIntoIngest, RoundsAreChecked) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string rounds = "          num_syndromes_per_round: 1\n";
+  // flat_rounds_yaml() with its rounds line replaced by @p lines.
+  const auto with = [&](const std::string &lines) {
+    auto yaml = flat_rounds_yaml();
+    yaml.replace(yaml.find(rounds), rounds.size(), lines);
+    return yaml;
+  };
+  expect_build_error(
+      cfg::multi_decoder_config::from_yaml_str(
+          with("          num_syndromes_per_round: 2\n")),
+      "num_syndromes_per_round 2 does not divide the 5 measurements "
+      "d_sparse reads");
+  expect_parse_error(with("          num_rounds: 5\n"),
+                     "ingest: num_rounds needs num_syndromes_per_round");
+  expect_parse_error(with("          num_syndromes_per_round: 0\n"),
+                     "num_syndromes_per_round");
+} // end - TEST(FlatMatricesIntoIngest, RoundsAreChecked)
+
 // Bad pool options are rejected when parsed, and the graph rejects set ones
 // until the pool applies them.
 TEST(TaskGraphPoolOptions, AreChecked) {
