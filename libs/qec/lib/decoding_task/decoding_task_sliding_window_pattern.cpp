@@ -6,8 +6,9 @@
 // The `sliding_window_pattern` pattern: written as one node, wired
 // measurements -> <id> -> output, it stands for the sliding-window graph of
 // an ingest node and one decode_window layer W (plus a logical_readout node
-// when its template has a readout map). `handoff: forward` gives the
-// sequential window and `handoff: none` the guard window. Its kind registers
+// when its template has a readout map, and a predecode_window node in front
+// of W when it names a predecoder). `handoff: forward` gives the sequential
+// window and `handoff: none` the guard window. Its kind registers
 // the parameters, so configurations that use it parse and validate, and is
 // registered as a pattern: the graph builder lowers it into those nodes
 // before anything is built, and a configuration declares its layer's
@@ -33,7 +34,9 @@ bool hands_forward(const cudaqx::heterogeneous_map &p) {
 /// The commit and buffer zones are required. lead_rounds and the open
 /// input's parameters belong to `handoff: none`: a forward hand-off's input
 /// is closed and its windows start at their commit zone, so those are
-/// refused there instead of being dropped.
+/// refused there instead of being dropped, as is a second copy of its
+/// predecoder. `predecoder` names a decoder that runs first on every window,
+/// and then needs `residual_from`.
 decoding::config::decoder_schema sliding_window_params() {
   using decoding::config::param_kind;
   decoding::config::decoder_schema schema;
@@ -42,8 +45,10 @@ decoding::config::decoder_schema sliding_window_params() {
   schema.params.push_back({"lead_rounds", param_kind::uint64});
   schema.params.push_back({"handoff", param_kind::string});
   add_window_pattern_params(schema);
+  add_predecoder_params(schema);
   schema.validate = [](const cudaqx::heterogeneous_map &p) {
     check_window_pattern_params(kind, p);
+    check_predecoder_params(kind, p);
     check_pattern_choice(kind, p, "handoff", {"forward", "none"});
     if (!hands_forward(p))
       return;
@@ -56,6 +61,10 @@ decoding::config::decoder_schema sliding_window_params() {
         throw std::runtime_error(kind + ": " + key +
                                  " is for handoff: none; a forward "
                                  "hand-off's input is closed");
+    if (p.get<std::size_t>("predecoder_max_in_flight", 1) > 1)
+      throw std::runtime_error(kind + ": predecoder_max_in_flight above 1 is "
+                                      "for handoff: none; a forward hand-off's "
+                                      "windows decode one at a time");
   };
   return schema;
 } // end - sliding_window_params()
@@ -68,7 +77,9 @@ const bool registered = [] {
   spec.name = kind;
   spec.requires_decoder = true;
   spec.requires_dem = true;
-  spec.parameter_minimums = {{"commit_rounds", 1}, {"buffer_rounds", 1}};
+  spec.parameter_minimums = {{"commit_rounds", 1},
+                             {"buffer_rounds", 1},
+                             {"predecoder_max_in_flight", 1}};
   // A round count beyond the window round limit lies past any shot, and
   // within it the layer's rounds and period stay within int64.
   spec.parameter_maximums = {
@@ -134,18 +145,20 @@ sliding_window_request(const cudaqx::heterogeneous_map &checked,
 
 // The parameters are checked first, as the builder checks every node's, so
 // a configuration built in code is held to the parsed one's rules. The
-// layer builds its decoders from the pattern's inner decoder recipe.
+// layer builds its decoders from the pattern's inner decoder recipe. A
+// predecoder's node is listed before the layer's, as from_topology() needs.
 node_pattern::wiring
 lower_sliding_window(task_graph_node_config cfg,
                      std::vector<task_graph_node_config> &out,
                      std::vector<task_graph_edge> &edges) {
   const std::string id = cfg.id;
   const std::string what = "from_topology: " + kind + " '" + id + "'";
-  const std::string ingest = id + ".ingest", w = id + ".W";
+  const std::string ingest = id + ".ingest", w = id + ".W", pre = w + ".pre";
   const auto *schema =
       decoding::config::find_decoder_schema(task_graph_node_schema_name(kind));
   task_graph_node_config ingest_cfg;
   task_graph_node_config w_cfg;
+  task_graph_node_config pre_cfg;
   if (id.empty())
     throw std::invalid_argument("from_topology: every node needs an id");
   if (!schema)
@@ -177,6 +190,9 @@ lower_sliding_window(task_graph_node_config cfg,
                                 "one at a time, so max_in_flight must be 1");
   const experiment_template context(*cfg.dem);
   const auto request = sliding_window_request(cfg.node_params, context);
+  const bool predecoded = cfg.node_params.contains("predecoder");
+  // The first node of the layer: the one its window port and receive feed.
+  const std::string first = predecoded ? pre : w;
 
   const auto outer = move_pattern_edges(what, id, ingest, w, edges);
   const bool wire_logical =
@@ -195,15 +211,26 @@ lower_sliding_window(task_graph_node_config cfg,
   if (cfg.node_params.contains("verify_residual"))
     w_cfg.node_params.insert(
         "verify_residual", cfg.node_params.get<std::string>("verify_residual"));
+  if (predecoded)
+    pre_cfg =
+        predecode_node_config(pre, cfg,
+                              cfg.node_params.get<cudaqx::heterogeneous_map>(
+                                  "predecoder_params", {}));
+  // The layer's receive goes to its first node.
   if (forward)
-    w_cfg.node_params.insert("num_receives", std::size_t{1});
+    (predecoded ? pre_cfg : w_cfg)
+        .node_params.insert("num_receives", std::size_t{1});
   out.push_back(std::move(ingest_cfg));
+  if (predecoded)
+    out.push_back(std::move(pre_cfg));
   out.push_back(std::move(w_cfg));
 
-  edges.push_back({ingest, "W", w, "input"});
+  edges.push_back({ingest, "W", first, "input"});
+  if (predecoded)
+    edges.push_back({pre, "output", w, "input"});
   // Window k receives window k - 1's forward send.
   if (forward)
-    edges.push_back({w, "forward", w, "receive_0", -1});
+    edges.push_back({w, "forward", first, "receive_0", -1});
   if (wire_logical)
     append_logical_output(id, *cfg.dem, outer, w, out, edges);
   return {};

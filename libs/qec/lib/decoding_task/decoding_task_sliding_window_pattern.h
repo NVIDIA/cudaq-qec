@@ -9,7 +9,8 @@
 // readout map, P.readout and P.logical (P.W xor P.readout), which feeds the
 // graph's `logical` output. `handoff` chooses the layout: `forward` is the
 // sequential window, each window receiving the one before's corrections;
-// `none` is the guard window, whose windows are independent. Its kind is
+// `none` is the guard window, whose windows are independent. With a
+// `predecoder`, P.W.pre predecodes each window in front of P.W. Its kind is
 // registered as a pattern (see node_pattern), so the graph builder lowers it
 // before any node is checked or built.
 // Never included from a public header.
@@ -49,9 +50,12 @@ sliding_window_request(const cudaqx::heterogeneous_map &params,
 /// in that order, and their edges, appended to @p edges. The edge into P's
 /// input feeds P.ingest instead, and the edges from P's output leave P.W,
 /// which carries the corrections. With `handoff: forward`, P.W takes one
-/// receive, fed by its own forward send of the window before. `output` is
-/// as parallel_window's. The inner decoder, max_in_flight and
-/// verify_residual go to P.W.
+/// receive, fed by its own forward send of the window before. With
+/// `predecoder`, a predecode_window node P.W.pre is added before P.W, with
+/// the predecoder and its parameters: it reads the layer's window port,
+/// takes the layer's receive and feeds P.W. `output` is as
+/// parallel_window's. The inner decoder, max_in_flight and verify_residual
+/// go to P.W.
 /// @throws std::invalid_argument naming the pattern if it has no id or no
 /// dem_chunks template, it carries a stim_dem, a built decoder, flat
 /// matrices or windows, it is not fed by exactly one edge into 'input', an
