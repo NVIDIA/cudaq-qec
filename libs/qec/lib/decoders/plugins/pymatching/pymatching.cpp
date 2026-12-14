@@ -253,10 +253,16 @@ struct hyperedge_split_context {
 };
 
 // Reads decoder parameter `key` as a list of column indices; absent is empty.
-// C++ callers store std::vector<std::size_t>; Python and YAML give doubles.
+// C++ callers store std::vector<std::size_t>; Python and YAML give doubles,
+// which are checked as doubles: one that is not finite, or too large for
+// std::size_t, has no defined conversion to it.
 std::vector<std::size_t>
 column_list_param(const cudaqx::heterogeneous_map &params,
                   const std::string &key, std::size_t num_columns) {
+  // The least double past every std::size_t: its largest value, which
+  // rounds up to 2^64 as a double.
+  constexpr double index_end =
+      static_cast<double>(std::numeric_limits<std::size_t>::max());
   std::vector<std::size_t> columns;
   std::vector<double> values;
   bool is_list = true;
@@ -282,7 +288,8 @@ column_list_param(const cudaqx::heterogeneous_map &params,
     throw std::invalid_argument("pymatching: " + key +
                                 " must be a list of column indices");
   for (const auto value : values) {
-    if (value < 0.0 || value != std::floor(value))
+    // Written so that NaN, which compares false, is refused too.
+    if (!(value >= 0.0 && value < index_end) || value != std::floor(value))
       throw std::invalid_argument("pymatching: " + key +
                                   " must hold column indices, not " +
                                   std::to_string(value));
