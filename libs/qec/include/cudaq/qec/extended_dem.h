@@ -403,13 +403,15 @@ struct phase_spec_entry {
 /// Standard memory experiment (linear chain A → B×N → C):
 ///   connections = [{init,bulk}, {bulk,bulk}, {bulk,final}]
 ///   seam        = {next_round, prev_round}
-///   num_rounds  = T   (omit for streaming — num_rounds unknown at config time)
+///   num_rounds  = T   (omit for streaming shots of any length)
 ///
-/// dem_chunks_from_spec() calls phase_sequence() to materialise the full
-/// ordered chunk list. num_rounds is only needed for that call:
-/// phase_sequence() throws when a self-loop is present and num_rounds is
-/// absent. For a linear chain (no self-loop) phase_sequence() derives the
-/// length from the connections.
+/// num_rounds is the length of every shot. dem_chunks_from_spec() calls
+/// phase_sequence() to materialise the full ordered chunk list, which needs
+/// it: phase_sequence() throws when a self-loop is present and num_rounds is
+/// absent. A windowed task graph reads it too: with num_rounds every shot
+/// has exactly that many rounds, and without it any number. For a linear
+/// chain (no self-loop) phase_sequence() derives the length from the
+/// connections.
 ///
 /// The connections may instead form a phase graph, with branches and cycles,
 /// whose rules validate() states. A shot's length does not place a graph's

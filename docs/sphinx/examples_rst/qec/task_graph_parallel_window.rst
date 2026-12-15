@@ -283,6 +283,22 @@ also lets ``clear_corrections()`` start the next shot.
   ``streaming_result().outputs`` is ``CLOSED`` when every window's solution
   held, ``OPEN`` when one did not, and ``NOT_CHECKED`` otherwise.
 
+.. _task_graph_fixed_shot_length:
+
+Shots of a fixed length
++++++++++++++++++++++++
+
+A DEM that leaves ``num_rounds`` unset decodes shots of any length. The
+graph then does not know where a shot ends until the final round arrives. A
+window can be decoded only once the rounds after it show that the shot goes
+on, so each window waits a few rounds past its own last round, and the
+windows still waiting are all decoded on the final round.
+
+When every shot has the same number of rounds, give that number as the
+DEM's ``num_rounds``. Each window is then decoded on the round that
+completes it, and the final round decodes only the windows that hold it. A
+shot of another length fails.
+
 Serving with the decoding server
 ++++++++++++++++++++++++++++++++
 

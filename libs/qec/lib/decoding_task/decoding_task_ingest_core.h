@@ -72,6 +72,10 @@ enum class ingest_status {
 /// detectors are its phase's D_sparse rows over the previous round's
 /// measurements and its own, or without D_sparse the memory convention.
 ///
+/// With a declared shot length every round's phase is known from the start:
+/// each round is formed once cut and each window is complete once its
+/// rounds are formed, so nothing waits for FINAL but the readout round.
+///
 /// Index k is ready once every layer's window k is complete: before FINAL,
 /// once its rounds' detectors are formed and its variant can no longer be
 /// terminal; after FINAL, always, with the windows clipped to the shot. A
@@ -87,12 +91,16 @@ class ingest_core {
 public:
   /// @param context The experiment template.
   /// @param layers The layers, which share one period.
+  /// @param declared_rounds The rounds every shot has, when the caller
+  /// declares them; a shot of another length is then refused.
   /// @throws std::invalid_argument naming the operation if there is no
   /// layer, a request is invalid, the periods differ, a view pool is empty,
-  /// a round holds no measurements, or a round's D_sparse does not fit its
-  /// detectors or its rounds' measurements.
+  /// a round holds no measurements, a round's D_sparse does not fit its
+  /// detectors or its rounds' measurements, or the template admits no shot
+  /// of the declared length.
   ingest_core(std::shared_ptr<const experiment_template> context,
-              std::vector<ingest_layer> layers);
+              std::vector<ingest_layer> layers,
+              std::optional<std::size_t> declared_rounds = std::nullopt);
 
   /// Take one record of raw measurements, one byte each. A record may cut a
   /// round anywhere, and the readout round may arrive in records before the
@@ -199,6 +207,12 @@ private:
   bool window_complete(std::size_t l, std::int64_t k, std::size_t least) const;
   /// Whether layer @p l has a window k.
   bool window_exists(std::size_t l, std::int64_t k) const;
+  /// Set each layer's windows and the last index for a shot of @p R rounds.
+  void fix_instances(std::size_t R);
+  /// The shot's rounds, once FINAL is taken or when they are fixed.
+  std::optional<std::size_t> known_rounds() const {
+    return shot_rounds_ ? shot_rounds_ : fixed_rounds_;
+  }
   /// Throws std::invalid_argument for @p what, leaving the core failed.
   [[noreturn]] void fail(const std::string &what);
   /// Throws std::logic_error unless input is allowed.
@@ -223,8 +237,12 @@ private:
   std::vector<const std::vector<std::int64_t> *> suffix_d_;
   std::size_t last_width_ = 0;
   std::size_t min_width_ = 0;
-  std::size_t min_forward_width_ = 0;  ///< The narrowest round cut before FINAL
-  std::size_t fixed_measurements_ = 0; ///< A fixed shot's, when not repeating
+  std::size_t min_forward_width_ = 0; ///< The narrowest round cut before FINAL
+  /// The rounds of every shot, when declared or the template does not
+  /// repeat, and their measurements.
+  std::optional<std::size_t> fixed_rounds_;
+  std::size_t fixed_measurements_ = 0;
+  std::string declared_hint_; ///< Ends a refusal of a declared length's shot
   std::size_t max_width_ = 0;
   std::size_t max_rows_ = 0;
   std::size_t record_limit_ = 0;
@@ -232,7 +250,7 @@ private:
   // Per layer: the first index with a window, and the rounds a window spans
   // relative to its anchor.
   std::vector<std::int64_t> first_k_;
-  std::vector<index_range> final_instances_; ///< Once FINAL fixes them
+  std::vector<index_range> final_instances_; ///< Once the length is known
   std::vector<round_range> spans_;
   std::vector<variant_bounds> bounds_; ///< What a window's variant reads
 
@@ -262,7 +280,7 @@ private:
   std::size_t rows_formed_ = 0; ///< Their detectors
   std::optional<std::size_t> shot_rounds_;
   std::int64_t next_index_ = 0;
-  std::int64_t index_end_ = 0; ///< Past the last index, once FINAL is taken
+  std::int64_t index_end_ = 0; ///< Past the last index, once it is known
   bool failed_ = false;
 };
 
