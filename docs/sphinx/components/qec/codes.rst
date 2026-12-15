@@ -109,7 +109,7 @@ Error Correction with Rotated Surface Codes
 
 * Data qubits: :math:`d^2`
 * Encoded logical qubits: 1
-* Code distance: :math:`d`
+* Code distance: :math:`d`, which must be odd and at least 3
 * Stabilizers: :math:`d^2 - 1` total—:math:`(d^2 - 1) / 2` :math:`X`-type and
   :math:`(d^2 - 1) / 2` :math:`Z`-type. The :code:`patch` type assigns **one
   ancilla per stabilizer** measurement, so the ancilla count matches the

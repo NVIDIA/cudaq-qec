@@ -550,6 +550,9 @@ surface_code::surface_code(const heterogeneous_map &options) : code() {
         "[surface_code] distance not provided. distance must be provided via "
         "qec::get_code(..., options) options map.");
   distance = options.get<std::size_t>("distance");
+  if (distance < 3 || distance % 2 == 0)
+    throw std::runtime_error(
+        "[surface_code] distance must be odd and at least 3.");
   grid = stabilizer_grid(
       distance,
       sc_orientation_from_str(options.get<std::string>("orientation", "ZH")));

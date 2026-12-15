@@ -49,6 +49,12 @@ def test_get_code_orientation_option():
         np.array([[1, 1, 1, 0, 0, 0, 0, 0, 0]], dtype=np.uint8))
 
 
+@pytest.mark.parametrize("distance", [0, 1, 2, 4])
+def test_get_code_rejects_even_or_small_distance(distance):
+    with pytest.raises(RuntimeError, match="odd and at least 3"):
+        qec.get_code("surface_code", distance=distance)
+
+
 def test_roles_layout_d3():
     g = qec.stabilizer_grid(3)
     roles = g.roles

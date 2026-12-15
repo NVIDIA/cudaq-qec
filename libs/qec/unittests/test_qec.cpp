@@ -1098,6 +1098,14 @@ TEST(QECCodeTester, checkSurfaceCode) {
     EXPECT_THROW(cudaq::qec::get_code("surface_code"), std::runtime_error);
   }
   {
+    // distance must be odd and at least 3
+    for (int d : {0, 1, 2, 4})
+      EXPECT_THROW(
+          cudaq::qec::get_code("surface_code",
+                               cudaqx::heterogeneous_map{{"distance", d}}),
+          std::runtime_error);
+  }
+  {
     // with default stabilizers
     auto surf_code = cudaq::qec::get_code(
         "surface_code", cudaqx::heterogeneous_map{{"distance", 3}});
