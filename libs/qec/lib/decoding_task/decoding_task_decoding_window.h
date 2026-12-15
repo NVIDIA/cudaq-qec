@@ -262,6 +262,14 @@ variant_key window_variant(const variant_bounds &bounds,
                            const window_request &request, std::int64_t k,
                            std::size_t num_rounds);
 
+/// The least R - anchor from which a window of @p request that reads no
+/// prefix round is its bulk problem in every shot: where window_variant()
+/// stops keying it terminal, or less when the end rounds its reach meets
+/// leave it unchanged. Builds each window it compares.
+/// @throws std::invalid_argument as window_from_dem_chunks().
+std::int64_t end_clearance(std::shared_ptr<const experiment_template> context,
+                           const window_request &request);
+
 /// One window of a layer, as ingest hands it over by value: which window it
 /// is, its rounds and model, where its first row lies in the shot, and its
 /// own rows' detectors. A decode_window reads nothing else of ingest. It is

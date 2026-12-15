@@ -93,6 +93,7 @@ ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
     first_k_.push_back(window_instances(request, 0).begin);
     spans_.push_back(zone_span(request));
     bounds_.push_back(variant_bounds_of(*context_, request));
+    clearance_.push_back(fixed_rounds_ ? 0 : end_clearance(context_, request));
     lowest = std::min(lowest, request.offset + spans_.back().begin);
     highest = std::max(highest, request.offset + model_reach(t, request).end);
     max_views = std::max(max_views, layers_[l].max_views);
@@ -120,6 +121,15 @@ ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
       suffix_d_.push_back(d_of(r));
     }
   }
+  // A suffix round whose detectors form as a bulk round's do need not wait
+  // for the shot's length; the readout round, which may still be arriving,
+  // always does.
+  form_hold_ = suffix_rounds_;
+  for (std::size_t j = 0;
+       j + 1 < suffix_rounds_ && suffix_rows_[j] == bulk_rows_ &&
+       *suffix_d_[j] == *bulk_d_;
+       ++j)
+    --form_hold_;
   last_width_ = width_of(t, probe - 1, probe);
   min_width_ = std::min(last_width_, repeats ? bulk_width_ : last_width_);
   max_width_ = std::max(last_width_, bulk_width_);
@@ -300,12 +310,12 @@ std::size_t ingest_core::least_shot_rounds() const {
   return std::max(first + 1, context_->min_rounds());
 } // end - least_shot_rounds()
 
-// A round after the prefix is bulk once the shot is known to hold the
-// suffix after it.
+// A round after the prefix forms as a bulk round once the shot is known to
+// hold after it the suffix rounds that form otherwise.
 void ingest_core::form_known_rounds() {
   const auto least = least_shot_rounds();
   while (formed_ < rounds_cut_ && (known_rounds() || formed_ < prefix_rounds_ ||
-                                   formed_ + suffix_rounds_ < least)) {
+                                   formed_ + form_hold_ < least)) {
     form_detectors(formed_);
     ++formed_;
   }
@@ -477,19 +487,25 @@ bool ingest_core::window_exists(std::size_t l, std::int64_t k) const {
 }
 
 // A window that is not terminal in the shortest shot the measurements allow
-// is terminal in no longer one; its rounds end before its reach, so once
-// they are formed it is complete. In a shot of fixed length its variant is
-// known, so it is complete once its rounds within the shot are formed.
+// is terminal in no longer one, and one that reads no prefix round is its
+// bulk problem once that shot ends its layer's clearance past its anchor;
+// either is complete once its rounds are formed. In a shot of fixed length
+// its variant is known, so it is complete once its rounds within the shot
+// are formed.
 bool ingest_core::window_complete(std::size_t l, std::int64_t k,
                                   std::size_t least) const {
   const auto &request = layers_[l].request;
-  const auto end = request.offset + k * period_ + spans_[l].end;
+  const auto anchor = request.offset + k * period_;
+  const auto end = anchor + spans_[l].end;
+  const auto key = window_variant(bounds_[l], request, k, least);
   if (shot_rounds_)
     return true;
   if (fixed_rounds_)
     return std::min(end, static_cast<std::int64_t>(*fixed_rounds_)) <=
            static_cast<std::int64_t>(formed_);
-  return !window_variant(bounds_[l], request, k, least).terminal &&
+  return (!key.terminal ||
+          (!key.position &&
+           static_cast<std::int64_t>(least) - anchor >= clearance_[l])) &&
          end <= static_cast<std::int64_t>(formed_);
 } // end - window_complete()
 
@@ -535,6 +551,9 @@ const ingest_publication *ingest_core::poll() {
       view.k = k;
       view.rounds = clip_rounds(spans_[l], anchor, end);
       view.variant = window_variant(bounds_[l], request, k, least);
+      // Complete before the shot's length is known: clear of its end.
+      if (!known)
+        view.variant.terminal.reset();
       view.first_row =
           ring_first_row_[static_cast<std::size_t>(view.rounds.begin) &
                           ring_mask_];

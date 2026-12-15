@@ -905,6 +905,68 @@ variant_key window_variant(const variant_bounds &bounds,
   return key;
 }
 
+namespace {
+
+// Whether two instances of one window index are the same decode problem:
+// everything a decode reads of them but the shot's length.
+bool same_problem(const decoding_window &a, const decoding_window &b) {
+  const auto same_matrix = [](const sparse_binary_matrix &x,
+                              const sparse_binary_matrix &y) {
+    return x.layout() == y.layout() && x.num_rows() == y.num_rows() &&
+           x.num_cols() == y.num_cols() && x.ptr() == y.ptr() &&
+           x.indices() == y.indices();
+  };
+  const auto same_map = [&](const affine_map &x, const affine_map &y) {
+    return same_matrix(x.matrix, y.matrix) && x.offset == y.offset &&
+           x.input_sizes == y.input_sizes && x.output_sizes == y.output_sizes;
+  };
+  return a.rounds == b.rounds && a.commit == b.commit &&
+         a.buffers == b.buffers && a.input == b.input && a.output == b.output &&
+         a.sends == b.sends && same_matrix(a.model.h, b.model.h) &&
+         same_matrix(a.model.o, b.model.o) &&
+         a.model.priors == b.model.priors && a.num_own_rows == b.num_own_rows &&
+         a.num_fault_columns == b.num_fault_columns &&
+         a.num_virtual_outcome_columns == b.num_virtual_outcome_columns &&
+         a.num_crossing_columns == b.num_crossing_columns &&
+         a.num_logical_error_columns == b.num_logical_error_columns &&
+         a.commit_columns == b.commit_columns &&
+         a.parallel_conflicts == b.parallel_conflicts &&
+         a.fault_column_sources == b.fault_column_sources &&
+         same_map(a.m2d, b.m2d) &&
+         a.num_virtual_outcomes == b.num_virtual_outcomes &&
+         a.num_measurements == b.num_measurements;
+} // end - same_problem()
+
+} // namespace
+
+// The window compared reads no prefix round and lies far enough in that
+// every shot it is built for is one the template admits. A window the
+// shot's end clips or closes is never the bulk, so the walk stops there.
+std::int64_t end_clearance(std::shared_ptr<const experiment_template> context,
+                           const window_request &request) {
+  if (!context)
+    throw std::invalid_argument("end_clearance: no template");
+  const auto bounds = variant_bounds_of(*context, request);
+  const auto span = zone_span(request);
+  auto clearance = bounds.reach.end + bounds.end_rounds;
+  if (!context->repeats())
+    return clearance;
+  const auto k =
+      std::max(first_bulk_index(*context, request),
+               ceil_div(static_cast<std::int64_t>(context->min_rounds()) -
+                            request.offset - span.end - 1,
+                        request.period));
+  const auto anchor = request.offset + k * request.period;
+  const auto window = [&](std::int64_t terminal) {
+    return window_from_dem_chunks(context, request, k,
+                                  static_cast<std::size_t>(anchor + terminal));
+  };
+  const auto bulk = window(clearance);
+  while (clearance - 1 > span.end && same_problem(window(clearance - 1), bulk))
+    --clearance;
+  return clearance;
+} // end - end_clearance()
+
 // Every prefix key has k below k_bulk and every terminal key R - anchor
 // below the reach's end plus end_rounds(), so the shots up to one period
 // past the bulk at k_bulk + 1 hold every key.

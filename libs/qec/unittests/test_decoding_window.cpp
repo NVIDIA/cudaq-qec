@@ -3283,6 +3283,68 @@ TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList) {
   expect_alike(detectors_of({c2}));
 } // end - TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList)
 
+// What a decode reads of a window, without its place in the shot.
+auto decode_problem(const decoding_window &w) {
+  return std::tuple{w.model.h.to_nested_csc(),
+                    w.model.o.to_nested_csc(),
+                    w.model.priors,
+                    w.m2d.matrix.to_nested_csr(),
+                    w.m2d.offset,
+                    w.rounds,
+                    w.commit,
+                    w.input,
+                    w.output,
+                    w.sends,
+                    w.commit_columns,
+                    w.fault_column_sources};
+}
+
+// A window that reads no prefix round is its bulk problem in every shot
+// that ends at least its layer's end clearance past its anchor, and not in
+// one that ends a round sooner. The clearance is past the window's span and
+// no more than where its key stops being terminal: a round less on a memory
+// model, whose last syndrome round's faults leave the window before it
+// unchanged, two less where a suffix phase repeats the bulk, and one less
+// where two of three suffix phases differ from it.
+TEST(DecodingWindow, AWindowIsItsBulkFromItsEndClearance) {
+  struct model {
+    dem_chunks_spec spec;
+    std::int64_t below_terminal = 0; // rounds the clearance saves
+  };
+  for (const auto &[spec, below_terminal] :
+       {model{arbitrary_memory_spec(5, true), 1},
+        model{surface_memory_spec(3, 0.01), 1}, model{narrow_readout_spec(), 2},
+        model{multi_terminal_memory_spec(5, 3), 1}}) {
+    const auto context = std::make_shared<const experiment_template>(spec);
+    for (const auto &request : {sliding(1, 4), sliding(2, 5), guard(2, 1, 3)}) {
+      const auto bounds = variant_bounds_of(*context, request);
+      const auto terminal_end = bounds.reach.end + bounds.end_rounds;
+      const auto clearance = end_clearance(context, request);
+      const std::int64_t k = 6; // reads no prefix round
+      const auto anchor = request.offset + k * request.period;
+      const auto window = [&](std::int64_t terminal) {
+        return window_from_dem_chunks(
+            context, request, k, static_cast<std::size_t>(anchor + terminal));
+      };
+      const auto bulk = decode_problem(window(terminal_end));
+      SCOPED_TRACE("period " + std::to_string(request.period) + ", " +
+                   std::to_string(context->suffix_rounds()) + " suffix rounds");
+      ASSERT_TRUE(
+          window_variant(*context, request, k,
+                         static_cast<std::size_t>(anchor + terminal_end))
+              .bulk());
+      EXPECT_EQ(clearance, terminal_end - below_terminal);
+      EXPECT_GT(clearance, zone_span(request).end);
+      for (auto terminal = clearance; terminal < terminal_end; ++terminal)
+        EXPECT_TRUE(decode_problem(window(terminal)) == bulk)
+            << "ending " << terminal << " rounds past its anchor";
+      if (clearance - 1 > zone_span(request).end)
+        EXPECT_FALSE(decode_problem(window(clearance - 1)) == bulk);
+    } // end - for(request)
+  } // end - for(model)
+  EXPECT_THROW(end_clearance(nullptr, sliding(1, 4)), std::invalid_argument);
+} // end - TEST(DecodingWindow, AWindowIsItsBulkFromItsEndClearance)
+
 // ---------------------------------------------------------------------------
 // Ingest core
 // ---------------------------------------------------------------------------
@@ -3363,6 +3425,21 @@ std::vector<ingest_layer> layers_of(const std::vector<window_request> &reqs) {
   return out;
 }
 
+// The key is window k's in the shot, or its bulk key where that one is
+// terminal but the shot ends at least the layer's end clearance past the
+// window's anchor: ingest hands such a window over before FINAL.
+void expect_variant(const shot &s, const window_request &request,
+                    std::int64_t k, const variant_key &key) {
+  const auto exact = window_variant(*s.context, request, k, s.R);
+  if (key == exact)
+    return;
+  EXPECT_TRUE(key.bulk());
+  EXPECT_FALSE(exact.position);
+  EXPECT_GE(static_cast<std::int64_t>(s.R) - request.offset -
+                k * request.period,
+            end_clearance(s.context, request));
+}
+
 // The view is the shot's window k of its layer, rows and variant alike.
 void expect_view(const ingest_core &core, const shot &s,
                  const std::vector<window_request> &requests,
@@ -3376,7 +3453,7 @@ void expect_view(const ingest_core &core, const shot &s,
       view.first_row,
       s.context->row_offset(static_cast<std::size_t>(view.rounds.begin), s.R));
   EXPECT_EQ(view.source, &core);
-  EXPECT_TRUE(view.variant == window_variant(*s.context, request, view.k, s.R));
+  expect_variant(s, request, view.k, view.variant);
   for (auto r = view.rounds.begin; r < view.rounds.end; ++r) {
     const auto got = core.detectors(r);
     EXPECT_EQ(std::vector<std::uint8_t>(got.begin(), got.end()), s.round(r))
@@ -3629,6 +3706,41 @@ TEST(IngestCore, ADeclaredLengthHandsAWindowOverOnItsLastRound) {
   EXPECT_TRUE(fixed.done());
   EXPECT_GT(indices_after(any, s, R).size(), 1u);
 } // end - TEST(IngestCore, ADeclaredLengthHandsAWindowOverOnItsLastRound)
+
+// Before FINAL a window waits only for the rounds that can change it. One
+// record a round: on a memory model the round just taken may yet prove to
+// be the readout round, so W[k], which reads rounds k to k + 3, is handed
+// over a round after its last. A readout round narrower than a bulk round
+// is never taken for one, so there a window is handed over on its last
+// round; and where the suffix phases differ from the bulk, it waits for the
+// shot to pass them.
+TEST(IngestCore, AWindowWaitsOnlyForTheRoundsThatCanChangeIt) {
+  struct model {
+    dem_chunks_spec spec;
+    std::size_t held = 0;     // rounds a window waits past its last
+    std::size_t at_final = 0; // windows the FINAL record readies
+  };
+  constexpr std::size_t R = 20;
+  const std::vector<window_request> requests{sliding(1, 4)};
+  for (const auto &[spec, held, at_final] :
+       {model{arbitrary_memory_spec(5, true), 1, 2},
+        model{narrow_readout_spec(), 0, 1},
+        model{multi_terminal_memory_spec(5, 3), 3, 4}}) {
+    const auto context = std::make_shared<const experiment_template>(spec);
+    std::mt19937 rng(31);
+    const shot s(spec, R, rng);
+    ingest_core core(context, layers_of(requests));
+    SCOPED_TRACE(std::to_string(context->suffix_rounds()) + " suffix rounds");
+    // From the first window that reads no prefix round.
+    for (std::size_t rounds = 10; rounds < R; ++rounds)
+      EXPECT_EQ(indices_after(core, s, rounds),
+                std::vector<std::int64_t>{
+                    static_cast<std::int64_t>(rounds - 4 - held)})
+          << rounds << " rounds";
+    EXPECT_EQ(indices_after(core, s, R).size(), at_final);
+    EXPECT_TRUE(core.done());
+  } // end - for(model)
+} // end - TEST(IngestCore, AWindowWaitsOnlyForTheRoundsThatCanChangeIt)
 
 // Shots of a declared length stream as any other's, cut into records at
 // random, on every spec and layout: every view holds the rows the whole
@@ -6079,7 +6191,7 @@ void expect_window_rows(const shot &s, const window_request &request,
   EXPECT_EQ(rows.first_row,
             s.context->row_offset(static_cast<std::size_t>(placed.rounds.begin),
                                   s.R));
-  EXPECT_TRUE(rows.variant == window_variant(*s.context, request, k, s.R));
+  expect_variant(s, request, k, rows.variant);
   EXPECT_EQ(rows.detectors, want);
 }
 
