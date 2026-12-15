@@ -233,6 +233,9 @@ struct options {
   // --pattern_param values, PATH -> text: parameters of the parallel_window
   // pattern, applied after the layout options and --predecoder.
   std::map<std::string, std::string> pattern_params;
+  // Windowed rows: state num_rounds in the model, so every shot has the
+  // row's rounds. Unset, the model takes shots of any length.
+  bool fixed_length = false;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
   cudaq::qec::decode_result_type output =
@@ -344,6 +347,11 @@ void print_usage(const char *argv0) {
       << "                             by the pattern's schema; a.b names b\n"
       << "                             in section a (repeatable; overrides\n"
       << "                             the layout options and --predecoder)\n"
+      << "  --fixed_length             windowed rows: state num_rounds in\n"
+      << "                             the model, so every shot has the\n"
+      << "                             row's rounds and a window is decoded\n"
+      << "                             on its last round (default: shots of\n"
+      << "                             any length)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -452,6 +460,10 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
     }
     if (arg == "--tail_from_schedule") {
       opts.tail_from_schedule = true;
+      continue;
+    }
+    if (arg == "--fixed_length") {
+      opts.fixed_length = true;
       continue;
     }
     if (arg == "--dedicate_async_coordinator") {
@@ -1164,9 +1176,12 @@ observable_rows_of(const dem_matrices &m) {
 // round, by the realtime app examples' chunker. A rotated_memory_z round
 // measures every ancilla, d^2 - 1 of them, and the readout every data qubit;
 // round_widths cannot say so, since Stim's first round holds only Z
-// detectors and so reads only part of its round.
+// detectors and so reads only part of its round. The model keeps its
+// num_rounds only with @p fixed_length: without it a windowed graph takes
+// shots of any length.
 void add_window_chunks(dem_matrices &m, const benchmark_data &data,
-                       std::size_t distance, std::size_t rounds) {
+                       std::size_t distance, std::size_t rounds,
+                       bool fixed_length) {
   const std::size_t num_data = distance * distance;
   const std::size_t per_round = num_data - 1;
   const auto total =
@@ -1189,6 +1204,8 @@ void add_window_chunks(dem_matrices &m, const benchmark_data &data,
   m.window_chunks =
       dem_chunks_from_rounds(h_sparse, cudaq::qec::pcm_to_sparse_vec(m.O),
                              m.priors, d_sparse, rounds, per_round, num_data);
+  if (!fixed_length)
+    m.window_chunks->num_rounds.reset();
 } // end - add_window_chunks()
 
 // The model's measurement-to-detector map: one row per detector, naming the
@@ -2525,6 +2542,9 @@ int main(int argc, char **argv) {
     std::cout << "guard windows: commit=" << rounds_or_d(opts.commit_rounds)
               << "  buffer=" << rounds_or_d(opts.buffer_rounds)
               << "  max_in_flight=" << opts.max_in_flight << " (async)\n";
+  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_windowed))
+    std::cout << "windowed shot length: "
+              << (opts.fixed_length ? "fixed" : "any") << "\n";
   if (std::any_of(opts.executions.begin(), opts.executions.end(),
                   [](execution_kind e) {
                     return is_windowed(e) && !is_sliding(e) && !is_guard(e);
@@ -2663,7 +2683,8 @@ int main(int argc, char **argv) {
                         is_windowed)) {
           for (std::size_t i = 0; i < models.size(); ++i) {
             try {
-              add_window_chunks(models[i], data, distance, rounds);
+              add_window_chunks(models[i], data, distance, rounds,
+                                opts.fixed_length);
             } catch (const std::exception &e) {
               window_errors[i] = e.what();
             }

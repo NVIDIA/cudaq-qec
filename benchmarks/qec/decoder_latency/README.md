@@ -140,6 +140,7 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--commit_rounds N` (default: the distance)
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
+- `--fixed_length`: state `num_rounds` in the windows' model, so every shot has the row's `--rounds` and each window is decoded on the round that completes it. By default the model has no `num_rounds` and the graph takes shots of any length, holding a window until the rounds after it show the shot goes on. This applies to the sliding-window and guard-window rows too.
 - `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async rows use it, and not the sequential sliding-window ones: a synchronous row decodes one window at a time whatever its value, and sequential sliding-window rows always build one copy.
 - `--predecoder NAME`: a decoder that runs first on every parallel window and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none). Sliding-window and guard-window rows ignore it.
 - `--pattern_param PATH=VALUE` (repeatable): any parameter of the `parallel_window` pattern, typed as the pattern's schema declares it. A dotted path names a parameter inside a nested section, such as a predecoder's own parameters. It is applied last, so it overrides the layout options above and `--predecoder`; a parameter the schema does not have is refused before any row runs. Sliding-window and guard-window rows ignore it.
