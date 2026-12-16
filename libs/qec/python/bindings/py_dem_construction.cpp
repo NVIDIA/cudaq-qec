@@ -64,7 +64,7 @@ void bindDemConstruction(nb::module_ &mod) {
   // -------------------------------------------------------------------------
   nb::class_<css_noise_params>(
       mod, "CssNoise",
-      "Phenomenological noise parameters for CSS code-capacity DEM\n"
+      "Phenomenological noise parameters for CSS memory DEM\n"
       "construction. Scalar rates apply uniformly; per-element vectors\n"
       "override when non-empty (length must equal n_qubits or n_checks).")
       .def(nb::init<>())
@@ -88,15 +88,17 @@ void bindDemConstruction(nb::module_ &mod) {
   mod.def(
       "dem_from_css_matrices",
       [](const css_code_matrices &code, const css_noise_params &noise,
-         std::size_t num_rounds) {
-        return dem_from_css_matrices(code, noise, num_rounds);
+         std::size_t num_rounds, bool z_basis) {
+        return dem_from_css_matrices(code, noise, num_rounds, z_basis);
       },
       nb::arg("code"), nb::arg("noise"), nb::arg("num_rounds") = 1,
-      "Build a T-round code-capacity DEM from CSS generator matrices.\n\n"
+      nb::arg("z_basis") = true,
+      "Build a T-round memory DEM from CSS generator matrices.\n\n"
       "Args:\n"
       "    code:       CssCodes instance with hz/hx/lz/lx matrices.\n"
       "    noise:      CssNoise instance with error rates.\n"
       "    num_rounds: Number of syndrome measurement rounds (default 1).\n"
+      "    z_basis:    Z-basis memory if True (default), else X basis.\n"
       "Returns:\n"
       "    detector_error_model ready for any decoder.");
 
@@ -118,17 +120,19 @@ void bindDemConstruction(nb::module_ &mod) {
   mod.def(
       "dem_from_css_matrices",
       [](const code &qec_code, const css_noise_params &noise,
-         std::size_t num_rounds) {
-        return dem_from_css_matrices(qec_code, noise, num_rounds);
+         std::size_t num_rounds, bool z_basis) {
+        return dem_from_css_matrices(qec_code, noise, num_rounds, z_basis);
       },
       nb::arg("code"), nb::arg("noise"), nb::arg("num_rounds") = 1,
-      "Build a T-round code-capacity DEM directly from a code object.\n\n"
+      nb::arg("z_basis") = true,
+      "Build a T-round memory DEM directly from a code object.\n\n"
       "Equivalent to dem_from_css_matrices(css_matrices_from_code(code),\n"
-      "noise, num_rounds).\n\n"
+      "noise, num_rounds, z_basis).\n\n"
       "Args:\n"
       "    code:       A cudaq_qec.Code instance.\n"
       "    noise:      CssNoise instance.\n"
       "    num_rounds: Number of syndrome rounds (default 1).\n"
+      "    z_basis:    Z-basis memory if True (default), else X basis.\n"
       "Returns:\n"
       "    detector_error_model.");
 }

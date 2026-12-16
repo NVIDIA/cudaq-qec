@@ -64,7 +64,8 @@ struct css_noise_params {
   double py = 0.0; ///< Uniform Y data-qubit rate; overridden by py_per_qubit
   double pz = 0.0; ///< Uniform Z data-qubit rate; overridden by pz_per_qubit
   double pm = 0.0; ///< Uniform syndrome measurement error rate per check per
-                   ///< round; overridden by pm_per_check if set
+                   ///< round; overridden by pm_per_check if set. Always
+                   ///< the rate of a data readout fault per qubit.
 
   /// Per-qubit X rates. If non-empty, length must equal n_qubits.
   std::vector<double> px_per_qubit;

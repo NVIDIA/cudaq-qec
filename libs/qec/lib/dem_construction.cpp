@@ -3,12 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Constructs a T-round code-capacity detector_error_model from CSS generator
-// matrices and a depolarizing noise model. Each data-qubit fault maps to a
-// DEM column whose detector rows span two consecutive round bands (the round
-// of the fault and the next), except for faults in the final round which
-// span only that round's band. Observable rows are the same for every round
-// since the logical measurement is taken once at the end of the experiment.
+// Constructs the detector_error_model of a T-round memory experiment from
+// CSS generator matrices and a phenomenological noise model. The detector
+// rows and the observable rows follow the layout of dem_from_memory_circuit:
+// the faults before round 0 act as state prep faults, and a final band of
+// detectors comes from the data readout.
 
 #include "cudaq/qec/dem_construction.h"
 #include "dem_construction_utils.h"
@@ -22,7 +21,8 @@ using namespace cudaq::qec::detail;
 
 detector_error_model dem_from_css_matrices(const css_code_matrices &code,
                                            const css_noise_params &noise,
-                                           std::size_t num_rounds) {
+                                           std::size_t num_rounds,
+                                           bool z_basis) {
   if (num_rounds == 0)
     throw std::invalid_argument("num_rounds must be >= 1");
 
@@ -88,8 +88,12 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
     // pm_per_check must have length d (= nz + nx) when non-empty.
     check_rate_vector_size(noise.pm_per_check, d, "pm_per_check", "n_checks");
 
-    const std::size_t n_detectors = num_rounds * d;
-    const std::size_t n_observables = kz + kx;
+    // Detector rows follow the memory circuit: one band of basis checks for
+    // round 0, a full [Z][X] band for each later round, and one band of basis
+    // checks from the data readout.
+    const std::size_t n_fixed = z_basis ? nz : nx;
+    const std::size_t n_detectors = 2 * n_fixed + (num_rounds - 1) * d;
+    const std::size_t n_observables = z_basis ? kz : kx;
 
     const auto x_qubits = active_qubits(noise.px, noise.px_per_qubit, n);
     const auto z_qubits = active_qubits(noise.pz, noise.pz_per_qubit, n);
@@ -100,86 +104,110 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
 
     const std::size_t per_round =
         x_qubits.size() + z_qubits.size() + y_qubits.size() + m_checks.size();
-    const std::size_t n_errors = num_rounds * per_round;
+    // Upper bound: a fault that fires no detector and flips no observable
+    // gets no column.
+    const std::size_t max_errors =
+        num_rounds * per_round + (noise.pm > 0.0 ? n : 0);
 
-    // Always size the output tensors correctly so that consumers can derive
-    // syndrome_size and num_observables from shape even when all rates are
-    // zero.
     result.detector_error_matrix =
-        cudaqx::tensor<uint8_t>({n_detectors, n_errors});
+        cudaqx::tensor<uint8_t>({n_detectors, max_errors});
     result.observables_flips_matrix =
-        cudaqx::tensor<uint8_t>({n_observables, n_errors});
-    result.error_rates.reserve(n_errors);
+        cudaqx::tensor<uint8_t>({n_observables, max_errors});
+    result.error_rates.reserve(max_errors);
 
-    if (n_errors != 0) {
+    std::size_t col = 0;
+    bool touched = false;
 
-      std::size_t col = 0;
+    // Flip the detector of check k (Z checks first) in a band. Band 0 and
+    // band num_rounds hold only the checks of the memory basis.
+    auto flip_detector = [&](std::size_t band, std::size_t k) {
+      std::size_t row = n_fixed + (band - 1) * d + k;
+      if (band == 0 || band == num_rounds) {
+        if (z_basis != (k < nz))
+          return;
+        row = (band == 0 ? 0 : n_fixed + (num_rounds - 1) * d) +
+              (z_basis ? k : k - nz);
+      }
+      result.detector_error_matrix.at({row, col}) ^= 1;
+      touched = true;
+    };
+    auto flip_observables = [&](const auto &rows) {
+      for (auto row : rows) {
+        result.observables_flips_matrix.at({row, col}) ^= 1;
+        touched = true;
+      }
+    };
+    auto end_column = [&](double rate) {
+      if (!touched)
+        return;
+      result.error_rates.push_back(rate);
+      ++col;
+      touched = false;
+    };
+    // An X-type fault on qubit q, seen by the Z checks of a band.
+    auto x_part = [&](std::size_t band, std::size_t q) {
+      for (auto row : hz_csc[q])
+        flip_detector(band, row);
+      if (z_basis)
+        flip_observables(lz_csc[q]);
+    };
+    // A Z-type fault on qubit q, seen by the X checks of a band.
+    auto z_part = [&](std::size_t band, std::size_t q) {
+      for (auto row : hx_csc[q])
+        flip_detector(band, nz + row);
+      if (!z_basis)
+        flip_observables(lx_csc[q]);
+    };
 
-      for (std::size_t r = 0; r < num_rounds; ++r) {
-        const std::size_t r_off = r * d; // detector row base for round r
-        const std::size_t r1_off =
-            (r + 1) * d; // detector row base for round r+1
-        const bool has_next = (r + 1 < num_rounds);
+    for (std::size_t r = 0; r < num_rounds; ++r) {
+      // A data fault before the round-r measurement persists, so it fires
+      // only band r. The faults before round 0 act as state prep faults.
+      for (const std::size_t q : x_qubits) {
+        x_part(r, q);
+        end_column(qubit_rate(noise.px, noise.px_per_qubit, q));
+      }
+      for (const std::size_t q : z_qubits) {
+        z_part(r, q);
+        end_column(qubit_rate(noise.pz, noise.pz_per_qubit, q));
+      }
+      for (const std::size_t q : y_qubits) {
+        x_part(r, q);
+        z_part(r, q);
+        end_column(qubit_rate(noise.py, noise.py_per_qubit, q));
+      }
+      // A measurement fault on check k flips only the round-r outcome, so
+      // it fires bands r and r+1. No observable flips.
+      for (const std::size_t k : m_checks) {
+        flip_detector(r, k);
+        flip_detector(r + 1, k);
+        end_column(check_rate(noise.pm, noise.pm_per_check, k));
+      }
+    } // end - for(r)
 
-        // Data faults persist: a fault before the round-r measurement changes
-        // syndrome[r], syndrome[r+1], ... together, so only detector[r] =
-        // syndrome[r] XOR syndrome[r-1] fires. Writing band r+1 as well would
-        // give the fault the same detectors as a measurement error on the
-        // same checks while also flipping the observable.
+    // Data readout faults: a flip of the readout of qubit q, at rate pm,
+    // fires the readout band and flips the observables that contain q.
+    if (noise.pm > 0.0)
+      for (std::size_t q = 0; q < n; ++q) {
+        if (z_basis)
+          x_part(num_rounds, q);
+        else
+          z_part(num_rounds, q);
+        end_column(noise.pm);
+      }
 
-        // X faults: Z-type detectors at round r.
-        for (const std::size_t q : x_qubits) {
-          for (auto row : hz_csc[q])
-            result.detector_error_matrix.at({r_off + row, col}) ^= 1;
-          for (auto row : lz_csc[q])
-            result.observables_flips_matrix.at({row, col}) ^= 1;
-          result.error_rates.push_back(
-              qubit_rate(noise.px, noise.px_per_qubit, q));
-          ++col;
-        }
-
-        // Z faults: X-type detectors (offset nz) at round r.
-        for (const std::size_t q : z_qubits) {
-          for (auto row : hx_csc[q])
-            result.detector_error_matrix.at({r_off + nz + row, col}) ^= 1;
-          for (auto row : lx_csc[q])
-            result.observables_flips_matrix.at({kz + row, col}) ^= 1;
-          result.error_rates.push_back(
-              qubit_rate(noise.pz, noise.pz_per_qubit, q));
-          ++col;
-        }
-
-        // Y faults: Z-type and X-type detectors at round r.
-        for (const std::size_t q : y_qubits) {
-          for (auto row : hz_csc[q])
-            result.detector_error_matrix.at({r_off + row, col}) ^= 1;
-          for (auto row : hx_csc[q])
-            result.detector_error_matrix.at({r_off + nz + row, col}) ^= 1;
-          for (auto row : lz_csc[q])
-            result.observables_flips_matrix.at({row, col}) ^= 1;
-          for (auto row : lx_csc[q])
-            result.observables_flips_matrix.at({kz + row, col}) ^= 1;
-          result.error_rates.push_back(
-              qubit_rate(noise.py, noise.py_per_qubit, q));
-          ++col;
-        }
-
-        // Measurement error faults: one column per active check per round.
-        // A measurement error on check k flips syndrome[r][k] without any data
-        // error. detector[r][k] = syndrome[r][k] XOR syndrome[r-1][k] fires,
-        // and so does detector[r+1][k] = syndrome[r+1][k] XOR syndrome[r][k]
-        // (if the next round measures syndrome[r+1][k] correctly and sees
-        // syndrome[r][k] was wrong). No logical observable is flipped.
-        for (const std::size_t k : m_checks) {
-          result.detector_error_matrix.at({r_off + k, col}) ^= 1;
-          if (has_next)
-            result.detector_error_matrix.at({r1_off + k, col}) ^= 1;
-          result.error_rates.push_back(
-              check_rate(noise.pm, noise.pm_per_check, k));
-          ++col;
-        }
-      } // end - for(r)
-    } // end - if (n_errors != 0)
+    // Remove the unused columns.
+    if (col < max_errors) {
+      cudaqx::tensor<uint8_t> dets({n_detectors, col});
+      cudaqx::tensor<uint8_t> obs({n_observables, col});
+      for (std::size_t c = 0; c < col; ++c) {
+        for (std::size_t i = 0; i < n_detectors; ++i)
+          dets.at({i, c}) = result.detector_error_matrix.at({i, c});
+        for (std::size_t i = 0; i < n_observables; ++i)
+          obs.at({i, c}) = result.observables_flips_matrix.at({i, c});
+      }
+      result.detector_error_matrix = std::move(dets);
+      result.observables_flips_matrix = std::move(obs);
+    }
   } // end - if (n != 0)
 
   return result;
