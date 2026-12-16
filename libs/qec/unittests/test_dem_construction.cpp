@@ -396,9 +396,10 @@ TEST(DemConstruction, MultiRound_T2_Dimensions) {
   EXPECT_EQ(dem.num_error_mechanisms(), 6u); // 2 rounds × 3 qubits
 }
 
-// A fault in a bulk round (not the last) must span two consecutive
-// detector bands. Round 0, qubit 0: D0 and D2 both set; D1 and D3 clear.
-TEST(DemConstruction, MultiRound_BulkFault_SpansTwoRounds) {
+// A data fault in a bulk round (not the last) persists into later rounds, so
+// it fires only its own round's detectors. Round 0, qubit 0: D0 set; D1, D2
+// and D3 clear. (A measurement error is what spans two rounds.)
+TEST(DemConstruction, MultiRound_BulkFault_SpansOneRound) {
   css_code_matrices code = rep3_z_basis_matrices();
   css_noise_params noise;
   noise.px = 0.01;
@@ -408,7 +409,7 @@ TEST(DemConstruction, MultiRound_BulkFault_SpansTwoRounds) {
   // col 0 = round 0, q0
   EXPECT_EQ(dem.detector_error_matrix.at({0, 0}), 1u);    // D0: round 0, Z0Z1
   EXPECT_EQ(dem.detector_error_matrix.at({1, 0}), 0u);    // D1: round 0, Z1Z2
-  EXPECT_EQ(dem.detector_error_matrix.at({2, 0}), 1u);    // D2: round 1, Z0Z1
+  EXPECT_EQ(dem.detector_error_matrix.at({2, 0}), 0u);    // D2: round 1, Z0Z1
   EXPECT_EQ(dem.detector_error_matrix.at({3, 0}), 0u);    // D3: round 1, Z1Z2
   EXPECT_EQ(dem.observables_flips_matrix.at({0, 0}), 1u); // L0 flipped
 }
@@ -454,13 +455,18 @@ TEST(DemConstruction, MultiRound_ObservableFlipped_AllRounds) {
 
 // Cross-check against dem_from_stim_text() for d=3, T=2, px=0.01.
 // Detector numbering matches our layout: D0/D1 = round 0, D2/D3 = round 1.
+// The expected text is what Stim 1.16 emits (reordered to our column order)
+// for the equivalent phenomenological circuit: X_ERROR on q0..q2 before each
+// round, CX onto two ancillas, MR, DETECTOR(rec[-2+k], rec[-4+k]) after
+// round 0, final M q0 as L0. A data fault persists, so it fires only the
+// detectors of the round in which it occurs.
 //
-//   error(0.01) D0 D2 L0    ← round 0, q0: bulk span + observable
-//   error(0.01) D0 D1 D2 D3 ← round 0, q1: bulk span, both checks
-//   error(0.01) D1 D3       ← round 0, q2: bulk span
-//   error(0.01) D2 L0       ← round 1, q0: single band (last round)
-//   error(0.01) D2 D3       ← round 1, q1: single band
-//   error(0.01) D3          ← round 1, q2: single band
+//   error(0.01) D0 L0       <- round 0, q0
+//   error(0.01) D0 D1       <- round 0, q1
+//   error(0.01) D1          <- round 0, q2
+//   error(0.01) D2 L0       <- round 1, q0
+//   error(0.01) D2 D3       <- round 1, q1
+//   error(0.01) D3          <- round 1, q2
 TEST(DemConstruction, MultiRound_T2_MatchesStimText) {
   css_code_matrices code = rep3_z_basis_matrices();
   css_noise_params noise;
@@ -468,9 +474,9 @@ TEST(DemConstruction, MultiRound_T2_MatchesStimText) {
 
   auto from_matrices = dem_from_css_matrices(code, noise, 2);
 
-  const std::string stim_dem = "error(0.01) D0 D2 L0\n"
-                               "error(0.01) D0 D1 D2 D3\n"
-                               "error(0.01) D1 D3\n"
+  const std::string stim_dem = "error(0.01) D0 L0\n"
+                               "error(0.01) D0 D1\n"
+                               "error(0.01) D1\n"
                                "error(0.01) D2 L0\n"
                                "error(0.01) D2 D3\n"
                                "error(0.01) D3\n";
@@ -486,7 +492,7 @@ TEST(DemConstruction, MultiRound_T2_MatchesStimText) {
 }
 
 // T=3 rounds produces the right dimensions and a correctly placed
-// interior fault. Round 1 (bulk), q0: spans rounds 1 and 2 only.
+// interior fault. Round 1 (bulk), q0: fires only round 1's Z0Z1 detector.
 //
 // Detector rows: D0..D1 = round 0, D2..D3 = round 1, D4..D5 = round 2.
 // Column 3 = round 1, q0.
@@ -500,10 +506,10 @@ TEST(DemConstruction, MultiRound_T3_InteriorFaultSpan) {
   EXPECT_EQ(dem.num_detectors(), 6u);        // 3 rounds × 2 checks
   EXPECT_EQ(dem.num_error_mechanisms(), 9u); // 3 rounds × 3 qubits
 
-  // col 3 = round 1, q0: D2 (round 1 Z0Z1) and D4 (round 2 Z0Z1).
+  // col 3 = round 1, q0: D2 (round 1 Z0Z1) only.
   EXPECT_EQ(dem.detector_error_matrix.at({0, 3}), 0u);    // D0: unaffected
   EXPECT_EQ(dem.detector_error_matrix.at({2, 3}), 1u);    // D2: round 1
-  EXPECT_EQ(dem.detector_error_matrix.at({4, 3}), 1u);    // D4: round 2 span
+  EXPECT_EQ(dem.detector_error_matrix.at({4, 3}), 0u);    // D4: unaffected
   EXPECT_EQ(dem.observables_flips_matrix.at({0, 3}), 1u); // L0 flipped
 }
 
@@ -513,6 +519,86 @@ TEST(DemConstruction, MultiRound_ZeroRounds_Throws) {
   noise.px = 0.01;
 
   EXPECT_THROW(dem_from_css_matrices(code, noise, 0), std::invalid_argument);
+}
+
+// d=3, T=3 with both data (px=0.01) and measurement (pm=0.02) faults.
+// Expected columns come from Stim 1.16 on the same phenomenological circuit
+// as MultiRound_T2_MatchesStimText, with X_ERROR(0.02) on the ancillas before
+// each MR. Stim merges the two final-round mechanisms that both fire only D5
+// (q2 data fault and Z1Z2 measurement error); here they stay separate
+// columns, which describes the same distribution.
+// Column layout per round: X on q0, q1, q2, then meas Z0Z1, Z1Z2.
+TEST(DemConstruction, MultiRound_T3_DataAndMeasurementFaults_MatchStim) {
+  css_code_matrices code = rep3_z_basis_matrices();
+  css_noise_params noise;
+  noise.px = 0.01;
+  noise.pm = 0.02;
+
+  auto dem = dem_from_css_matrices(code, noise, 3);
+
+  const std::string stim_dem = "error(0.01) D0 L0\n"
+                               "error(0.01) D0 D1\n"
+                               "error(0.01) D1\n"
+                               "error(0.02) D0 D2\n"
+                               "error(0.02) D1 D3\n"
+                               "error(0.01) D2 L0\n"
+                               "error(0.01) D2 D3\n"
+                               "error(0.01) D3\n"
+                               "error(0.02) D2 D4\n"
+                               "error(0.02) D3 D5\n"
+                               "error(0.01) D4 L0\n"
+                               "error(0.01) D4 D5\n"
+                               "error(0.01) D5\n"
+                               "error(0.02) D4\n"
+                               "error(0.02) D5\n";
+  auto from_stim = dem_from_stim_text(stim_dem);
+
+  EXPECT_TRUE(tensors_equal(dem.detector_error_matrix,
+                            from_stim.detector_error_matrix));
+  EXPECT_TRUE(tensors_equal(dem.observables_flips_matrix,
+                            from_stim.observables_flips_matrix));
+  ASSERT_EQ(dem.error_rates.size(), from_stim.error_rates.size());
+  for (std::size_t i = 0; i < dem.error_rates.size(); ++i)
+    EXPECT_DOUBLE_EQ(dem.error_rates[i], from_stim.error_rates[i]);
+}
+
+// Before the final round, a single data fault and a single measurement fault
+// must never produce the same detectors with different observable flips;
+// otherwise the model has fault distance 1 in time and no decoder can tell
+// them apart. Faults that fire only final-round detectors are skipped: there
+// the ambiguity is physical (no later round, and this model has no final
+// data-qubit detectors), and Stim gives the same columns.
+TEST(DemConstruction, MultiRound_NoDetectorAliasWithDifferentObservable) {
+  css_code_matrices code = rep3_z_basis_matrices();
+  css_noise_params noise;
+  noise.px = 0.01;
+  noise.pm = 0.02;
+
+  for (std::size_t T : {2u, 3u, 5u}) {
+    auto dem = dem_from_css_matrices(code, noise, T);
+    const auto nd = dem.num_detectors();
+    const auto no = dem.observables_flips_matrix.shape()[0];
+    const auto ne = dem.num_error_mechanisms();
+    const std::size_t d_per_round = nd / T;
+    for (std::size_t a = 0; a < ne; ++a)
+      for (std::size_t b = a + 1; b < ne; ++b) {
+        bool same_det = true;
+        for (std::size_t r = 0; r < nd && same_det; ++r)
+          same_det = dem.detector_error_matrix.at({r, a}) ==
+                     dem.detector_error_matrix.at({r, b});
+        if (!same_det)
+          continue;
+        bool before_last = false;
+        for (std::size_t r = 0; r + d_per_round < nd && !before_last; ++r)
+          before_last = dem.detector_error_matrix.at({r, a}) != 0;
+        if (!before_last)
+          continue;
+        for (std::size_t o = 0; o < no; ++o)
+          EXPECT_EQ(dem.observables_flips_matrix.at({o, a}),
+                    dem.observables_flips_matrix.at({o, b}))
+              << "T=" << T << " columns " << a << " and " << b;
+      }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -580,14 +666,17 @@ TEST(DemConstruction, MeasurementErrors_T2_BulkAndLastRound) {
 
 // Combined px + pm: data errors and measurement errors in the same DEM.
 // T=2, rep3: 3 data cols + 2 meas cols per round = 10 total columns.
-// Cross-check against manually derived Stim DEM.
+// Cross-check against the DEM Stim 1.16 emits for the equivalent circuit
+// (see MultiRound_T2_MatchesStimText), reordered to our column order. Stim
+// merges the two final-round mechanisms that fire only D3; they stay separate
+// columns here, which describes the same distribution.
 //
 // Column order per round: [X_q0, X_q1, X_q2, meas_check0, meas_check1]
 //
 // Stim DEM (T=2, px=0.01, pm=0.005):
-//   error(0.01)  D0 D2 L0   ← X q0 round 0
-//   error(0.01)  D0 D1 D2 D3 ← X q1 round 0
-//   error(0.01)  D1 D3       ← X q2 round 0
+//   error(0.01)  D0 L0       ← X q0 round 0
+//   error(0.01)  D0 D1       ← X q1 round 0
+//   error(0.01)  D1          ← X q2 round 0
 //   error(0.005) D0 D2       ← meas Z0Z1 round 0
 //   error(0.005) D1 D3       ← meas Z1Z2 round 0
 //   error(0.01)  D2 L0       ← X q0 round 1
@@ -603,9 +692,9 @@ TEST(DemConstruction, MeasurementErrors_PxPm_T2_MatchesStimText) {
 
   auto from_matrices = dem_from_css_matrices(code, noise, 2);
 
-  const std::string stim_dem = "error(0.01)  D0 D2 L0\n"
-                               "error(0.01)  D0 D1 D2 D3\n"
-                               "error(0.01)  D1 D3\n"
+  const std::string stim_dem = "error(0.01)  D0 L0\n"
+                               "error(0.01)  D0 D1\n"
+                               "error(0.01)  D1\n"
                                "error(0.005) D0 D2\n"
                                "error(0.005) D1 D3\n"
                                "error(0.01)  D2 L0\n"
@@ -642,9 +731,9 @@ TEST(DemConstruction, MalformedHz_RowsWithZeroCols_Throws) {
   EXPECT_THROW(dem_from_css_matrices(code, noise), std::invalid_argument);
 }
 
-// Two rounds with both Z and Y faults write the X-check offset, the next-round
-// band, and both observable bands.
-TEST(DemConstruction, TwoRoundZyWritesBothBands) {
+// Two rounds with both Z and Y faults write the X-check offset and both
+// observable bands, in their own round's detector band only.
+TEST(DemConstruction, TwoRoundZyWritesOwnRoundBand) {
   css_code_matrices code;
   code.hz = sparse_binary_matrix::from_nested_csc(1, 2, {{0}, {0}});
   code.hx = sparse_binary_matrix::from_nested_csc(1, 2, {{0}, {0}});
@@ -657,14 +746,14 @@ TEST(DemConstruction, TwoRoundZyWritesBothBands) {
   ASSERT_EQ(dem.num_detectors(), 4u);
   ASSERT_EQ(dem.num_error_mechanisms(), 8u);
   ASSERT_EQ(dem.num_observables(), 2u);
-  // Round-0 Z on qubit 0 writes X-check rows in both round bands.
+  // Round-0 Z on qubit 0 writes the X-check row of round 0 only.
   EXPECT_EQ(dem.detector_error_matrix.at({1, 0}), 1u);
-  EXPECT_EQ(dem.detector_error_matrix.at({3, 0}), 1u);
-  // Round-0 Y on qubit 0 writes Z and X checks in both bands and lz.
+  EXPECT_EQ(dem.detector_error_matrix.at({3, 0}), 0u);
+  // Round-0 Y on qubit 0 writes Z and X checks of round 0 only, and lz.
   EXPECT_EQ(dem.detector_error_matrix.at({0, 2}), 1u);
   EXPECT_EQ(dem.detector_error_matrix.at({1, 2}), 1u);
-  EXPECT_EQ(dem.detector_error_matrix.at({2, 2}), 1u);
-  EXPECT_EQ(dem.detector_error_matrix.at({3, 2}), 1u);
+  EXPECT_EQ(dem.detector_error_matrix.at({2, 2}), 0u);
+  EXPECT_EQ(dem.detector_error_matrix.at({3, 2}), 0u);
   EXPECT_EQ(dem.observables_flips_matrix.at({0, 2}), 1u);
   // Round-0 Y on qubit 1 writes lx (observable 1).
   EXPECT_EQ(dem.observables_flips_matrix.at({1, 3}), 1u);

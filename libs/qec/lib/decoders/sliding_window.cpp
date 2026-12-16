@@ -7,8 +7,10 @@
 #include "cudaq/qec/decoder_config_schema.h"
 #include "cudaq/qec/logger.h"
 #include "cudaq/qec/pcm_utils.h"
+#include <algorithm>
 #include <cassert>
 #include <fmt/core.h>
+#include <string>
 #include <vector>
 
 namespace cudaq::qec {
@@ -194,6 +196,19 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
   // boundary-aware round layout is handled by get_pcm_for_rounds.
   // this->H is canonical CSC (ctor init list), so skip the per-call
   // canonicalize in get_pcm_for_rounds.
+  //
+  // An inner decoder that asks (see decoder_takes_window_columns) is also told
+  // which of its columns the window cut and which observables each flips.
+  const bool describe_windows =
+      decoder_takes_window_columns(inner_decoder_name);
+  std::vector<std::vector<sparse_binary_matrix::index_type>> full_columns;
+  std::vector<std::vector<sparse_binary_matrix::index_type>> observable_columns;
+  if (describe_windows) {
+    full_columns = this->H.to_nested_csc();
+    if (get_inputs().has_observable_model())
+      observable_columns =
+          get_inputs().observable_flips_matrix().to_nested_csc();
+  }
   for (std::size_t w = 0; w < num_windows; ++w) {
     std::size_t start_round = w * step_size;
     std::size_t end_round = start_round + window_size - 1;
@@ -201,6 +216,16 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
         this->H, num_syndromes_per_round, start_round, end_round,
         straddle_start_round, straddle_end_round, /*pcm_is_canonical=*/true,
         num_boundary_syndromes);
+    // An empty window leaves get_pcm_for_rounds with sentinel column indices
+    // (first_column = UINT32_MAX, last_column = 0); reject it before using
+    // them for iterator arithmetic below.
+    if (H_round.shape()[1] == 0 || first_column > last_column ||
+        last_column >= error_rate_vec.size()) {
+      throw std::invalid_argument(
+          fmt::format("sliding_window constructor: rounds {}-{} contain no "
+                      "valid error columns",
+                      start_round, end_round));
+    }
     first_columns.push_back(first_column);
 
     // Slice model rates to the same error-column basis as the window H.
@@ -221,6 +246,29 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
 
     auto inner_O = sparse_binary_matrix::from_csr(
         0, H_round.shape()[1], std::vector<std::uint32_t>{0}, {});
+    auto window_params = inner_decoder_params;
+    if (describe_windows) {
+      // A column with a detector outside the window's rows crosses the
+      // window's edge. It still carries the observables of the whole
+      // mechanism, which is why the decoder needs to know it was cut. The
+      // full columns are sorted, so their ends say whether one is outside.
+      const std::size_t first_row = layout.round_start(start_round);
+      const std::size_t end_row = layout.round_start(end_round + 1);
+      std::vector<std::size_t> truncated_columns;
+      for (std::size_t col = first_column; col <= last_column; ++col) {
+        const auto &rows = full_columns[col];
+        if (!rows.empty() &&
+            (rows.front() < first_row || rows.back() >= end_row))
+          truncated_columns.push_back(col - first_column);
+      }
+      window_params.insert("truncated_columns", truncated_columns);
+      if (!observable_columns.empty())
+        inner_O = sparse_binary_matrix::from_nested_csc(
+            get_inputs().observable_flips_matrix().num_rows(),
+            H_round.shape()[1],
+            {observable_columns.begin() + first_column,
+             observable_columns.begin() + last_column + 1});
+    } // end - if(describe_windows)
     std::optional<std::vector<std::size_t>> inner_error_ids;
     if (const auto &ids = get_inputs().error_ids())
       inner_error_ids = std::vector<std::size_t>(
@@ -234,7 +282,7 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
                               std::move(inner_error_ids));
     auto inner_decoder =
         decoder::get(inner_decoder_name, std::move(inner_inputs),
-                     decode_result_type::errors, inner_decoder_params);
+                     decode_result_type::errors, window_params);
     inner_decoders.push_back(std::move(inner_decoder));
   }
 }
@@ -391,8 +439,8 @@ bool sliding_window::decode_window(cancellation_token tok) {
       // Apply the accumulated syndrome mods from the previously committed
       // windows.
       for (std::size_t r = 0; r < num_window_syndromes; ++r)
-        syn[r] = static_cast<float_t>(static_cast<std::uint8_t>(syn[r]) ^
-                                      syndrome_mods[s][syndrome_start + r]);
+        if (syndrome_mods[s][syndrome_start + r])
+          syn[r] = 1 - syn[r];
     }
   }
   auto t4 = std::chrono::high_resolution_clock::now();

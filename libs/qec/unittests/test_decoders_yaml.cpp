@@ -3173,6 +3173,30 @@ TEST(WindowRequestYAML, ParsesThePlansLayerA) {
             window_a());
 }
 
+// soundness_class is exact unless set, is written only when it is not, and
+// takes exact or unchecked_seams.
+TEST(WindowRequestYAML, ReadsTheSoundnessClass) {
+  using namespace cudaq::qec;
+  auto unchecked = window_a();
+  unchecked.soundness = soundness_class::unchecked_seams;
+  EXPECT_EQ(window_request_from_yaml_str(window_a_yaml()).soundness,
+            soundness_class::exact);
+  EXPECT_EQ(window_request_from_yaml_str(window_a_yaml() +
+                                         "soundness_class: unchecked_seams\n"),
+            unchecked);
+  EXPECT_EQ(window_request_from_yaml_str(window_a_yaml() +
+                                         "soundness_class: exact\n"),
+            window_a());
+  EXPECT_EQ(window_request_to_yaml_str(window_a()).find("soundness_class"),
+            std::string::npos);
+  EXPECT_NE(window_request_to_yaml_str(unchecked).find(
+                "soundness_class: unchecked_seams"),
+            std::string::npos);
+  EXPECT_THROW(window_request_from_yaml_str(window_a_yaml() +
+                                            "soundness_class: strict\n"),
+               std::invalid_argument);
+} // end - TEST(WindowRequestYAML, ReadsTheSoundnessClass)
+
 // Every range may be written [b, e] or {rounds: [b, e]}, and both build the
 // same window.
 TEST(WindowRequestYAML, MapFormRangesEqualListForm) {
@@ -3214,6 +3238,7 @@ TEST(WindowRequestYAML, RoundTrips) {
   full.sends.push_back({"wide", send_mode::delta, {{-3, 6}}});
   full.columns.merge_identical = true;
   full.columns.conflicting_parallel = parallel_resolution::most_likely;
+  full.soundness = soundness_class::unchecked_seams;
   closed.offset = -9;
   closed.input = {port_disposition::closed, std::nullopt};
   closed.output = {port_disposition::closed, round_range{6, 8}};
@@ -3285,8 +3310,6 @@ TEST(WindowRequestYAML, RejectsReservedShapes) {
           "spatial ports are not supported yet");
   rejects("period: 12", "period: 12\nresponsibility: [0]",
           "'responsibility' is reserved");
-  rejects("period: 12", "period: 12\nsoundness_class: strict",
-          "'soundness_class' is reserved");
   rejects("commit: [0, 3]", "commit: [0, 3, 5]",
           "a round range is [begin, end]");
   rejects("period: 12", "period: 12\nperiodd: 5", "unknown key 'periodd'");
@@ -7002,6 +7025,46 @@ TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering) {
         EXPECT_EQ(stream_rep5_shot(*by_hand, rounds, qubit, from), want);
       }
 } // end - TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering)
+
+// The docs' hand-written sliding windows, sequential and guard, decode every
+// single data-qubit flip, at the start, middle and end of shots of every
+// length up to 40 rounds, as the parallel window does: synchronously with one
+// copy of the window, and asynchronously with four.
+TEST(DocsExamples, SlidingWindowYamlsCorrectEveryFlip) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  for (const auto *name :
+       {"task_graph_sliding_window.yaml", "task_graph_guard_window.yaml"}) {
+    SCOPED_TRACE(name);
+    const auto config =
+        cfg::multi_decoder_config::from_yaml_str(docs_yaml(name));
+    ASSERT_EQ(config.syndrome_mapping.size(), 2u);
+    EXPECT_EQ(config.syndrome_mapping.at(1).type, "final");
+    for (const bool async : {false, true}) {
+      SCOPED_TRACE(async ? "asynchronous, four copies" : "synchronous");
+      auto decoder = config.decoders.at(0);
+      ASSERT_TRUE(decoder.task_graph.has_value());
+      decoder.task_graph->options.async_streaming = async;
+      for (auto &node : decoder.task_graph->nodes)
+        if (node.id == "W")
+          node.max_in_flight = async ? 4 : 1;
+      auto graph = build_task_graph(decoder);
+      ASSERT_TRUE(graph->supports_streaming())
+          << graph->streaming_incompatibility_reason();
+      for (std::size_t rounds = 3; rounds <= 40; ++rounds)
+        for (const std::size_t from : {std::size_t{0}, rounds / 2, rounds - 1})
+          for (std::size_t qubit = 0; qubit < 5; ++qubit) {
+            SCOPED_TRACE("rounds " + std::to_string(rounds) + ", qubit " +
+                         std::to_string(qubit) + " from " +
+                         std::to_string(from));
+            const std::pair<std::vector<std::uint8_t>,
+                            std::vector<std::uint8_t>>
+                want{{qubit == 0}, {0}};
+            EXPECT_EQ(stream_rep5_shot(*graph, rounds, qubit, from), want);
+          }
+    } // end - for(async)
+  } // end - for(name)
+} // end - TEST(DocsExamples, SlidingWindowYamlsCorrectEveryFlip)
 
 // The docs' predecoder graph streams, and its corrections add the
 // predecoder's and the global decoder's: a data-qubit flip in a shot's last

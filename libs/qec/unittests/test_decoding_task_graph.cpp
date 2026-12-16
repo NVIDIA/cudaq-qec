@@ -11715,6 +11715,35 @@ TEST(DecodingTaskGraph, AsyncStreamingMatchesSynchronousGraphKinds) {
               {.async_streaming = true, .async_queue_capacity = 2}));
 } // end - AsyncStreamingMatchesSynchronousGraphKinds
 
+// An asynchronous graph's coordinator keeps the pool, its workers parked,
+// between sessions. run_async() runs on the pool itself, so it takes the
+// pool back first, and the next session takes it again.
+TEST(DecodingTaskGraph, AsyncGraphHandsThePoolToRunAsyncBetweenShots) {
+  auto left = decoding_task_graph::from_spec(rep5_spec(5), "single_error_lut");
+  auto right = decoding_task_graph::from_spec(rep5_spec(5), "single_error_lut");
+  auto graph = decoding_task_graph::combine(
+      std::move(left), std::move(right),
+      {.async_streaming = true, .async_queue_capacity = 2});
+  measurement_results shot;
+  shot.bits.assign(graph->get_num_msyn_per_decode(), 0);
+  for (std::size_t i = 0; i < shot.bits.size(); ++i)
+    shot.bits[i] = static_cast<uint8_t>(i % 2);
+  const auto expected = graph->run(shot);
+
+  for (int pass = 0; pass < 20; ++pass) {
+    EXPECT_NO_THROW((void)graph->enqueue_syndrome(
+        shot.bits.data(), shot.bits.size(), round_type::FINAL));
+    const std::vector<uint8_t> streamed(graph->get_obs_corrections(),
+                                        graph->get_obs_corrections() +
+                                            graph->get_num_observables());
+    graph->reset_decoder();
+    const auto one_shot = graph->run_async(shot).get();
+
+    EXPECT_EQ(streamed, expected.bits) << "pass " << pass;
+    EXPECT_EQ(one_shot.bits, expected.bits) << "pass " << pass;
+  }
+} // end - AsyncGraphHandsThePoolToRunAsyncBetweenShots
+
 TEST(DecodingTaskGraph, StreamingExecutesIndependentBranchesConcurrently) {
   if (std::thread::hardware_concurrency() < 2)
     GTEST_SKIP() << "parallel graph execution needs at least two CPU threads";
@@ -13954,6 +13983,8 @@ public:
     }
   }
   void pool_exit() { pool_in_flight_.fetch_sub(1); }
+  /// Delaying nodes inside their callback now.
+  std::size_t pool_in_flight() const { return pool_in_flight_.load(); }
   std::size_t pool_high_water() const { return pool_high_water_.load(); }
   std::vector<std::pair<uint8_t, uint8_t>> pairs() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -14860,6 +14891,62 @@ TEST(DecodingTaskGraph, SkippedRecordDoesNotHandNodeOnEarly) {
   for (std::size_t i = 0; i < seen.size(); ++i)
     EXPECT_EQ(seen[i], i) << "X ran records out of order";
 }
+
+// measurements -> A -> T -> J.a and A -> H -> S -> J.b, J a pool of two. S
+// skips record 0, so J keeps that record's copy, with one input, until the
+// record completes, and the worker that completes it resets the copy while
+// holding no event. When that reset throws, the worker must not take
+// another's place among the running ones: the session's failure surfaces
+// only once T, inside record 1, has returned. H holds record 0 open until T
+// is there.
+TEST(DecodingTaskGraph, AFailureOutsideAnEventWaitsForRunningCallbacks) {
+  if (std::thread::hardware_concurrency() < 3)
+    GTEST_SKIP() << "pipelining needs at least three CPU threads";
+  ASSERT_TRUE(pipeline_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  // T sleeps on the record carrying 1, long enough to outlast the failure.
+  nodes.push_back(pipeline_node("T", "pass", /*hold_ms=*/300, /*hold_bit=*/1));
+  nodes.push_back(pipeline_node("H", "pass"));
+  nodes.push_back(pipeline_node("S", "skip"));
+  nodes.push_back(pipeline_node("J", "join", 0, -1, /*max_in_flight=*/2));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"A", "output", "H", "input"},
+       {"H", "output", "S", "input"},
+       {"T", "output", "J", "a"},
+       {"S", "output", "J", "b"},
+       {"J", "output", "output", "input"}},
+      {.async_streaming = true,
+       .async_queue_capacity = 8,
+       .async_num_workers = 3});
+  const std::vector<uint8_t> records = {0, 1};
+  probe->block_on("H", 0);
+  graph->enqueue_syndrome(&records[0], 1);
+  graph->enqueue_syndrome(&records[1], 1);
+  const bool held = probe->wait_until_blocking();
+  for (int i = 0; i < 2000 && probe->pool_in_flight() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const bool sleeping = probe->pool_in_flight() == 1;
+  probe->fail_reset("J");
+  probe->release();
+  const auto result = graph->streaming_result();
+  const auto in_callback = probe->pool_in_flight();
+  probe->fail_reset("");
+  graph->reset_decoder();
+
+  EXPECT_TRUE(held) << "H never took record 0";
+  EXPECT_TRUE(sleeping) << "T never took record 1";
+  EXPECT_EQ(result.status, task_graph_streaming_status::failed);
+  EXPECT_NE(result.error.find("probe node J failed to reset"),
+            std::string::npos)
+      << result.error;
+  EXPECT_EQ(in_callback, 0u) << "the session ended under a running callback";
+} // end - AFailureOutsideAnEventWaitsForRunningCallbacks
 
 TEST(DecodingTaskGraph, ConcurrentRecordsBufferEdgeValuesPerRecord) {
   if (std::thread::hardware_concurrency() < 3)
@@ -16899,6 +16986,11 @@ static void expect_feedback_with_detached_work(bool multi_node) {
       graph->enqueue_syndrome(&records[i], 1, round_type::BULK);
       wait_for_scheduler_records(*probe, "A", i + 1);
     }
+    // The cycle's laps trail ingest. Let them catch up, or the coalesced
+    // record's first lap is fed from outside it and its laps no longer hold
+    // its ingest.
+    if (multi_node)
+      wait_for_scheduler_records(*probe, "M", singles + 1);
     for (std::size_t i = singles + 1; i + 1 < rounds; ++i)
       graph->enqueue_syndrome(&records[i], 1, round_type::BULK);
     first_fire.release();
@@ -20792,5 +20884,198 @@ TEST(PatternKind, RegistrationReplacesTheOtherForm) {
   EXPECT_EQ(find_node_pattern(name), nullptr);
   EXPECT_EQ(find_task_graph_node_kind(name), nullptr);
 } // end - TEST(PatternKind, RegistrationReplacesTheOtherForm)
+
+// ---------------------------------------------------------------------------
+// What a guarded or arbitrary-length sliding window tells a decoder that asks
+//
+// These windows commit fault columns themselves, so they request an error
+// frame and withhold the observables. A decoder that asks (see
+// decoder_takes_window_columns) is given them, and an arbitrary-length
+// window also names the columns it cut.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What a sliding window's decoder was made with.
+struct sliding_window_description {
+  bool has_observable_model = false;
+  std::size_t num_columns = 0;
+  std::size_t num_observables = 0;
+  decode_result_type output = decode_result_type::errors;
+  bool has_truncated_columns = false;
+  std::vector<std::size_t> truncated_columns;
+  /// Detectors of each column.
+  std::vector<std::size_t> column_weights;
+};
+
+// One description per decoder made, in order; cleared by each test.
+std::vector<sliding_window_description> sliding_window_descriptions;
+
+void record_sliding_window_description(
+    const decoder_init &inputs, decoder_output_request output,
+    const cudaqx::heterogeneous_map &params) {
+  sliding_window_description d;
+  d.has_observable_model = inputs.has_observable_model();
+  d.num_columns = inputs.num_error_mechanisms();
+  d.num_observables = inputs.num_observables();
+  d.output = output.primary;
+  d.has_truncated_columns = params.contains("truncated_columns");
+  if (d.has_truncated_columns)
+    d.truncated_columns =
+        params.get<std::vector<std::size_t>>("truncated_columns");
+  for (const auto &column : inputs.detector_error_matrix().to_nested_csc())
+    d.column_weights.push_back(column.size());
+  sliding_window_descriptions.push_back(std::move(d));
+} // end - record_sliding_window_description()
+
+// Records what it is made with, and asks about its window in its schema.
+class sliding_asking_probe final : public decoder {
+public:
+  sliding_asking_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_asking_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_asking_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_asking_probe)
+
+struct sliding_asking_probe_schema_registrar {
+  sliding_asking_probe_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"sliding_asking_probe", {{"truncated_columns", k::f64_vec}}});
+  }
+};
+sliding_asking_probe_schema_registrar register_sliding_asking_probe_schema;
+
+// Records what it is made with, and has no schema, so asks nothing.
+class sliding_silent_probe final : public decoder {
+public:
+  sliding_silent_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_silent_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_silent_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_silent_probe)
+
+// A guarded sliding window over the rep-5 memory, decoding with @p decoder.
+// The rep-5 phases give one H for both seams, so every fault of a round also
+// flips its checks in the next: every column crosses a round.
+std::unique_ptr<decoding_task_graph>
+guarded_probe_graph(const std::string &decoder, bool arbitrary_length) {
+  std::vector<task_graph_node_config> nodes;
+  task_graph_node_config node;
+  node.id = "w";
+  node.kind = "sliding_window";
+  node.dem = rep5_spec(5);
+  node.decoder_type = decoder;
+  node.node_params.insert("window_size", std::size_t{5});
+  node.node_params.insert("step_size", std::size_t{3});
+  node.node_params.insert("start_guard", std::size_t{1});
+  node.node_params.insert("end_guard", std::size_t{1});
+  if (arbitrary_length)
+    node.node_params.insert("arbitrary_length", true);
+  nodes.push_back(std::move(node));
+  return decoding_task_graph::from_topology(std::move(nodes));
+}
+
+} // namespace
+
+// A guarded window's model is a whole shot, so nothing is cut: an asking
+// decoder is given the observables and still returns an error frame.
+TEST(DecodingTaskGraph, GuardedWindowGivesAnAskingDecoderItsObservables) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", false);
+  ASSERT_EQ(sliding_window_descriptions.size(), 1u);
+  const auto &d = sliding_window_descriptions.front();
+  EXPECT_TRUE(d.has_observable_model);
+  EXPECT_EQ(d.num_observables, graph->get_num_observables());
+  EXPECT_EQ(d.output, decode_result_type::errors);
+  EXPECT_FALSE(d.has_truncated_columns);
+}
+
+// An arbitrary-length window prepares one decoder per window layout, beside
+// the whole closed window's decoder that every sliding window node has. Each
+// gets the observables. A layout that ends before the shot does names its
+// last round's faults as cut; one that holds the readout round cuts nothing.
+TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAskingDecoder) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", true);
+  ASSERT_FALSE(sliding_window_descriptions.empty());
+  std::size_t closed_window = 0;
+  std::size_t cutting = 0;
+  std::size_t whole = 0;
+  for (const auto &d : sliding_window_descriptions) {
+    EXPECT_TRUE(d.has_observable_model);
+    EXPECT_EQ(d.num_observables, graph->get_num_observables());
+    EXPECT_EQ(d.output, decode_result_type::errors);
+    if (!d.has_truncated_columns) {
+      ++closed_window;
+      continue;
+    }
+    if (d.truncated_columns.empty()) {
+      ++whole;
+      continue;
+    }
+    ++cutting;
+    // The last nine columns, each with half the detectors the same fault
+    // has a round earlier, where it is whole.
+    ASSERT_EQ(d.truncated_columns.size(), 9u);
+    for (std::size_t i = 0; i < 9; ++i) {
+      const auto column = d.num_columns - 9 + i;
+      EXPECT_EQ(d.truncated_columns[i], column);
+      EXPECT_EQ(2 * d.column_weights[column], d.column_weights[column - 9]);
+    }
+  } // end - for(d)
+  EXPECT_EQ(closed_window, 1u);
+  EXPECT_GT(cutting, 0u);
+  EXPECT_GT(whole, 0u);
+} // end - TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAsking...)
+
+// A decoder that does not ask is made as before by both kinds of window: no
+// observable model and no parameter it might reject.
+TEST(DecodingTaskGraph, GuardedWindowsLeaveOtherDecodersAsTheyWere) {
+  for (const bool arbitrary_length : {false, true}) {
+    sliding_window_descriptions.clear();
+    auto graph = guarded_probe_graph("sliding_silent_probe", arbitrary_length);
+    ASSERT_FALSE(sliding_window_descriptions.empty());
+    for (const auto &d : sliding_window_descriptions) {
+      EXPECT_FALSE(d.has_observable_model);
+      EXPECT_FALSE(d.has_truncated_columns);
+      EXPECT_EQ(d.output, decode_result_type::errors);
+    }
+  }
+}
 
 } // namespace cudaq::qec
