@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1350,6 +1351,47 @@ TEST(PyMatchingDecoder, CorrelatedSplitIgnoresVirtualColumns) {
             (float_vec{0.0, 0.0, 0.0, 1.0, 0.0, 0.0}));
 }
 
+// Nor does a virtual column dilute what a matched edge implies for the edges
+// it shares a mechanism with.
+//
+//   c0  D0-D1        p = 0.01
+//   c1  D2-boundary  p = 0.01
+//   c2  D0 D1 D2     p = 0.1    splits onto c0 and c1
+//   c3  D0-D1        p = 0.4    virtual
+//   c4  D2-D3        p = 0.15
+//   c5  D3-boundary  p = 0.25
+//
+// The first pass must match D0-D1, and takes c4 (weight 1.73) over D2's
+// boundary edge (2.11) and c5 (1.10). D0-D1 then implies D2-boundary with
+// c2's 0.1 over the edge's fault probability 0.108, capped at 0.5 (weight 0),
+// so the second pass takes c1 and c5. Had c3 counted, 0.1 over 0.42 (weight
+// 1.17) would leave c4 cheaper.
+TEST(PyMatchingDecoder, CorrelatedImpliedWeightsIgnoreVirtualColumns) {
+  using cudaq::qec::decode_result_type;
+
+  // clang-format off
+  const std::vector<uint8_t> H_vec = {1, 0, 1, 1, 0, 0,
+                                      1, 0, 1, 1, 0, 0,
+                                      0, 1, 1, 0, 1, 0,
+                                      0, 0, 0, 0, 1, 1};
+  // clang-format on
+  const std::vector<uint8_t> O_vec = {0, 0, 0, 0, 0, 0};
+  const auto inputs =
+      make_inputs(4, 1, H_vec, O_vec, {0.01, 0.01, 0.1, 0.4, 0.15, 0.25});
+  const float_vec syndrome = {1.0, 1.0, 1.0, 1.0};
+
+  auto decoder = get_pymatching(inputs, decode_result_type::errors, true,
+                                window_columns({}, {3}));
+  const auto result = decoder->decode(syndrome);
+  ASSERT_TRUE(result.converged);
+  EXPECT_EQ(result.result, (float_vec{1.0, 1.0, 0.0, 0.0, 0.0, 1.0}));
+
+  // Unmarked, c3 is taken for a fault and D2's boundary edge stays dear.
+  auto unmarked = get_pymatching(inputs, decode_result_type::errors, true);
+  EXPECT_EQ(unmarked->decode(syndrome).result,
+            (float_vec{1.0, 0.0, 0.0, 0.0, 1.0, 0.0}));
+}
+
 // A truncated column keeps the whole mechanism's observables but has lost the
 // parts outside the window, so its split cannot reproduce them and is not
 // asked to.
@@ -1510,6 +1552,25 @@ TEST(PyMatchingDecoder, WindowColumnParametersAreValidated) {
   cudaqx::heterogeneous_map fractional;
   fractional.insert("truncated_columns", std::vector<double>{1.5});
   EXPECT_NE(correlated_rejection(inputs, fractional).find("truncated_columns"),
+            std::string::npos);
+  // A double that is no index at all is refused as it stands: one that is
+  // not finite, or too large for any integer, has no defined conversion to
+  // one, so it must not reach the check against the number of columns.
+  for (const double bad :
+       {std::numeric_limits<double>::infinity(), 1e100, 18446744073709551616.0,
+        std::numeric_limits<double>::quiet_NaN(), -1.0}) {
+    cudaqx::heterogeneous_map not_an_index;
+    not_an_index.insert("truncated_columns", std::vector<double>{bad});
+    EXPECT_NE(correlated_rejection(inputs, not_an_index)
+                  .find("truncated_columns must hold column indices"),
+              std::string::npos)
+        << bad;
+  }
+  // A whole number past the last column is an index, of no column.
+  cudaqx::heterogeneous_map past_the_end;
+  past_the_end.insert("truncated_columns", std::vector<double>{3.0});
+  EXPECT_NE(correlated_rejection(inputs, past_the_end)
+                .find("truncated_columns names column 3, but H has 3 columns"),
             std::string::npos);
 
   // A truncated column's observables are not its own, so an observable

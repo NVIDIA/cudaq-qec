@@ -121,14 +121,16 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
             (r + 1) * d; // detector row base for round r+1
         const bool has_next = (r + 1 < num_rounds);
 
-        // X faults: Z-type detectors at round r (and r+1). Traverse hz_csc[q]
-        // once, writing to both row bands in the same pass.
+        // Data faults persist: a fault before the round-r measurement changes
+        // syndrome[r], syndrome[r+1], ... together, so only detector[r] =
+        // syndrome[r] XOR syndrome[r-1] fires. Writing band r+1 as well would
+        // give the fault the same detectors as a measurement error on the
+        // same checks while also flipping the observable.
+
+        // X faults: Z-type detectors at round r.
         for (const std::size_t q : x_qubits) {
-          for (auto row : hz_csc[q]) {
+          for (auto row : hz_csc[q])
             result.detector_error_matrix.at({r_off + row, col}) ^= 1;
-            if (has_next)
-              result.detector_error_matrix.at({r1_off + row, col}) ^= 1;
-          }
           for (auto row : lz_csc[q])
             result.observables_flips_matrix.at({row, col}) ^= 1;
           result.error_rates.push_back(
@@ -136,13 +138,10 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
           ++col;
         }
 
-        // Z faults: X-type detectors (offset nz) at rounds r and r+1.
+        // Z faults: X-type detectors (offset nz) at round r.
         for (const std::size_t q : z_qubits) {
-          for (auto row : hx_csc[q]) {
+          for (auto row : hx_csc[q])
             result.detector_error_matrix.at({r_off + nz + row, col}) ^= 1;
-            if (has_next)
-              result.detector_error_matrix.at({r1_off + nz + row, col}) ^= 1;
-          }
           for (auto row : lx_csc[q])
             result.observables_flips_matrix.at({kz + row, col}) ^= 1;
           result.error_rates.push_back(
@@ -150,18 +149,12 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
           ++col;
         }
 
-        // Y faults: both detector bands at rounds r and r+1.
+        // Y faults: Z-type and X-type detectors at round r.
         for (const std::size_t q : y_qubits) {
-          for (auto row : hz_csc[q]) {
+          for (auto row : hz_csc[q])
             result.detector_error_matrix.at({r_off + row, col}) ^= 1;
-            if (has_next)
-              result.detector_error_matrix.at({r1_off + row, col}) ^= 1;
-          }
-          for (auto row : hx_csc[q]) {
+          for (auto row : hx_csc[q])
             result.detector_error_matrix.at({r_off + nz + row, col}) ^= 1;
-            if (has_next)
-              result.detector_error_matrix.at({r1_off + nz + row, col}) ^= 1;
-          }
           for (auto row : lz_csc[q])
             result.observables_flips_matrix.at({row, col}) ^= 1;
           for (auto row : lx_csc[q])
