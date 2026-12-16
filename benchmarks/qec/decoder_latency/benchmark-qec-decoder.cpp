@@ -57,6 +57,7 @@
 #include "cudaq/qec/extended_dem.h"
 #include "cudaq/qec/sparse_binary_matrix.h"
 #include <algorithm>
+#include <any>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -69,6 +70,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1972,11 +1974,69 @@ std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
       graph_options);
 } // end - make_sliding_graph()
 
+// The parallel_window node's parameters at distance @p d: the layout
+// options, where an unset one takes the app examples' d committed rounds,
+// d buffer rounds or gaps of 3d, then --predecoder, then --pattern_param,
+// which overrides both. The graph and the run summary both read them here.
+// Throws std::invalid_argument for a --pattern_param the schema refuses.
+cudaqx::heterogeneous_map parallel_window_params(const options &opts,
+                                                 std::size_t d) {
+  const auto or_default = [](std::size_t value, std::size_t fallback) {
+    return value != 0 ? value : fallback;
+  };
+  cudaqx::heterogeneous_map params{
+      {"commit_rounds", or_default(opts.commit_rounds, d)},
+      {"buffer_rounds", or_default(opts.buffer_rounds, d)},
+      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
+      {"output", std::string("corrections")}};
+  if (!opts.predecoder.empty()) {
+    params.insert("predecoder", opts.predecoder);
+    params.insert("residual_from", std::string("parity_check"));
+  }
+  // Last, so that they override the layout options and --predecoder.
+  set_schema_params(
+      params, cudaq::qec::task_graph_node_params_schema("parallel_window"),
+      opts.pattern_params);
+  return params;
+} // end - parallel_window_params()
+
+// @p params as KEY=VALUE pairs sorted by key, a section as KEY={...}, for
+// the run summary. A value of a type no parameter here takes prints as ?.
+std::string describe_params(const cudaqx::heterogeneous_map &params) {
+  std::vector<std::pair<std::string, const std::any *>> entries;
+  std::string out;
+  for (const auto &[key, value] : params)
+    entries.emplace_back(key, &value);
+  std::sort(entries.begin(), entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  for (const auto &[key, value] : entries) {
+    std::string text = "?";
+    if (const auto *s = std::any_cast<std::string>(value)) {
+      text = *s;
+    } else if (const auto *b = std::any_cast<bool>(value)) {
+      text = *b ? "true" : "false";
+    } else if (const auto *u = std::any_cast<std::size_t>(value)) {
+      text = std::to_string(*u);
+    } else if (const auto *i = std::any_cast<int>(value)) {
+      text = std::to_string(*i);
+    } else if (const auto *f = std::any_cast<double>(value)) {
+      std::ostringstream os;
+      os << *f;
+      text = os.str();
+    } else if (const auto *m =
+                   std::any_cast<cudaqx::heterogeneous_map>(value)) {
+      text = "{" + describe_params(*m) + "}";
+    }
+    out += (out.empty() ? "" : " ") + key + "=" + text;
+  } // end - for(entry)
+  return out;
+} // end - describe_params()
+
 // One parallel_window node over the per-round chunks, or a sequential
 // sliding window for sliding-window rows, decoding each window with the
 // point's decoder and reporting observable corrections. An unset layout
 // takes the app examples' d committed rounds, d buffer rounds, and gaps of
-// 3d.
+// 3d; --pattern_param applies to the parallel_window node only.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
@@ -2006,19 +2066,7 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
     return make_sliding_graph(matrices, node.decoder_type, node.params,
                               or_default(opts.commit_rounds, d),
                               or_default(opts.buffer_rounds, d), graph_options);
-  node.node_params = cudaqx::heterogeneous_map{
-      {"commit_rounds", or_default(opts.commit_rounds, d)},
-      {"buffer_rounds", or_default(opts.buffer_rounds, d)},
-      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
-      {"output", std::string("corrections")}};
-  if (!opts.predecoder.empty()) {
-    node.node_params.insert("predecoder", opts.predecoder);
-    node.node_params.insert("residual_from", std::string("parity_check"));
-  }
-  // Last, so that they override the layout options and --predecoder.
-  set_schema_params(node.node_params,
-                    cudaq::qec::task_graph_node_params_schema(node.kind),
-                    opts.pattern_params);
+  node.node_params = parallel_window_params(opts, d);
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},
@@ -2395,17 +2443,32 @@ int main(int argc, char **argv) {
               ? "chunks"
               : "matrices")
       << "\n";
-  if (std::any_of(opts.executions.begin(), opts.executions.end(),
-                  is_windowed)) {
-    const auto rounds_or_d = [](std::size_t value, const char *fallback) {
-      return value != 0 ? std::to_string(value) : std::string(fallback);
+  // Windows as their graphs are built: a parallel window's parameters after
+  // --pattern_param, which a sliding window does not take.
+  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_sliding)) {
+    const auto rounds_or_d = [](std::size_t value) {
+      return value != 0 ? std::to_string(value) : std::string("d");
     };
-    std::cout << "windows: commit=" << rounds_or_d(opts.commit_rounds, "d")
-              << "  buffer=" << rounds_or_d(opts.buffer_rounds, "d")
-              << "  gap=" << rounds_or_d(opts.gap_rounds, "3d")
-              << " (parallel)  max_in_flight=" << opts.max_in_flight
-              << " (async parallel)\n";
+    std::cout << "sliding windows: commit=" << rounds_or_d(opts.commit_rounds)
+              << "  buffer=" << rounds_or_d(opts.buffer_rounds) << "\n";
   }
+  if (std::any_of(
+          opts.executions.begin(), opts.executions.end(),
+          [](execution_kind e) { return is_windowed(e) && !is_sliding(e); })) {
+    std::cout << "parallel windows: max_in_flight=" << opts.max_in_flight
+              << " (async)\n";
+    // Described before printing, so a refused --pattern_param fails the run
+    // here rather than partway through a line or the sweep.
+    try {
+      for (const auto d : opts.distances) {
+        const auto described = describe_params(parallel_window_params(opts, d));
+        std::cout << "  d=" << d << ": " << described << "\n";
+      }
+    } catch (const std::invalid_argument &e) {
+      std::cerr << "error: " << e.what() << "\n";
+      return 1;
+    }
+  } // end - if(parallel windows)
   std::cout << "instances: ";
   for (std::size_t i = 0; i < opts.instances_list.size(); ++i)
     std::cout << (i ? ", " : "") << opts.instances_list[i];
