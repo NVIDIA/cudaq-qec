@@ -233,6 +233,12 @@ struct task_graph_node_config {
   /// The layers of a kind that takes windows: each names an output port and
   /// its window request. Experimental, as the request type is.
   std::vector<experimental::ingest_window> windows;
+  /// For a decode_window node that reads no ingest node: the window it
+  /// decodes, built elsewhere and placed in a program. Its inputs are then
+  /// `input`, the shot's measurements, and `receive_0` ... , each the
+  /// `delta` output of another such node; `output` is the flips of the
+  /// program's observables that its committed columns make. Experimental.
+  std::optional<experimental::placed_window> placed_window;
   /// Pre-expanded matrices, used when `dem` is absent. Rows are CSR:
   /// `d_sparse` maps measurements to detectors, `o_sparse` fault columns to
   /// observables, and `h_sparse` detectors to the fault columns that trigger

@@ -153,6 +153,7 @@ sc_orientation = qecrt.sc_orientation
 
 from .dem_sampling import dem_sampling
 from . import relay_solutions
+from . import window_tasks
 
 from .plugins import decoders, codes
 import pkgutil, importlib
