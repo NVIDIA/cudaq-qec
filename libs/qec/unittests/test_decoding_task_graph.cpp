@@ -15859,6 +15859,50 @@ TEST(DecodingTaskGraph, RendezvousLeavesOtherDescendantsOrdered) {
   EXPECT_EQ(probe->count("R.b"), 2u);
 }
 
+TEST(DecodingTaskGraph, StreamingOrdersAJoinBehindItsProducersSecondDependent) {
+  ASSERT_TRUE(pipeline_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("source", "source"));
+  nodes.push_back(pipeline_node("producer", "invert"));
+  nodes.push_back(pipeline_node("side", "pass"));
+  nodes.push_back(pipeline_node("join", "join"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "source", "input"},
+       {"source", "output", "producer", "input"},
+       {"producer", "output", "side", "input"},
+       {"producer", "output", "join", "a"},
+       {"source", "output", "join", "b"},
+       {"side", "output", "output", "side"},
+       {"join", "output", "output", "joined"}},
+      {.async_streaming = true,
+       .async_queue_capacity = 8,
+       .async_num_workers = 2});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const uint8_t one = 1, zero = 0;
+  probe->block_on("producer", 0);
+  graph->enqueue_syndrome(&one, 1, round_type::BULK);
+  EXPECT_TRUE(probe->wait_until_blocking());
+  // The producer's first dependent, side, is disjoint from join. Its second
+  // dependent is join itself, so the direct input must still wait for it.
+  EXPECT_FALSE(probe->wait_for_count("join.b", 1))
+      << "join.b ran before its ordered producer's second dependent";
+  EXPECT_EQ(probe->count("join.a"), 0u);
+  EXPECT_EQ(probe->count("side"), 0u);
+  probe->release();
+  graph->enqueue_syndrome(&zero, 1, round_type::FINAL);
+  const auto result = graph->streaming_result();
+  EXPECT_EQ(result.status, task_graph_streaming_status::complete);
+  EXPECT_EQ(probe->pairs(),
+            (std::vector<std::pair<uint8_t, uint8_t>>{{0, 1}, {1, 0}}));
+  EXPECT_EQ(probe->count("side"), 2u);
+  EXPECT_EQ(probe->count("join.b"), 2u);
+  EXPECT_EQ(result.values, (std::vector<uint8_t>{1, 0}));
+}
+
 TEST(DecodingTaskGraph, RendezvousClassifiesEveryDescendantInLongTail) {
   ASSERT_TRUE(pipeline_probe_registered);
   for (const int ordered_position : {-1, 7, 15}) {
