@@ -18839,17 +18839,25 @@ public:
   // to replay one subtree at a time.
   static constexpr std::int64_t burst = 8;
 
-  explicit alternating_burst_node(const std::string &id)
+  explicit alternating_burst_node(const std::string &id,
+                                  std::int64_t length = burst)
       : index_probe_node(id, "tag", 1 << 30, 0, -1, false,
-                         active_pipeline_probe) {}
+                         active_pipeline_probe),
+        length_(length) {
+    if (length < 1)
+      throw std::invalid_argument(
+          "alternating_burst_node: a burst publishes at least one index");
+  }
 
   // Start the next run of indices.
   bool enqueue_edge_value(const edge_value &, std::size_t) override {
-    end_ = next_ + burst;
+    end_ = next_ + length_;
     return true;
   }
   // Size delivery storage for the whole burst.
-  std::size_t max_publications_per_delivery() const override { return burst; }
+  std::size_t max_publications_per_delivery() const override {
+    return static_cast<std::size_t>(length_);
+  }
   // Number the publications across the shot.
   std::optional<std::int64_t> published_index(std::size_t) const override {
     return next_;
@@ -18872,6 +18880,7 @@ public:
   }
 
 private:
+  std::int64_t length_ = burst; ///< indices each delivery publishes
   std::int64_t next_ = 0;
   std::int64_t end_ = 0;
   edge_value bits_[2] = {edge_value{logical_outcome{{0}, true}},
@@ -18885,6 +18894,19 @@ public:
   using alternating_burst_node::alternating_burst_node;
   // Declare one publication while publishing a burst.
   std::size_t max_publications_per_delivery() const override { return 1; }
+};
+
+// undeclared_burst_node with a burst long enough that the event store,
+// sized for the one publication it declares, holds some deliveries back.
+class held_back_burst_node : public undeclared_burst_node {
+public:
+  // More than half this graph's event store and within its replay queue:
+  // the fires T's values complete take half the store, so T's later
+  // deliveries wait their turn with a snapshot each, as J's do.
+  static constexpr std::int64_t burst = 128;
+
+  explicit held_back_burst_node(const std::string &id)
+      : undeclared_burst_node(id, burst) {}
 };
 
 // A registered payload that owns heap storage and reports it, as a plugin's
@@ -19003,6 +19025,7 @@ static const bool snapshot_probe_kinds_registered = [] {
   add.operator()<bit_reader_join>("test_bit_reader_join");
   add.operator()<alternating_burst_node>("test_alternating_burst");
   add.operator()<undeclared_burst_node>("test_undeclared_burst");
+  add.operator()<held_back_burst_node>("test_held_back_burst");
   add.operator()<large_payload_join<window_send_payload>>(
       "test_window_send_join");
   add.operator()<large_payload_join<window_rows>>("test_window_rows_join");
@@ -19081,12 +19104,12 @@ TEST(DecodingTaskGraph, IndexedProducerPreallocatesFewSnapshotsPerRecord) {
 } // end - TEST(IndexedProducerPreallocatesFewSnapshotsPerRecord)
 
 // Streams two shots through A -> T -> J -> K, where T, of kind
-// @p burst_kind, publishes a burst of indices from each delivery, so J
-// fires many times in one record. With one worker, which takes events in
-// the order they were queued, every fire runs before K's deliveries do.
-// Every delivery must read its own value. Returns the snapshot warnings.
+// @p burst_kind, publishes a burst of @p burst indices from each delivery,
+// so J fires many times in one record, with one worker. Every fire must
+// read its own value. Returns the snapshot warnings.
 static std::vector<std::string>
-stream_burst_shots(const std::string &burst_kind) {
+stream_burst_shots(const std::string &burst_kind,
+                   std::int64_t burst = alternating_burst_node::burst) {
   namespace logging = cudaq::qec::detail;
   auto probe = std::make_shared<pipeline_probe>();
   active_pipeline_probe = probe;
@@ -19117,7 +19140,7 @@ stream_burst_shots(const std::string &burst_kind) {
   };
   logging::set_forwarder(std::move(config));
   // Two records of one burst each per shot.
-  constexpr std::size_t instances = 2 * alternating_burst_node::burst;
+  const auto instances = static_cast<std::size_t>(2 * burst);
   const uint8_t bit = 0;
   std::vector<std::size_t> expected;
   for (int shot = 0; shot < 2; ++shot) {
@@ -19150,12 +19173,23 @@ TEST(DecodingTaskGraph, ABurstFitsItsPreallocatedSnapshots) {
   EXPECT_TRUE(warnings.empty()) << warnings.front();
 }
 
-// A burst T does not declare runs dry both T's own pool and J's, which
-// fires once per value. Each pool grows rather than fail, every delivery
-// reads its own value, and each node's FINAL flush says so once, by name.
-TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+// J and K join by index, so each value for them is filed in its join as it
+// is published and takes no delivery snapshot: a burst T does not declare
+// runs no pool dry, and every fire reads its own value.
+TEST(DecodingTaskGraph, ABurstIntoAnIndexedJoinTakesNoSnapshots) {
   ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
   const auto warnings = stream_burst_shots("test_undeclared_burst");
+  EXPECT_TRUE(warnings.empty()) << ::testing::PrintToString(warnings);
+}
+
+// A burst long enough that the store holds deliveries back: those take
+// snapshots, and both T's own pool and J's, which fires once per value, run
+// dry. Each pool grows rather than fail, every fire reads its own value, and
+// each node's FINAL flush says so once over the two shots, by name.
+TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings =
+      stream_burst_shots("test_held_back_burst", held_back_burst_node::burst);
   ASSERT_EQ(warnings.size(), 2u) << ::testing::PrintToString(warnings);
   for (const std::string id : {"T", "J"})
     EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(),
@@ -19167,6 +19201,225 @@ TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
               1)
         << id << ": " << ::testing::PrintToString(warnings);
 } // end - TEST(DeliverySnapshotsGrowAndSaySoOnce)
+
+// Where @p node's event for @p record first appears in @p events.
+static std::size_t
+event_position(const std::vector<std::pair<std::string, std::size_t>> &events,
+               const std::string &node, std::size_t record) {
+  const auto it =
+      std::find(events.begin(), events.end(), std::make_pair(node, record));
+  return static_cast<std::size_t>(it - events.begin());
+}
+
+// T feeds J, which joins by index, before it feeds R, which takes its
+// inputs by record; both reach K. T's value for J is filed as T publishes
+// it, and T's delivery to R still waits for the fire that filing completes
+// to drain: O counts J's completion of each record before R runs.
+TEST(DecodingTaskGraph, RecordOrderedSiblingWaitsForAFireFiledAtPublication) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(index_node("R", "tag"));
+  nodes.push_back(index_node("K", "join"));
+  // A record-ordered consumer keeps J's fire attached.
+  nodes.push_back(completion_observer("O"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "b", /*index_offset=*/-1},
+       {"T", "output", "J", "a"},
+       {"T", "output", "R", "input"},
+       {"J", "output", "K", "a"},
+       {"R", "output", "K", "b", /*index_offset=*/-1},
+       {"J", "done", "O", "input"},
+       {"K", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "O", k), events.size());
+    ASSERT_LT(event_position(events, "R", k), events.size());
+    EXPECT_LT(event_position(events, "O", k), event_position(events, "R", k));
+  }
+} // end - TEST(RecordOrderedSiblingWaitsForAFireFiledAtPublication)
+
+// P, declared after J, sends J a value over a backward wire that closes no
+// cycle. That delivery keeps its event, so the fire of J it completes waits
+// for P's fire to drain, K's fire included, as a lap of a feedback loop does.
+TEST(DecodingTaskGraph, BackwardWireOutsideACycleKeepsItsDelivery) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(index_node("P", "join_send"));
+  nodes.push_back(index_node("K", "join"));
+  // Record-ordered consumers keep the fires of J and K attached.
+  nodes.push_back(completion_observer("X"));
+  nodes.push_back(completion_observer("Y"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "a", /*index_offset=*/-1},
+       {"T", "output", "P", "b", /*index_offset=*/-1},
+       {"T", "output", "K", "b", /*index_offset=*/-1},
+       {"T", "output", "P", "a"},
+       {"P", "send", "J", "b", /*index_offset=*/-1},
+       {"P", "output", "K", "a"},
+       {"J", "done", "X", "input"},
+       {"K", "done", "Y", "input"},
+       {"J", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  // J[k + 1] reads T[k] and P[k], so P's fire k completes it.
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "K", k), events.size());
+    ASSERT_LT(event_position(events, "J", k + 1), events.size());
+    EXPECT_LT(event_position(events, "K", k),
+              event_position(events, "J", k + 1));
+  }
+} // end - TEST(BackwardWireOutsideACycleKeepsItsDelivery)
+
+// A `source` that reads the logical value, so it sets no record size.
+class logical_source_probe : public pipeline_probe_node {
+public:
+  explicit logical_source_probe(const std::string &id)
+      : pipeline_probe_node(id, "source", active_pipeline_probe) {}
+  // Take each record whole.
+  bool reads_logical() const override { return true; }
+};
+
+// A `source` that numbers its publications across the shot, so it can feed
+// an indexed join directly.
+class indexed_source_probe : public pipeline_probe_node {
+public:
+  explicit indexed_source_probe(const std::string &id)
+      : pipeline_probe_node(id, "source", active_pipeline_probe) {}
+  // Publish the record under the next index.
+  bool enqueue(const uint8_t *syndrome, std::size_t len,
+               round_type type) override {
+    published_ = next_++;
+    return pipeline_probe_node::enqueue(syndrome, len, type);
+  }
+  // The index of the record just taken.
+  std::optional<std::int64_t> published_index(std::size_t) const override {
+    return published_;
+  }
+  // Each shot numbers from 0.
+  void reset_streaming_state() override {
+    pipeline_probe_node::reset_streaming_state();
+    next_ = published_ = 0;
+  }
+
+private:
+  std::int64_t next_ = 0;
+  std::int64_t published_ = 0;
+};
+
+// A `join` that applies no corrections, so it may sit below a node that
+// reads the logical value.
+class silent_join_probe : public index_probe_node {
+public:
+  explicit silent_join_probe(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, false,
+                         active_pipeline_probe) {}
+  // Nothing to fold into an output.
+  std::size_t num_observables() const override { return 0; }
+};
+
+static const bool root_probe_kinds_registered = [] {
+  const auto add = []<typename Probe>(std::string name) {
+    task_graph_node_kind_spec kind;
+    kind.name = std::move(name);
+    kind.requires_decoder = false;
+    kind.requires_dem = false;
+    register_node_kind(std::move(kind), {}, [](node_build_context &ctx) {
+      return std::make_unique<Probe>(ctx.id);
+    });
+  };
+  add.operator()<logical_source_probe>("test_logical_source");
+  add.operator()<indexed_source_probe>("test_indexed_source");
+  add.operator()<silent_join_probe>("test_silent_join");
+  return true;
+}();
+
+// L and B both take the measurements and meet at J, which joins by index
+// and takes B's value directly. B's value waits for L's work, the earlier
+// root's, as its delivery event always did: J does not fire on it while
+// L's branch is still on its way to R.
+TEST(DecodingTaskGraph, LaterRootsIndexedValueWaitsForTheEarlierRoot) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered &&
+              root_probe_kinds_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(kind_node("L", "test_logical_source"));
+  nodes.push_back(kind_node("B", "test_indexed_source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("R", "tag"));
+  nodes.push_back(kind_node("J", "test_silent_join"));
+  // The logical output folds B's corrections with L's reading.
+  task_graph_node_config fold;
+  fold.id = "X";
+  fold.kind = "xor";
+  nodes.push_back(std::move(fold));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "L", "input"},
+       {"measurements", "output", "B", "input"},
+       {"L", "output", "T", "input"},
+       {"T", "output", "R", "input"},
+       {"B", "output", "J", "a"},
+       {"R", "output", "J", "b", /*index_offset=*/-1},
+       {"B", "output", "output", "input"},
+       {"B", "output", "X", "a"},
+       {"L", "output", "X", "b"},
+       {"X", "output", "output", "logical"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "R", k), events.size());
+    ASSERT_LT(event_position(events, "J", k), events.size());
+    EXPECT_LT(event_position(events, "R", k), event_position(events, "J", k));
+  }
+} // end - TEST(LaterRootsIndexedValueWaitsForTheEarlierRoot)
 
 // A value reports the bytes a copy of it takes: the built-in and window
 // payloads count their elements, a registered type counts what its
@@ -20777,5 +21030,198 @@ TEST(PatternKind, RegistrationReplacesTheOtherForm) {
   EXPECT_EQ(find_node_pattern(name), nullptr);
   EXPECT_EQ(find_task_graph_node_kind(name), nullptr);
 } // end - TEST(PatternKind, RegistrationReplacesTheOtherForm)
+
+// ---------------------------------------------------------------------------
+// What a guarded or arbitrary-length sliding window tells a decoder that asks
+//
+// These windows commit fault columns themselves, so they request an error
+// frame and withhold the observables. A decoder that asks (see
+// decoder_takes_window_columns) is given them, and an arbitrary-length
+// window also names the columns it cut.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What a sliding window's decoder was made with.
+struct sliding_window_description {
+  bool has_observable_model = false;
+  std::size_t num_columns = 0;
+  std::size_t num_observables = 0;
+  decode_result_type output = decode_result_type::errors;
+  bool has_truncated_columns = false;
+  std::vector<std::size_t> truncated_columns;
+  /// Detectors of each column.
+  std::vector<std::size_t> column_weights;
+};
+
+// One description per decoder made, in order; cleared by each test.
+std::vector<sliding_window_description> sliding_window_descriptions;
+
+void record_sliding_window_description(
+    const decoder_init &inputs, decoder_output_request output,
+    const cudaqx::heterogeneous_map &params) {
+  sliding_window_description d;
+  d.has_observable_model = inputs.has_observable_model();
+  d.num_columns = inputs.num_error_mechanisms();
+  d.num_observables = inputs.num_observables();
+  d.output = output.primary;
+  d.has_truncated_columns = params.contains("truncated_columns");
+  if (d.has_truncated_columns)
+    d.truncated_columns =
+        params.get<std::vector<std::size_t>>("truncated_columns");
+  for (const auto &column : inputs.detector_error_matrix().to_nested_csc())
+    d.column_weights.push_back(column.size());
+  sliding_window_descriptions.push_back(std::move(d));
+} // end - record_sliding_window_description()
+
+// Records what it is made with, and asks about its window in its schema.
+class sliding_asking_probe final : public decoder {
+public:
+  sliding_asking_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_asking_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_asking_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_asking_probe)
+
+struct sliding_asking_probe_schema_registrar {
+  sliding_asking_probe_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"sliding_asking_probe", {{"truncated_columns", k::f64_vec}}});
+  }
+};
+sliding_asking_probe_schema_registrar register_sliding_asking_probe_schema;
+
+// Records what it is made with, and has no schema, so asks nothing.
+class sliding_silent_probe final : public decoder {
+public:
+  sliding_silent_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_silent_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_silent_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_silent_probe)
+
+// A guarded sliding window over the rep-5 memory, decoding with @p decoder.
+// The rep-5 phases give one H for both seams, so every fault of a round also
+// flips its checks in the next: every column crosses a round.
+std::unique_ptr<decoding_task_graph>
+guarded_probe_graph(const std::string &decoder, bool arbitrary_length) {
+  std::vector<task_graph_node_config> nodes;
+  task_graph_node_config node;
+  node.id = "w";
+  node.kind = "sliding_window";
+  node.dem = rep5_spec(5);
+  node.decoder_type = decoder;
+  node.node_params.insert("window_size", std::size_t{5});
+  node.node_params.insert("step_size", std::size_t{3});
+  node.node_params.insert("start_guard", std::size_t{1});
+  node.node_params.insert("end_guard", std::size_t{1});
+  if (arbitrary_length)
+    node.node_params.insert("arbitrary_length", true);
+  nodes.push_back(std::move(node));
+  return decoding_task_graph::from_topology(std::move(nodes));
+}
+
+} // namespace
+
+// A guarded window's model is a whole shot, so nothing is cut: an asking
+// decoder is given the observables and still returns an error frame.
+TEST(DecodingTaskGraph, GuardedWindowGivesAnAskingDecoderItsObservables) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", false);
+  ASSERT_EQ(sliding_window_descriptions.size(), 1u);
+  const auto &d = sliding_window_descriptions.front();
+  EXPECT_TRUE(d.has_observable_model);
+  EXPECT_EQ(d.num_observables, graph->get_num_observables());
+  EXPECT_EQ(d.output, decode_result_type::errors);
+  EXPECT_FALSE(d.has_truncated_columns);
+}
+
+// An arbitrary-length window prepares one decoder per window layout, beside
+// the whole closed window's decoder that every sliding window node has. Each
+// gets the observables. A layout that ends before the shot does names its
+// last round's faults as cut; one that holds the readout round cuts nothing.
+TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAskingDecoder) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", true);
+  ASSERT_FALSE(sliding_window_descriptions.empty());
+  std::size_t closed_window = 0;
+  std::size_t cutting = 0;
+  std::size_t whole = 0;
+  for (const auto &d : sliding_window_descriptions) {
+    EXPECT_TRUE(d.has_observable_model);
+    EXPECT_EQ(d.num_observables, graph->get_num_observables());
+    EXPECT_EQ(d.output, decode_result_type::errors);
+    if (!d.has_truncated_columns) {
+      ++closed_window;
+      continue;
+    }
+    if (d.truncated_columns.empty()) {
+      ++whole;
+      continue;
+    }
+    ++cutting;
+    // The last nine columns, each with half the detectors the same fault
+    // has a round earlier, where it is whole.
+    ASSERT_EQ(d.truncated_columns.size(), 9u);
+    for (std::size_t i = 0; i < 9; ++i) {
+      const auto column = d.num_columns - 9 + i;
+      EXPECT_EQ(d.truncated_columns[i], column);
+      EXPECT_EQ(2 * d.column_weights[column], d.column_weights[column - 9]);
+    }
+  } // end - for(d)
+  EXPECT_EQ(closed_window, 1u);
+  EXPECT_GT(cutting, 0u);
+  EXPECT_GT(whole, 0u);
+} // end - TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAsking...)
+
+// A decoder that does not ask is made as before by both kinds of window: no
+// observable model and no parameter it might reject.
+TEST(DecodingTaskGraph, GuardedWindowsLeaveOtherDecodersAsTheyWere) {
+  for (const bool arbitrary_length : {false, true}) {
+    sliding_window_descriptions.clear();
+    auto graph = guarded_probe_graph("sliding_silent_probe", arbitrary_length);
+    ASSERT_FALSE(sliding_window_descriptions.empty());
+    for (const auto &d : sliding_window_descriptions) {
+      EXPECT_FALSE(d.has_observable_model);
+      EXPECT_FALSE(d.has_truncated_columns);
+      EXPECT_EQ(d.output, decode_result_type::errors);
+    }
+  }
+}
 
 } // namespace cudaq::qec
