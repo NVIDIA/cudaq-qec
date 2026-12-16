@@ -15859,6 +15859,54 @@ TEST(DecodingTaskGraph, RendezvousLeavesOtherDescendantsOrdered) {
   EXPECT_EQ(probe->count("R.b"), 2u);
 }
 
+TEST(DecodingTaskGraph, RendezvousClassifiesEveryDescendantInLongTail) {
+  ASSERT_TRUE(pipeline_probe_registered);
+  for (const int ordered_position : {-1, 7, 15}) {
+    SCOPED_TRACE(ordered_position);
+    auto probe = std::make_shared<pipeline_probe>();
+    active_pipeline_probe = probe;
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("source", "source"));
+    nodes.push_back(pipeline_node("blocked", "invert"));
+    nodes.push_back(pipeline_node("join", "rendezvous"));
+    std::vector<task_graph_edge> edges{
+        {"measurements", "output", "source", "input"},
+        {"source", "output", "blocked", "input"},
+        {"blocked", "output", "join", "a"},
+        {"source", "output", "join", "b"}};
+    std::string previous = "join";
+    for (int position = 0; position < 16; ++position) {
+      const auto name = "tail" + std::to_string(position);
+      nodes.push_back(pipeline_node(
+          name, position == ordered_position ? "pass" : "rendezvous_pass"));
+      edges.push_back({previous, "output", name, "input"});
+      previous = name;
+    }
+    edges.push_back({previous, "output", "output", "joined"});
+    auto graph =
+        decoding_task_graph::from_topology(std::move(nodes), std::move(edges),
+                                           {.async_streaming = true,
+                                            .async_queue_capacity = 8,
+                                            .async_num_workers = 2});
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    const uint8_t one = 1, zero = 0;
+    probe->block_on("blocked", 0);
+    graph->enqueue_syndrome(&one, 1, round_type::BULK);
+    EXPECT_TRUE(probe->wait_until_blocking());
+    EXPECT_EQ(probe->wait_for_count("join.b", 1), ordered_position < 0);
+    EXPECT_EQ(probe->count("join.a"), 0u);
+    probe->release();
+    graph->enqueue_syndrome(&zero, 1, round_type::FINAL);
+    const auto result = graph->streaming_result();
+    EXPECT_EQ(result.status, task_graph_streaming_status::complete);
+    EXPECT_EQ(probe->pairs(),
+              (std::vector<std::pair<uint8_t, uint8_t>>{{0, 1}, {1, 0}}));
+    EXPECT_EQ(probe->count("tail15"), 2u);
+    EXPECT_EQ(result.values, (std::vector<uint8_t>{0}));
+  }
+}
+
 TEST(DecodingTaskGraph,
      SparseBranchesKeepDisjointRendezvousAndOrderedDelivery) {
   ASSERT_TRUE(pipeline_probe_registered);
