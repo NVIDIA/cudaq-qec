@@ -89,6 +89,36 @@ def test_sliding_window_1(decoder_name, batched, num_rounds, num_windows):
         assert num_mismatches == 0
 
 
+@pytest.mark.parametrize("decoder_name", ["single_error_lut", "pymatching"])
+def test_soft_syndromes_decode_like_hard_ones(decoder_name):
+    # A syndrome value is P(|1>), so 0.9 must decode like 1 in every window,
+    # not only the first.
+    code = qec.get_code('surface_code', distance=3)
+    noise = cudaq.NoiseModel()
+    noise.add_all_qubit_channel("x", cudaq.Depolarization2(0.001), 1)
+    dem = qec.z_dem_from_memory_circuit(code,
+                                        qec.operation.prep0,
+                                        5,
+                                        noise,
+                                        decompose_errors=True)
+    H = dem.detector_error_matrix
+    sw = qec.get_decoder(
+        "sliding_window",
+        H,
+        window_size=2,
+        step_size=1,
+        num_syndromes_per_round=code.get_num_z_stabilizers(),
+        error_rate_vec=np.array(dem.error_rates),
+        inner_decoder_name=decoder_name,
+        inner_decoder_params={'merge_strategy': 'smallest_weight'})
+
+    # One shot per error mechanism.
+    syndromes = np.ascontiguousarray(H.T, dtype=np.float64)
+    hard = sw.decode_batch(syndromes).result
+    soft = sw.decode_batch(0.9 * syndromes).result
+    np.testing.assert_array_equal(hard, soft)
+
+
 @pytest.mark.parametrize("code_name", ['steane', 'repetition', 'surface_code'])
 @pytest.mark.parametrize("num_windows", [1, 2, 3])
 def test_sliding_window_boundary_layout(code_name, num_windows):
@@ -153,6 +183,36 @@ def test_sliding_window_boundary_layout(code_name, num_windows):
         if not np.array_equal(of_full, of_sw):
             num_mismatches += 1
     assert num_mismatches == 0
+
+
+def test_sliding_window_rejects_correlated_pymatching_inner():
+    # A window's inner decoder is built without the observables, so correlated
+    # matching cannot check how it splits a wide column and refuses to
+    # construct. Before that check it constructed and decoded this model worse
+    # than uncorrelated matching.
+    cudaq.set_random_seed(13)
+    code = qec.get_code('surface_code', distance=3)
+    numX = code.get_num_x_stabilizers()
+    numZ = code.get_num_z_stabilizers()
+    noise = cudaq.NoiseModel()
+    noise.add_all_qubit_channel("x", cudaq.Depolarization2(0.001), 1)
+    dem = qec.dem_from_memory_circuit(code, qec.operation.prep0, 6, noise)
+    H = np.asarray(dem.detector_error_matrix)
+    assert H.sum(axis=0).max() > 2
+
+    with pytest.raises(ValueError, match="observable"):
+        qec.get_decoder("sliding_window",
+                        dem.detector_error_matrix,
+                        O=dem.observables_flips_matrix,
+                        window_size=4,
+                        step_size=1,
+                        num_syndromes_per_round=numX + numZ,
+                        num_boundary_syndromes=numZ,
+                        straddle_start_round=False,
+                        straddle_end_round=True,
+                        error_rate_vec=np.array(dem.error_rates),
+                        inner_decoder_name="pymatching",
+                        inner_decoder_params={'enable_correlations': True})
 
 
 def test_pymatching_parallel_edges_use_observable_faults():
