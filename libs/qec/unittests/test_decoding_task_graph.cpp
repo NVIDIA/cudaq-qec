@@ -15859,6 +15859,60 @@ TEST(DecodingTaskGraph, RendezvousLeavesOtherDescendantsOrdered) {
   EXPECT_EQ(probe->count("R.b"), 2u);
 }
 
+TEST(DecodingTaskGraph,
+     SparseBranchesKeepDisjointRendezvousAndOrderedDelivery) {
+  ASSERT_TRUE(pipeline_probe_registered);
+  for (const bool ordered_tail : {false, true}) {
+    SCOPED_TRACE(ordered_tail);
+    auto probe = std::make_shared<pipeline_probe>();
+    active_pipeline_probe = probe;
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("source", "source"));
+    nodes.push_back(pipeline_node("blocked", "invert"));
+    std::vector<task_graph_edge> edges{
+        {"measurements", "output", "source", "input"},
+        {"source", "output", "blocked", "input"},
+        {"blocked", "output", "join", "a"},
+        {"source", "output", "join", "b"}};
+    constexpr std::size_t independent_count = 8;
+    for (std::size_t index = 0; index < independent_count; ++index) {
+      const auto name = "independent" + std::to_string(index);
+      nodes.push_back(pipeline_node(name, "pass"));
+      edges.push_back({"source", "output", name, "input"});
+      edges.push_back({name, "output", "output", name});
+    }
+    nodes.push_back(pipeline_node("join", "rendezvous"));
+    nodes.push_back(
+        pipeline_node("tail", ordered_tail ? "pass" : "rendezvous_pass"));
+    edges.push_back({"join", "output", "tail", "input"});
+    edges.push_back({"tail", "output", "output", "joined"});
+    auto graph =
+        decoding_task_graph::from_topology(std::move(nodes), std::move(edges),
+                                           {.async_streaming = true,
+                                            .async_queue_capacity = 8,
+                                            .async_num_workers = 3});
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    const uint8_t one = 1, zero = 0;
+    probe->block_on("blocked", 0);
+    graph->enqueue_syndrome(&one, 1, round_type::BULK);
+    const bool blocked = probe->wait_until_blocking();
+    EXPECT_TRUE(blocked);
+    EXPECT_TRUE(probe->wait_for_count("independent7", 1));
+    EXPECT_EQ(probe->wait_for_count("join.b", 1), !ordered_tail);
+    EXPECT_EQ(probe->count("join.a"), 0u);
+    probe->release();
+    graph->enqueue_syndrome(&zero, 1, round_type::FINAL);
+    const auto &result = graph->streaming_result();
+    EXPECT_EQ(result.status, task_graph_streaming_status::complete);
+    std::vector<uint8_t> expected(independent_count, 1);
+    expected.push_back(0);
+    EXPECT_EQ(result.values, expected);
+    EXPECT_EQ(probe->pairs(),
+              (std::vector<std::pair<uint8_t, uint8_t>>{{0, 1}, {1, 0}}));
+  }
+}
+
 // A rendezvous consumer keeps each publication's values together across many
 // records, with a relay slowed on some of them, and across a reset: every
 // pair J sees is (v ^ 1, v) for one record's v.

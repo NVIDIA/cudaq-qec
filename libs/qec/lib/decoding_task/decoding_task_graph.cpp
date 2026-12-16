@@ -1119,15 +1119,19 @@ void decoding_task_graph::impl::compile_wires() {
     // through it. A node always overlaps itself in order.
     streaming_overlap.assign(M, std::vector<streaming_overlap_kind>(
                                     M, streaming_overlap_kind::disjoint));
-    for (std::size_t left = 0; left < M; ++left)
+    std::vector<std::size_t> descendants;
+    for (std::size_t left = 0; left < M; ++left) {
+      descendants.clear();
+      for (std::size_t descendant = 0; descendant < M; ++descendant)
+        if (streaming_reachability[left][descendant])
+          descendants.push_back(descendant);
       for (std::size_t right = left; right < M; ++right) {
         auto kind = left == right ? streaming_overlap_kind::ordered
                                   : streaming_overlap_kind::disjoint;
-        for (std::size_t descendant = 0;
-             descendant < M && kind != streaming_overlap_kind::ordered;
-             ++descendant) {
-          if (!streaming_reachability[left][descendant] ||
-              !streaming_reachability[right][descendant])
+        for (const auto descendant : descendants) {
+          if (kind == streaming_overlap_kind::ordered)
+            break;
+          if (!streaming_reachability[right][descendant])
             continue;
           const auto &shared = streaming_nodes[descendant];
           kind = shared.capability->supports_streaming_rendezvous()
@@ -1137,6 +1141,7 @@ void decoding_task_graph::impl::compile_wires() {
         streaming_overlap[left][right] = kind;
         streaming_overlap[right][left] = kind;
       } // end - for(right)
+    }
     if (M > 0)
       streaming_parallel_width = maximum_parallel_width(streaming_dependents);
     // A pooled node fires once per copy concurrently, so the pool needs that
