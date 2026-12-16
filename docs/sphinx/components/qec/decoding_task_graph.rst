@@ -96,7 +96,8 @@ complete-shot and batch decoding, streaming, and XOR composition in Python
 and C++. Its full source files provide the DEM helper used by the snippets.
 
 For more specialized pipelines, see
-:doc:`Parallel Window </examples_rst/qec/task_graph_parallel_window>`
+:doc:`Parallel Window </examples_rst/qec/task_graph_parallel_window>`,
+:doc:`Sliding Windows </examples_rst/qec/task_graph_sliding_window>`
 and :doc:`Decoder Ensembles </examples_rst/qec/task_graph_ensemble>`.
 The :ref:`Reference section <task_graph_reference>` below covers configuration
 and execution details.
