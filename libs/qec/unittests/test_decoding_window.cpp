@@ -11307,13 +11307,20 @@ std::vector<task_graph_edge> split_flat_edges(const window_graph &g) {
   return edges;
 }
 
-// The rounds of wide_readout_spec() closed over @p R rounds: four checks a
-// round, then the readout round's five data qubits, the last of which no
-// detector reads, so the matrices alone show four.
-cudaqx::heterogeneous_map wide_rounds(std::size_t R) {
+// The rounds of wide_readout_spec(): four checks a round, then the readout
+// round's five data qubits, the last of which no detector reads, so the
+// matrices alone show four. The readout round's width places it, and a
+// shot may have any length.
+cudaqx::heterogeneous_map wide_rounds_of_any_length() {
   return {{"num_syndromes_per_round", std::size_t{4}},
-          {"num_rounds", R},
           {"num_final_measurements", std::size_t{5}}};
+}
+
+// The same rounds with their number, @p R, which every shot then has.
+cudaqx::heterogeneous_map wide_rounds(std::size_t R) {
+  auto rounds = wide_rounds_of_any_length();
+  rounds.insert("num_rounds", R);
+  return rounds;
 }
 
 } // namespace
@@ -11322,11 +11329,13 @@ cudaqx::heterogeneous_map wide_rounds(std::size_t R) {
 // round, the repeating ones as one bulk phase, so windows slide over them
 // and a shot may have any length: the matrices of an eight-round experiment
 // with a wider readout round stream as the reference decodes the model they
-// came from, at every length, under a sequential and a guard layout.
+// came from, at every length, under a sequential and a guard layout. The
+// readout round's width, without the number of rounds, places it.
 TEST(WindowedGraph, FlatMatricesSplitIntoRoundsSlideOverAnyShot) {
   const auto model = flat_model_of(wide_readout_spec(), 8);
-  const auto spec = spec_from_flat(model.d, model.o, model.h, model.rates,
-                                   wide_rounds(8), "test");
+  const auto rounds = wide_rounds_of_any_length();
+  const auto spec =
+      spec_from_flat(model.d, model.o, model.h, model.rates, rounds, "test");
   task_graph_options async;
   async.async_streaming = true;
   // The first round, the bulk and the readout round.
@@ -11338,20 +11347,53 @@ TEST(WindowedGraph, FlatMatricesSplitIntoRoundsSlideOverAnyShot) {
     SCOPED_TRACE(options.async_streaming ? "async" : "sync");
     const auto g = sliding_graph(2, 5);
     auto graph = decoding_task_graph::from_topology(
-        split_flat_nodes(model, wide_rounds(8), g), split_flat_edges(g),
-        options);
+        split_flat_nodes(model, rounds, g), split_flat_edges(g), options);
     expect_graph_streams(*graph, g, 0);
   }
   const auto guard = guard_graph(2, 1, 1);
   auto independent = decoding_task_graph::from_topology(
-      split_flat_nodes(model, wide_rounds(8), guard), split_flat_edges(guard),
-      async);
+      split_flat_nodes(model, rounds, guard), split_flat_edges(guard), async);
   expect_graph_streams(*independent, guard, 5);
   // Without its rounds the model is the whole shot.
   EXPECT_EQ(spec_from_flat(model.d, model.o, model.h, model.rates, {}, "test"),
             whole_shot_spec_from_flat(model.d, model.o, model.h, model.rates,
                                       "test"));
 } // end - TEST(WindowedGraph, FlatMatricesSplitIntoRoundsSlideOverAnyShot)
+
+// A node that states num_rounds gives the model that length, as a
+// dem_chunks model states its own: the split is the one the readout round's
+// width gives, with num_rounds kept, and the graph decodes shots of that
+// length as the reference decodes the model the matrices came from.
+TEST(WindowedGraph, FlatMatricesThatStateNumRoundsKeepTheShotLength) {
+  constexpr std::size_t R = 8; // the matrices' rounds
+  const auto spec = wide_readout_spec();
+  const auto model = flat_model_of(spec, R);
+  const experiment_template tmpl(spec);
+  const auto g = sliding_graph(2, 5);
+  auto of_any_length = spec_from_flat(model.d, model.o, model.h, model.rates,
+                                      wide_rounds_of_any_length(), "test");
+  const auto stated = spec_from_flat(model.d, model.o, model.h, model.rates,
+                                     wide_rounds(R), "test");
+  std::size_t flipped = 0; // shots whose expected value is not zero
+  EXPECT_FALSE(of_any_length.num_rounds.has_value());
+  EXPECT_EQ(stated.num_rounds, std::optional<uint64_t>{R});
+  of_any_length.num_rounds = R;
+  EXPECT_EQ(of_any_length, stated);
+  auto graph = decoding_task_graph::from_topology(
+      split_flat_nodes(model, wide_rounds(R), g), split_flat_edges(g));
+  parallel_window_reference reference(spec, g, R, "single_error_lut");
+  const auto &s = reference.model();
+  for (std::size_t c = 0; c < s.h.size(); ++c) {
+    const auto detectors = detectors_of(s, c);
+    const auto want = reference.decode(detectors).frame;
+    flipped += std::count(want.begin(), want.end(), 1) != 0;
+    EXPECT_EQ(stream_shot(*graph, memory_measurements(tmpl, R, detectors),
+                          graph->get_num_msyn_per_round()),
+              want)
+        << "column " << c;
+  }
+  EXPECT_GT(flipped, 0u);
+} // end - TEST(WindowedGraph, FlatMatricesThatStateNumRoundsKeepTheShotLength)
 
 // With rounds of one width, num_syndromes_per_round alone gives them. The
 // matrices of a six-round experiment then decode as the model they came
@@ -11459,14 +11501,17 @@ TEST(WindowedGraph, FlatMatricesSplitIntoRoundsAreChecked) {
   expect_error(build(model, {{"num_syndromes_per_round", std::size_t{3}}}),
                "node 'ingest' of kind 'ingest': num_syndromes_per_round 3 "
                "does not divide the 32 measurements d_sparse reads; give "
-               "num_rounds for a last round of another width");
+               "num_final_measurements for a last round of another width");
   expect_error(build(model, stated(10, 0)),
                "num_rounds 10 of 4 measurements leave the last round none "
                "of the 32 that d_sparse reads");
   expect_error(build(model, {{"num_rounds", std::size_t{8}}}),
                "num_rounds needs num_syndromes_per_round");
-  expect_error(build(model, stated(0, 5)),
-               "num_final_measurements needs num_rounds");
+  expect_error(build(model, {{"num_final_measurements", std::size_t{5}}}),
+               "num_final_measurements needs num_syndromes_per_round");
+  expect_error(build(model, stated(0, 3)),
+               "a last round of 3 measurements starts at no round of 4: "
+               "d_sparse reads 32 measurements");
   expect_error(build(model, stated(8, 3)),
                "num_final_measurements is 3, but d_sparse reads 4 "
                "measurements of the last round");
@@ -11513,7 +11558,8 @@ TEST(WindowedGraph, AStimDemSplitsIntoRounds) {
         text += " L" + std::to_string(row);
     text += "\n";
   }
-  auto nodes = split_flat_nodes({model.d, {}, {}, {}}, wide_rounds(8), g);
+  auto nodes =
+      split_flat_nodes({model.d, {}, {}, {}}, wide_rounds_of_any_length(), g);
   nodes[0].stim_dem = text;
   auto graph =
       decoding_task_graph::from_topology(std::move(nodes), split_flat_edges(g));

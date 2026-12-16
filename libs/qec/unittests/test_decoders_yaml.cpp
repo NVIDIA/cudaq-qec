@@ -5461,6 +5461,9 @@ TEST(FlatMatricesIntoIngest, RoundsAreChecked) {
       "d_sparse reads");
   expect_parse_error(with("          num_rounds: 5\n"),
                      "ingest: num_rounds needs num_syndromes_per_round");
+  expect_parse_error(
+      with("          num_final_measurements: 1\n"),
+      "ingest: num_final_measurements needs num_syndromes_per_round");
   expect_parse_error(with("          num_syndromes_per_round: 0\n"),
                      "num_syndromes_per_round");
 } // end - TEST(FlatMatricesIntoIngest, RoundsAreChecked)

@@ -351,13 +351,12 @@ windows this way.
   holding the whole shot, which a single window spans. To slide windows
   over such a model, give the ``ingest`` node its rounds:
   ``num_syndromes_per_round``, the measurements in each round, with
-  ``num_rounds`` when the last round has another number, and
-  ``num_final_measurements``, that number, when the last round holds
-  measurements no detector reads. The model is then split into rounds, and
-  the rounds that repeat
-  let a shot have any length. It must have such rounds; each detector may
-  read its own round and the one before, and each fault may flip detectors
-  of its own round and the next.
+  ``num_final_measurements`` when the last round has another number. The
+  model is then split into rounds, and the rounds that repeat let a shot
+  have any length. It must have such rounds; each detector may read its own
+  round and the one before, and each fault may flip detectors of its own
+  round and the next. ``num_rounds`` is the model's, as in ``dem_chunks``:
+  give it when every shot has that many rounds.
 * ``index_offset`` maps window indices: window ``k`` of the edge's
   destination reads window ``k + index_offset`` of its source. Here, B[k]
   receives A[k-1]'s ``forward`` corrections and A[k]'s ``backward`` ones.

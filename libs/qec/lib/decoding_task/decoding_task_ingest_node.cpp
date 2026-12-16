@@ -191,10 +191,11 @@ decoding::config::decoder_schema ingest_params() {
       throw std::runtime_error("ingest: num_rounds needs "
                                "num_syndromes_per_round, the measurements in "
                                "each round before the last");
-    if (p.contains("num_final_measurements") && !p.contains("num_rounds"))
+    if (p.contains("num_final_measurements") &&
+        !p.contains("num_syndromes_per_round"))
       throw std::runtime_error("ingest: num_final_measurements needs "
-                               "num_rounds, which says where the last round "
-                               "starts");
+                               "num_syndromes_per_round, the measurements in "
+                               "each round before the last");
   };
   return schema;
 }

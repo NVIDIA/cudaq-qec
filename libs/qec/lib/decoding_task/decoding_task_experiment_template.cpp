@@ -313,9 +313,12 @@ bool states_flat_rounds(const cudaqx::heterogeneous_map &params) {
 }
 
 // The split takes each fault's detectors and observables, where the
-// matrices list each detector's and observable's faults. It keeps the
-// shot's length, which is dropped here: its bulk repeats, so the model
-// admits any.
+// matrices list each detector's and observable's faults. Without
+// num_rounds the last round starts at the first round boundary that leaves
+// it no more than num_final_measurements of those d_sparse reads, and the
+// shot's length, which the split keeps, is dropped: the bulk repeats, so
+// the model admits any. With num_rounds the model keeps it, as a
+// dem_chunks model that states its num_rounds does.
 dem_chunks_spec
 spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
                const std::vector<std::vector<uint32_t>> &o_sparse,
@@ -327,6 +330,9 @@ spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
   constexpr std::size_t max_observables =
       std::numeric_limits<std::uint64_t>::digits;
   details::round_split_model model;
+  const bool states_rounds = params.contains("num_rounds");
+  const bool states_last = params.contains("num_final_measurements");
+  std::size_t before_last = 0; // rounds before the last
   if (!params.contains("num_syndromes_per_round")) {
     for (const char *key : {"num_rounds", "num_final_measurements"})
       if (params.contains(key))
@@ -352,36 +358,44 @@ spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
   if (per_round == 0)
     throw std::invalid_argument(what +
                                 ": num_syndromes_per_round must be at least 1");
-  if (!params.contains("num_rounds")) {
-    if (params.contains("num_final_measurements"))
-      throw std::invalid_argument(
-          what + ": num_final_measurements needs num_rounds, which says "
-                 "where the last round starts");
+  if (!states_rounds && !states_last) {
     if (read % per_round != 0)
       throw std::invalid_argument(
           what + ": num_syndromes_per_round " + std::to_string(per_round) +
           " does not divide the " + std::to_string(read) +
-          " measurements d_sparse reads; give num_rounds for a last round "
-          "of another width");
+          " measurements d_sparse reads; give num_final_measurements for a "
+          "last round of another width");
     model.round_widths.assign(read / per_round, per_round);
   } else {
-    const auto rounds = params.get<std::size_t>("num_rounds");
-    if (rounds == 0 || rounds - 1 > (read - 1) / per_round)
-      throw std::invalid_argument(
-          what + ": num_rounds " + std::to_string(rounds) + " of " +
-          std::to_string(per_round) +
-          " measurements leave the last round none of the " +
-          std::to_string(read) + " that d_sparse reads");
+    if (states_rounds) {
+      const auto rounds = params.get<std::size_t>("num_rounds");
+      if (rounds == 0 || rounds - 1 > (read - 1) / per_round)
+        throw std::invalid_argument(
+            what + ": num_rounds " + std::to_string(rounds) + " of " +
+            std::to_string(per_round) +
+            " measurements leave the last round none of the " +
+            std::to_string(read) + " that d_sparse reads");
+      before_last = rounds - 1;
+    } else {
+      const auto stated = params.get<std::size_t>("num_final_measurements");
+      if (read > stated)
+        before_last = (read - stated + per_round - 1) / per_round;
+      if (before_last * per_round >= read)
+        throw std::invalid_argument(
+            what + ": a last round of " + std::to_string(stated) +
+            " measurements starts at no round of " + std::to_string(per_round) +
+            ": d_sparse reads " + std::to_string(read) + " measurements");
+    }
     // The last round holds the rest of what d_sparse reads, or, stated,
     // also measurements no detector reads, which the matrices cannot show.
-    const std::size_t rest = read - (rounds - 1) * per_round;
+    const std::size_t rest = read - before_last * per_round;
     const auto last = params.get<std::size_t>("num_final_measurements", rest);
     if (last < rest)
       throw std::invalid_argument(
           what + ": num_final_measurements is " + std::to_string(last) +
           ", but d_sparse reads " + std::to_string(rest) +
           " measurements of the last round");
-    model.round_widths.assign(rounds - 1, per_round);
+    model.round_widths.assign(before_last, per_round);
     model.round_widths.push_back(last);
   } // end - else
   model.error_rates = error_rates;
@@ -401,7 +415,8 @@ spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
     std::sort(sorted.begin(), sorted.end());
   }
   auto spec = details::split_rounds(model, what);
-  spec.num_rounds.reset();
+  if (!states_rounds)
+    spec.num_rounds.reset();
   return spec;
 } // end - spec_from_flat()
 

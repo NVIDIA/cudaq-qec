@@ -244,13 +244,12 @@ struct task_graph_node_config {
   ///
   /// An `ingest` node takes them as one phase holding the whole shot, which
   /// one window spans, or, when its `node_params` state the rounds
-  /// (`num_syndromes_per_round`, with `num_rounds` for a last round of
-  /// another width, which `num_final_measurements` gives when the round
-  /// holds measurements no detector reads), split into a phase per round,
-  /// which windows slide over. Either needs `h_sparse` and `error_rates`, which
-  /// the windows' decoders are built from, or `stim_dem` in place of
-  /// `h_sparse`, `o_sparse` and `error_rates`: the text carries all three, and
-  /// `d_sparse` stays the measurement map.
+  /// (`num_syndromes_per_round`, with `num_final_measurements` for a last
+  /// round of another width, and `num_rounds` when every shot has that many
+  /// rounds), split into a phase per round, which windows slide over. Either
+  /// needs `h_sparse` and `error_rates`, which the windows' decoders are built
+  /// from, or `stim_dem` in place of `h_sparse`, `o_sparse` and `error_rates`:
+  /// the text carries all three, and `d_sparse` stays the measurement map.
   std::vector<std::vector<uint32_t>> d_sparse, o_sparse, h_sparse;
 
   /// Inner decoder plugin name and its constructor parameters. Ignored by a
