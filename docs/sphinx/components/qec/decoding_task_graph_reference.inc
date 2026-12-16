@@ -22,9 +22,10 @@ Node Kinds
    * - ``parallel_window``
      - Decodes streams of any length in windows that decode at the same time.
        See :doc:`/examples_rst/qec/task_graph_parallel_window`.
-   * - ``ingest``, ``decode_window``
+   * - ``ingest``, ``decode_window``, ``predecode_window``
      - The nodes ``parallel_window`` builds: ``ingest`` cuts rounds into
-       windows and ``decode_window`` decodes them.
+       windows and ``decode_window`` decodes them, after ``predecode_window``
+       when the pattern names a ``predecoder``.
    * - ``xor``
      - XORs its inputs: ports ``a`` and ``b``, or ``in_0`` to ``in_{N-1}``
        with ``num_inputs: N``.

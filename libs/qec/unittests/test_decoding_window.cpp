@@ -28,8 +28,9 @@
 // serial pipeline: ingest and the cores, run on raw measurements with
 // windows from the store, decode as the reference does, bit for bit,
 // fires allocate nothing beyond their decoder, a missing residual leaves
-// the imports zero, and what is not a core's window is rejected; and the
-// data artifact store:
+// the imports zero, and what is not a core's window is rejected; a layer
+// of two nodes, whose predecode_window node receives the window its
+// decode_window node decodes; and the data artifact store:
 // sha256, canonical content, shared entries, templates as content, and
 // lookups that never build.
 
@@ -47,6 +48,7 @@
 #include "../lib/decoding_task/decoding_task_ingest_node.h"
 #include "../lib/decoding_task/decoding_task_logical_readout_node.h"
 #include "../lib/decoding_task/decoding_task_parallel_window_pattern.h"
+#include "../lib/decoding_task/decoding_task_predecode_window_core.h"
 #include "cudaq/qec/code.h"
 #include "cudaq/qec/decoder_config_schema.h"
 #include "cudaq/qec/decoding_task_graph.h"
@@ -62,6 +64,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cuda_runtime.h>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -4275,6 +4278,97 @@ TEST(DecodeWindowCore, AMissingResidualIsRejected) {
                                       residual.values.end()));
 } // end - TEST(DecodeWindowCore, AMissingResidualIsRejected)
 
+// A graph reserves a predecode_result's copies by the bytes they own: the
+// detectors and the two vectors its predecoder fills.
+TEST(PredecodeWindowCore, AResultCountsTheVectorsItOwns) {
+  predecode_result result;
+  result.detectors.assign(20, 0);
+  result.estimate.assign(30, 0);
+  result.residual.assign(20, 0);
+  EXPECT_EQ(edge_value_storage<predecode_result>::bytes(result),
+            sizeof(result) + 70);
+  EXPECT_EQ(edge_value_storage<predecode_result>::bytes(predecode_result{}),
+            sizeof(predecode_result));
+}
+
+// A predecode_window core without a predecoder applies a window's receives
+// and hands its detectors on, and a decode_window core decodes what it is
+// handed as it decodes the window and its receives themselves. The core that
+// receives rejects a window missing its residual, and the core that decodes
+// a result that is not its variant's rows.
+TEST(PredecodeWindowCore, HandsOnWhatAFireWouldDecode) {
+  const auto spec = arbitrary_memory_spec(5);
+  const auto g = parallel_graph(layered(2, 1, 3));
+  constexpr std::size_t R = 30; // long enough for a bulk window of B
+  std::mt19937 rng(13);
+  data_artifact_store store;
+  const auto context = store.add_template(spec);
+  for (const auto &layer : g.layers)
+    store.add_windows(context, layer.request);
+  decode_window_core a(store, context, g.layers[0].request, "single_error_lut",
+                       {}, 1);
+  decode_window_core direct(store, context, g.layers[1].request,
+                            "single_error_lut", {}, 1);
+  decode_window_core handed(store, context, g.layers[1].request,
+                            "single_error_lut", {}, 1);
+  // No predecoder: the core only receives.
+  predecode_window_core pre(store, context, g.layers[1].request, "", {},
+                            predecode_variants::all, 1);
+  ingest_core ingest(context,
+                     {{g.layers[0].request, 4}, {g.layers[1].request, 4}});
+  std::vector<std::uint8_t> m(context->measurement_offset(R, R));
+  predecode_result result;
+  for (auto &x : m)
+    x = static_cast<std::uint8_t>(rng() & 1);
+  const ingest_publication *p = nullptr;
+  for (std::size_t at = 0; !p || !p->views[1]; at += ingest.record_limit()) {
+    ASSERT_LT(at + ingest.record_limit(), m.size());
+    ASSERT_EQ(ingest.enqueue(m.data() + at, ingest.record_limit(), false),
+              ingest_status::accepted);
+    while ((p = ingest.poll()) && !p->views[1])
+      ;
+  }
+  const auto &fired = a.fire(0, rows_of(*p->views[0]), {});
+  const auto &residual = fired.sends[a.send_index("backward")];
+  const window_send_value *with[] = {nullptr, &residual};
+  const window_send_value *without[] = {nullptr, nullptr};
+  const auto rows = rows_of(*p->views[1]);
+  const auto bytes = [](std::span<const std::uint8_t> values) {
+    return std::vector<std::uint8_t>(values.begin(), values.end());
+  };
+  ASSERT_NE(std::count(residual.values.begin(), residual.values.end(), 1), 0);
+
+  pre.fire(0, rows, with, result);
+  const auto &want = direct.fire(0, rows, with);
+  const auto &got = handed.fire(0, result);
+  EXPECT_EQ(result.k, rows.k);
+  EXPECT_EQ(result.rounds, rows.rounds);
+  EXPECT_EQ(result.variant, rows.variant);
+  EXPECT_EQ(result.first_row, rows.first_row);
+  EXPECT_EQ(result.detectors, bytes(want.detectors));
+  EXPECT_TRUE(result.estimate.empty());
+  EXPECT_EQ(bytes(got.detectors), bytes(want.detectors));
+  EXPECT_EQ(got.k, want.k);
+  EXPECT_EQ(got.commit, want.commit);
+  EXPECT_EQ(got.solution->estimate, want.solution->estimate);
+  EXPECT_EQ(got.solution->outputs.frame, want.solution->outputs.frame);
+  // Once the result has held a window, receiving one allocates nothing.
+  EXPECT_EQ(
+      allocation_counter::during([&] { pre.fire(0, rows, with, result); }), 0u);
+
+  expect_error([&] { pre.fire(0, rows, without, result); },
+               "predecode_window: window " + std::to_string(p->k) +
+                   " imports " + std::to_string(residual.values.size()) +
+                   " rows, but no residual reaches its imported row 0");
+  pre.fire(0, rows, with, result);
+  result.detectors.pop_back();
+  expect_error([&] { handed.fire(0, result); },
+               "decode_window: window " + std::to_string(p->k) + " holds " +
+                   std::to_string(result.detectors.size()) + " rows, not the " +
+                   std::to_string(result.detectors.size() + 1) +
+                   " of its variant after its receives");
+} // end - TEST(PredecodeWindowCore, HandsOnWhatAFireWouldDecode)
+
 // single_error_lut whose decode() throws while fail_next is set, so a test
 // can fail a fire after it has started rewriting its slot.
 class failing_lut final : public decoder {
@@ -4378,6 +4472,218 @@ public:
       })
 };
 CUDAQ_EXT_PT_REGISTER_TYPE(blind_decoder)
+
+namespace {
+
+// Window 1 of layer A of layered(2, 2, 3) in a 20 round shot of
+// arbitrary_memory_spec(5): a bulk window with buffers, for the predecode
+// tests.
+decoding_window predecode_test_window() {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  return window_from_dem_chunks(tmpl, layered(2, 2, 3).a, 1, 20);
+}
+
+// The detectors @p columns of @p w flip together.
+std::vector<std::uint8_t>
+syndrome_of(const decoding_window &w,
+            std::initializer_list<std::size_t> columns) {
+  const auto h = w.model.h.to_nested_csc();
+  std::vector<std::uint8_t> detectors(w.model.h.num_rows(), 0);
+  for (const auto c : columns)
+    for (const auto row : h[c])
+      detectors[row] ^= 1;
+  return detectors;
+}
+
+} // namespace
+
+// A predecoder's estimate is made hard, and its residual is what the
+// estimate leaves of the detectors: nothing of a fault it finds, and all of
+// them when it finds none. One that does not converge, or a window without
+// one, predecodes nothing.
+TEST(PredecodeWindow, LeavesWhatItsDecoderDoesNotExplain) {
+  const auto w = predecode_test_window();
+  const auto c = w.commit_columns.begin;
+  const auto detectors = syndrome_of(w, {c});
+  const auto lut = make_window_decoder(w, "single_error_lut");
+  const auto blind = make_window_decoder(w, "blind_decoder");
+  std::vector<float_t> syndrome(w.model.h.num_rows());
+  std::vector<std::uint8_t> residual;
+  std::vector<std::uint8_t> estimate;
+  std::vector<std::uint8_t> found(w.model.h.num_cols(), 0);
+  found[c] = 1;
+
+  ASSERT_TRUE(
+      predecode_window(w, lut.get(), detectors, syndrome, residual, estimate));
+  EXPECT_EQ(estimate, found);
+  EXPECT_EQ(residual, std::vector<std::uint8_t>(detectors.size(), 0));
+
+  ASSERT_TRUE(predecode_window(w, blind.get(), detectors, syndrome, residual,
+                               estimate));
+  EXPECT_EQ(estimate, std::vector<std::uint8_t>(found.size(), 0));
+  EXPECT_EQ(residual, detectors);
+
+  blind_decoder::converges = false;
+  EXPECT_FALSE(predecode_window(w, blind.get(), detectors, syndrome, residual,
+                                estimate));
+  blind_decoder::converges = true;
+  EXPECT_TRUE(estimate.empty());
+  EXPECT_TRUE(residual.empty());
+  EXPECT_FALSE(
+      predecode_window(w, nullptr, detectors, syndrome, residual, estimate));
+  EXPECT_TRUE(estimate.empty());
+
+  syndrome.pop_back();
+  expect_error(
+      [&] {
+        predecode_window(w, lut.get(), detectors, syndrome, residual, estimate);
+      },
+      "predecode_window: expected " + std::to_string(detectors.size()) +
+          " detectors and as much scratch");
+} // end - TEST(PredecodeWindow, LeavesWhatItsDecoderDoesNotExplain)
+
+// A predecoded window's estimate is the predecoder's XOR the inner
+// decoder's, which decodes the residual, and it is committed against the
+// window's detectors as one decoder's would be. A zero residual is not
+// decoded at all.
+TEST(PredecodeWindow, TheInnerDecoderFinishesWhatIsLeft) {
+  const auto w = predecode_test_window();
+  const auto c1 = w.commit_columns.begin;
+  const auto c2 = w.commit_columns.end - 1;
+  const auto detectors = syndrome_of(w, {c1, c2});
+  const auto inner = make_window_decoder(w, "single_error_lut");
+  const auto failing = make_window_decoder(w, "failing_lut");
+  auto ws = make_window_workspace(w);
+  std::vector<std::uint8_t> predecoded(w.model.h.num_cols(), 0);
+  predecoded[c1] = 1;
+  ASSERT_NE(syndrome_of(w, {c1}), syndrome_of(w, {c2}));
+
+  // The predecoder found c1; the inner decoder is left c2's detectors.
+  solve_predecoded_window(w, inner.get(), detectors, syndrome_of(w, {c2}),
+                          predecoded, ws);
+  EXPECT_TRUE(ws.solution.converged);
+  EXPECT_TRUE(ws.solution.satisfied);
+  EXPECT_EQ(ws.solution.estimate[c1], 1);
+  EXPECT_EQ(
+      std::count(ws.solution.estimate.begin(), ws.solution.estimate.end(), 1),
+      2);
+  const auto committed = commit_window(w, detectors, ws.solution.estimate);
+  EXPECT_EQ(ws.solution.outputs.frame, committed.frame);
+  EXPECT_EQ(ws.solution.outputs.sends, committed.sends);
+  EXPECT_EQ(ws.solution.outputs.committed, committed.committed);
+
+  // The predecoder found everything: the inner decoder is not asked.
+  failing_lut::fail_next = true;
+  solve_predecoded_window(w, failing.get(), syndrome_of(w, {c1}),
+                          std::vector<std::uint8_t>(detectors.size(), 0),
+                          predecoded, ws);
+  EXPECT_TRUE(ws.solution.satisfied);
+  EXPECT_EQ(std::vector<std::uint8_t>(ws.solution.estimate.begin(),
+                                      ws.solution.estimate.begin() +
+                                          predecoded.size()),
+            predecoded);
+  EXPECT_THROW(solve_predecoded_window(w, failing.get(), detectors,
+                                       syndrome_of(w, {c2}), predecoded, ws),
+               std::runtime_error);
+  failing_lut::fail_next = false;
+
+  predecoded.pop_back();
+  expect_error(
+      [&] {
+        solve_predecoded_window(w, inner.get(), detectors, syndrome_of(w, {c2}),
+                                predecoded, ws);
+      },
+      "solve_predecoded_window: expected " + std::to_string(detectors.size()) +
+          " detectors, as many residual "
+          "rows and " +
+          std::to_string(w.model.h.num_cols()) + " predecoded columns");
+} // end - TEST(PredecodeWindow, TheInnerDecoderFinishesWhatIsLeft)
+
+// A predecode_window core runs its predecoder on the received window and
+// hands on the estimate and what it leaves, and a decode_window core
+// decodes that as the window itself. With variants bulk only a bulk window
+// is predecoded, and a predecoder that does not converge predecodes none.
+TEST(PredecodeWindowCore, PredecodesAReceivedWindow) {
+  const auto spec = arbitrary_memory_spec(5);
+  const auto g = parallel_graph(layered(2, 1, 3));
+  constexpr std::size_t R = 40; // long enough for prefix and bulk windows
+  std::mt19937 rng(17);
+  data_artifact_store store;
+  const auto context = store.add_template(spec);
+  for (const auto &layer : g.layers)
+    store.add_windows(context, layer.request);
+  const auto &request = g.layers[0].request; // A: nothing to receive
+  decode_window_core direct(store, context, request, "single_error_lut", {}, 1);
+  decode_window_core handed(store, context, request, "single_error_lut", {}, 1);
+  predecode_window_core every(store, context, request, "blind_decoder", {},
+                              predecode_variants::all, 1);
+  predecode_window_core bulk(store, context, request, "blind_decoder", {},
+                             predecode_variants::bulk, 1);
+  predecode_window_core counting(store, context, request,
+                                 "allocation_counting_lut", {},
+                                 predecode_variants::all, 1);
+  ingest_core ingest(context, {{request, 4}});
+  std::vector<std::uint8_t> m(context->measurement_offset(R, R));
+  predecode_result result;
+  std::size_t seen_bulk = 0;
+  std::size_t seen_other = 0;
+  for (auto &x : m)
+    x = static_cast<std::uint8_t>(rng() & 1);
+  for (std::size_t at = 0; at + ingest.record_limit() < m.size();
+       at += ingest.record_limit()) {
+    ASSERT_EQ(ingest.enqueue(m.data() + at, ingest.record_limit(), false),
+              ingest_status::accepted);
+    while (const auto *p = ingest.poll()) {
+      if (!p->views[0])
+        continue;
+      const auto rows = rows_of(*p->views[0]);
+      ingest.release(*p->views[0]);
+      const auto &want = direct.fire(0, rows, {});
+      const std::vector<std::uint8_t> detectors(want.detectors.begin(),
+                                                want.detectors.end());
+      (rows.variant.bulk() ? seen_bulk : seen_other) += 1;
+
+      // A blind predecoder finds nothing and leaves every detector.
+      every.fire(0, rows, {}, result);
+      EXPECT_EQ(result.detectors, detectors);
+      EXPECT_EQ(result.residual, detectors);
+      EXPECT_FALSE(result.estimate.empty());
+      EXPECT_EQ(result.estimate,
+                std::vector<std::uint8_t>(result.estimate.size(), 0));
+      const auto &got = handed.fire(0, result);
+      EXPECT_EQ(got.solution->estimate, want.solution->estimate);
+      EXPECT_EQ(got.solution->outputs.frame, want.solution->outputs.frame);
+      EXPECT_EQ(got.solution->satisfied, want.solution->satisfied);
+
+      bulk.fire(0, rows, {}, result);
+      EXPECT_EQ(result.estimate.empty(), !rows.variant.bulk());
+
+      blind_decoder::converges = false;
+      every.fire(0, rows, {}, result);
+      blind_decoder::converges = true;
+      EXPECT_TRUE(result.estimate.empty());
+      EXPECT_TRUE(result.residual.empty());
+
+      // Once the result has held a window, a fire allocates only what its
+      // predecoder's decode() does.
+      counting.fire(0, rows, {}, result);
+      allocation_counting_lut::decode_allocations = 0;
+      const auto fire_allocations = allocation_counter::during(
+          [&] { counting.fire(0, rows, {}, result); });
+      EXPECT_EQ(fire_allocations,
+                allocation_counting_lut::decode_allocations.load());
+    } // end - while(p)
+  } // end - for(at)
+  EXPECT_GT(seen_bulk, 0u);
+  EXPECT_GT(seen_other, 0u);
+
+  // What a decode_window core is handed must fit its variant.
+  result.estimate.assign(3, 0);
+  expect_error([&] { handed.fire(0, result); },
+               "predecode result holds 3 estimates and " +
+                   std::to_string(result.residual.size()) + " residual rows");
+} // end - TEST(PredecodeWindowCore, PredecodesAReceivedWindow)
 
 // verify_residual. With fail, a fire whose solution leaves a detector
 // unexplained records why, naming the window and the first row where H e
@@ -6654,6 +6960,99 @@ void expect_sliding_streams(const task_graph_options &options,
                        sliding_graph(2, 5), record);
 }
 
+// Puts a predecode_window node, of @p in_flight copies, in front of each
+// decode_window node of @p nodes that @p layers names: it takes the node's
+// window and its receives, predecodes with @p predecoder, on its bulk
+// windows alone for @p variants bulk, and hands the node the result. Nodes
+// stay in topological order, each new one just before the node it feeds.
+void predecode_layers(std::vector<task_graph_node_config> &nodes,
+                      std::vector<task_graph_edge> &edges,
+                      const std::vector<std::string> &layers,
+                      std::size_t in_flight, const std::string &predecoder,
+                      const std::string &variants) {
+  std::vector<task_graph_node_config> ordered;
+  for (auto &node : nodes) {
+    task_graph_node_config pre;
+    if (std::find(layers.begin(), layers.end(), node.id) == layers.end()) {
+      ordered.push_back(std::move(node));
+      continue;
+    }
+    pre.id = node.id + ".pre";
+    pre.kind = "predecode_window";
+    pre.max_in_flight = in_flight;
+    pre.decoder_type = predecoder;
+    // The receives are the predecode_window node's.
+    pre.node_params = node.node_params;
+    pre.node_params.insert("residual_from", std::string("parity_check"));
+    if (!variants.empty())
+      pre.node_params.insert("variants", variants);
+    node.node_params = {};
+    for (auto &e : edges)
+      if (e.to_node == node.id)
+        e.to_node = pre.id;
+    edges.push_back({pre.id, "output", node.id, "input"});
+    ordered.push_back(std::move(pre));
+    ordered.push_back(std::move(node));
+  } // end - for(node)
+  nodes = std::move(ordered);
+} // end - predecode_layers()
+
+// The nodes and edges of the pattern over wide_readout_spec(), lowered, with
+// @p in_flight copies of each layer and a predecode_window node of
+// @p pre_in_flight copies in front of each of @p layers, predecoding with
+// @p predecoder.
+struct predecoded_pattern {
+  std::vector<task_graph_node_config> nodes;
+  std::vector<task_graph_edge> edges = pattern_edges();
+  dem_chunks_spec spec = wide_readout_spec();
+  cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                   {"buffer_rounds", std::size_t{1}},
+                                   {"gap_rounds", std::size_t{3}}};
+
+  predecoded_pattern(const std::vector<std::string> &layers,
+                     std::size_t pre_in_flight = 1, std::size_t in_flight = 1,
+                     const std::string &predecoder = "single_error_lut",
+                     const std::string &variants = "") {
+    lower_parallel_window(pattern_node(spec, params, in_flight), nodes, edges);
+    predecode_layers(nodes, edges, layers, pre_in_flight, predecoder, variants);
+  }
+
+  /// The edge into @p node's input @p input.
+  task_graph_edge &edge_into(const std::string &node,
+                             const std::string &input) {
+    return *std::find_if(edges.begin(), edges.end(), [&](const auto &e) {
+      return e.to_node == node && e.to_input == input;
+    });
+  }
+
+  /// The node @p id.
+  task_graph_node_config &node(const std::string &id) {
+    return *std::find_if(nodes.begin(), nodes.end(),
+                         [&](const auto &n) { return n.id == id; });
+  }
+
+  std::unique_ptr<decoding_task_graph>
+  build(const task_graph_options &options = {}) {
+    return decoding_task_graph::from_topology(std::move(nodes),
+                                              std::move(edges), options);
+  }
+};
+
+// A predecoded_pattern built with @p options streams as the reference
+// decodes the pattern, in records of @p record measurements.
+void expect_predecoded_pattern_streams(
+    const task_graph_options &options, std::size_t pre_in_flight,
+    std::size_t in_flight, std::size_t record,
+    const std::vector<std::string> &layers = {"P.A", "P.B"},
+    const std::string &predecoder = "single_error_lut",
+    const std::string &variants = "") {
+  predecoded_pattern p(layers, pre_in_flight, in_flight, predecoder, variants);
+  const auto reference = lowered_graph(p.spec, p.params);
+  auto graph = p.build(options);
+  ASSERT_EQ(graph->get_num_logical_measurements(), 1u);
+  expect_graph_streams(*graph, reference, record);
+}
+
 } // namespace
 
 // The pattern, lowered and built by from_topology, streams through the
@@ -6671,6 +7070,542 @@ TEST(WindowedGraph, StreamsThePatternAsTheReference) {
     EXPECT_NO_THROW(expect_pattern_streams(async, 4, record));
   }
 } // end - TEST(WindowedGraph, StreamsThePatternAsTheReference)
+
+// A layer may be two nodes: a predecode_window node, which takes the layer's
+// window and receives, in front of its decode_window node. Without a
+// predecoder it hands the received window on, so the pattern streams as the
+// reference decodes it: synchronously, and asynchronously with one or four
+// copies of either node, so a pool of one feeds a pool of the other.
+TEST(WindowedGraph, StreamsAPredecodedPatternAsTheReference) {
+  task_graph_options async;
+  async.async_streaming = true;
+  for (const std::size_t record : {std::size_t{0}, std::size_t{5}}) {
+    SCOPED_TRACE("record " + std::to_string(record));
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams({}, 1, 1, record));
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams(async, 1, 1, record));
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams(async, 1, 4, record));
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams(async, 4, 4, record));
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams(async, 4, 1, record));
+  }
+} // end - TEST(WindowedGraph, StreamsAPredecodedPatternAsTheReference)
+
+// The pattern decodes the same whatever the predecoder leaves the inner
+// decoder: a predecoder that finds nothing leaves it every window whole,
+// and one that predecodes only bulk windows leaves it the others.
+TEST(WindowedGraph, StreamsThePatternWhateverThePredecoderLeaves) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const std::vector<std::string> both{"P.A", "P.B"};
+  EXPECT_NO_THROW(
+      expect_predecoded_pattern_streams({}, 1, 1, 0, both, "blind_decoder"));
+  EXPECT_NO_THROW(
+      expect_predecoded_pattern_streams(async, 2, 4, 0, both, "blind_decoder"));
+  EXPECT_NO_THROW(expect_predecoded_pattern_streams(
+      {}, 1, 1, 0, both, "single_error_lut", "bulk"));
+  EXPECT_NO_THROW(expect_predecoded_pattern_streams(
+      async, 2, 4, 0, both, "single_error_lut", "bulk"));
+} // end - TEST(WindowedGraph, StreamsThePatternWhateverThePredecoderLeaves)
+
+namespace {
+
+// The parameters of a pattern over wide_readout_spec() that predecodes with
+// single_error_lut, on bulk windows alone, with two copies of each
+// predecode_window node.
+cudaqx::heterogeneous_map predecoding_pattern_params() {
+  return {{"commit_rounds", std::size_t{2}},
+          {"buffer_rounds", std::size_t{1}},
+          {"gap_rounds", std::size_t{3}},
+          {"predecoder", std::string("single_error_lut")},
+          {"residual_from", std::string("parity_check")},
+          {"predecoder_variants", std::string("bulk")},
+          {"predecoder_max_in_flight", std::size_t{2}}};
+}
+
+} // namespace
+
+// A pattern that names a predecoder lowers a predecode_window node in front
+// of each layer, before the layer's decode_window node: it reads the
+// layer's window port, takes the layer's receives and the predecoder, with
+// its own copies, and feeds the decode_window node, which keeps the inner
+// decoder and no receives.
+TEST(WindowedGraph, PatternLowersItsPredecoder) {
+  cudaqx::heterogeneous_map params{
+      {"commit_rounds", std::size_t{2}},
+      {"buffer_rounds", std::size_t{1}},
+      {"gap_rounds", std::size_t{3}},
+      {"predecoder", std::string("multi_error_lut")},
+      {"residual_from", std::string("parity_check")},
+      {"predecoder_variants", std::string("bulk")},
+      {"predecoder_max_in_flight", std::size_t{2}}};
+  cudaqx::heterogeneous_map lut;
+  std::vector<task_graph_node_config> nodes;
+  auto edges = pattern_edges();
+  std::vector<std::string> ids;
+  lut.insert("lut_error_depth", 1);
+  params.insert("predecoder_params", lut);
+  lower_parallel_window(pattern_node(wide_readout_spec(), params, 4), nodes,
+                        edges);
+  for (const auto &node : nodes)
+    ids.push_back(node.id);
+  EXPECT_EQ(ids, (std::vector<std::string>{"P.ingest", "P.A.pre", "P.A",
+                                           "P.B.pre", "P.B", "P.sum",
+                                           "P.readout", "P.logical"}));
+  for (const std::size_t i : {std::size_t{1}, std::size_t{3}}) {
+    const auto &pre = nodes[i];
+    const auto &layer = nodes[i + 1];
+    SCOPED_TRACE(pre.id);
+    EXPECT_EQ(pre.kind, "predecode_window");
+    EXPECT_EQ(pre.decoder_type, "multi_error_lut");
+    EXPECT_EQ(pre.params.get<int>("lut_error_depth"), 1);
+    EXPECT_EQ(pre.max_in_flight, 2u);
+    EXPECT_EQ(pre.node_params.get<std::string>("residual_from"),
+              "parity_check");
+    EXPECT_EQ(pre.node_params.get<std::string>("variants"), "bulk");
+    EXPECT_EQ(layer.kind, "decode_window");
+    EXPECT_EQ(layer.decoder_type, "single_error_lut");
+    EXPECT_EQ(layer.max_in_flight, 4u);
+    EXPECT_FALSE(layer.node_params.contains("num_receives"));
+  }
+  EXPECT_FALSE(nodes[1].node_params.contains("num_receives"));
+  EXPECT_EQ(nodes[3].node_params.get<std::size_t>("num_receives"), 2u);
+  const auto has = [&](const task_graph_edge &wanted) {
+    return std::find(edges.begin(), edges.end(), wanted) != edges.end();
+  };
+  EXPECT_TRUE(has({"P.ingest", "A", "P.A.pre", "input"}));
+  EXPECT_TRUE(has({"P.A.pre", "output", "P.A", "input"}));
+  EXPECT_TRUE(has({"P.ingest", "B", "P.B.pre", "input"}));
+  EXPECT_TRUE(has({"P.B.pre", "output", "P.B", "input"}));
+  EXPECT_TRUE(has({"P.A", "forward", "P.B.pre", "receive_0", -1}));
+  EXPECT_TRUE(has({"P.A", "backward", "P.B.pre", "receive_1"}));
+  EXPECT_FALSE(has({"P.ingest", "A", "P.A", "input"}));
+} // end - TEST(WindowedGraph, PatternLowersItsPredecoder)
+
+// The pattern with a predecoder streams as the reference decodes the
+// pattern without one, synchronously and with pools of both nodes.
+TEST(WindowedGraph, StreamsThePatternWithItsPredecoder) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const auto spec = wide_readout_spec();
+  const auto params = predecoding_pattern_params();
+  const cudaqx::heterogeneous_map plain{{"commit_rounds", std::size_t{2}},
+                                        {"buffer_rounds", std::size_t{1}},
+                                        {"gap_rounds", std::size_t{3}}};
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pattern_node(spec, params, 4));
+    auto graph = decoding_task_graph::from_topology(std::move(nodes),
+                                                    pattern_edges(), options);
+    ASSERT_EQ(graph->get_num_logical_measurements(), 1u);
+    expect_graph_streams(*graph, lowered_graph(spec, plain), 0);
+  }
+} // end - TEST(WindowedGraph, StreamsThePatternWithItsPredecoder)
+
+// A decoder that finds no fault, as blind_decoder does, and stands for a GPU
+// decoder: `claimed_device` names a device without selecting it, so that a
+// host with one GPU or none can build graphs whose nodes disagree, and each
+// decode counts itself and whether its thread is on another device than the
+// decoder's.
+class device_probe_decoder final : public decoder {
+public:
+  static inline std::atomic<std::size_t> decodes{0};
+  static inline std::atomic<std::size_t> off_device{0};
+  static inline std::atomic<std::size_t> unpinned{0};
+
+  device_probe_decoder(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(inputs, output) {
+    if (params.contains("claimed_device"))
+      cuda_device_id_ = params.get<int>("claimed_device");
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    decoder_result result;
+    int current = -1;
+
+    ++decodes;
+    if (get_cuda_device_id() < 0)
+      ++unpinned;
+    else if (cudaGetDevice(&current) != cudaSuccess ||
+             current != get_cuda_device_id())
+      ++off_device;
+    result.converged = true;
+    result.result.assign(get_block_size(), 0.0);
+    return result;
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      device_probe_decoder,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<device_probe_decoder>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(device_probe_decoder)
+
+// predecoder_params is checked against the predecoder's schema.
+struct device_probe_decoder_schema_registrar {
+  device_probe_decoder_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"device_probe_decoder", {{"claimed_device", k::int32}}});
+  }
+};
+device_probe_decoder_schema_registrar register_device_probe_decoder_schema;
+
+// The pattern's cuda_device_id, which the graph entry puts among the inner
+// decoder's parameters, reaches the predecoder: predecoder_params cannot
+// name a device of its own.
+TEST(WindowedGraph, PatternHandsItsDeviceToThePredecoder) {
+  auto params = predecoding_pattern_params();
+  std::vector<task_graph_node_config> nodes;
+  auto edges = pattern_edges();
+  auto cfg = pattern_node(wide_readout_spec(), params);
+
+  cfg.params.insert("cuda_device_id", 3);
+  lower_parallel_window(std::move(cfg), nodes, edges);
+  for (const std::size_t i : {std::size_t{1}, std::size_t{3}}) {
+    SCOPED_TRACE(nodes[i].id);
+    ASSERT_EQ(nodes[i].kind, "predecode_window");
+    ASSERT_TRUE(nodes[i].params.contains("cuda_device_id"));
+    EXPECT_EQ(nodes[i].params.get<int>("cuda_device_id"), 3);
+    EXPECT_EQ(nodes[i + 1].params.get<int>("cuda_device_id"), 3);
+  }
+  params.insert("predecoder_params",
+                cudaqx::heterogeneous_map{{"cuda_device_id", 5}});
+  EXPECT_THROW(lower_parallel_window(pattern_node(wide_readout_spec(), params),
+                                     nodes, edges),
+               std::runtime_error);
+}
+
+// A graph's device is the one its window nodes' decoders are on, the
+// predecoders' as well as the inner decoders', and nodes on different
+// devices are refused.
+TEST(WindowedGraph, WindowNodesDecideTheGraphsDevice) {
+  const auto built = [](std::optional<int> inner, std::optional<int> pre) {
+    auto params = predecoding_pattern_params();
+    cudaqx::heterogeneous_map pre_params;
+    std::vector<task_graph_node_config> nodes;
+    params.insert("predecoder", std::string("device_probe_decoder"));
+    if (pre)
+      pre_params.insert("claimed_device", *pre);
+    params.insert("predecoder_params", pre_params);
+    params.insert("predecoder_max_in_flight", std::size_t{1});
+    auto cfg =
+        pattern_node(wide_readout_spec(), params, 1, "device_probe_decoder");
+    if (inner)
+      cfg.params.insert("claimed_device", *inner);
+    nodes.push_back(std::move(cfg));
+    return decoding_task_graph::from_topology(std::move(nodes), pattern_edges(),
+                                              {});
+  };
+
+  EXPECT_EQ(built({}, {})->cuda_device_id(), std::nullopt);
+  EXPECT_EQ(built(1, {})->cuda_device_id(), 1);
+  EXPECT_EQ(built({}, 1)->cuda_device_id(), 1);
+  EXPECT_EQ(built(1, 1)->cuda_device_id(), 1);
+  try {
+    (void)built(0, 1)->cuda_device_id();
+    ADD_FAILURE() << "nodes on devices 0 and 1 were accepted";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("nodes disagree on CUDA device"),
+              std::string::npos)
+        << e.what();
+  }
+} // end - TEST(WindowedGraph, WindowNodesDecideTheGraphsDevice)
+
+// A pattern on the highest visible CUDA device, which is not device 0 on a
+// host with several: the graph reports the device, and every predecode of
+// an asynchronous run, on pool workers, is on it.
+TEST(WindowedGraph, StreamsAPredecodedPatternOnItsDevice) {
+  int count = 0;
+  int previous = 0;
+  task_graph_options async;
+  auto params = predecoding_pattern_params();
+  const cudaqx::heterogeneous_map plain{{"commit_rounds", std::size_t{2}},
+                                        {"buffer_rounds", std::size_t{1}},
+                                        {"gap_rounds", std::size_t{3}}};
+  std::vector<task_graph_node_config> nodes;
+
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1)
+    GTEST_SKIP() << "needs a CUDA device";
+  ASSERT_EQ(cudaGetDevice(&previous), cudaSuccess);
+  async.async_streaming = true;
+  params.insert("predecoder", std::string("device_probe_decoder"));
+  auto cfg = pattern_node(wide_readout_spec(), params, 4);
+  cfg.params.insert("cuda_device_id", count - 1);
+  nodes.push_back(std::move(cfg));
+  device_probe_decoder::decodes = 0;
+  device_probe_decoder::off_device = 0;
+  device_probe_decoder::unpinned = 0;
+  {
+    auto graph = decoding_task_graph::from_topology(std::move(nodes),
+                                                    pattern_edges(), async);
+    EXPECT_EQ(graph->cuda_device_id(), count - 1);
+    expect_graph_streams(*graph, lowered_graph(wide_readout_spec(), plain), 0);
+  }
+  EXPECT_GT(device_probe_decoder::decodes.load(), 0u);
+  EXPECT_EQ(device_probe_decoder::unpinned.load(), 0u);
+  EXPECT_EQ(device_probe_decoder::off_device.load(), 0u);
+  // Building a pinned decoder leaves this thread on its device.
+  EXPECT_EQ(cudaSetDevice(previous), cudaSuccess);
+} // end - TEST(WindowedGraph, StreamsAPredecodedPatternOnItsDevice)
+
+// The pattern's predecoder parameters come together: a predecoder declares
+// residual_from, and the others need a predecoder.
+TEST(WindowedGraph, PatternChecksItsPredecoderParameters) {
+  const auto rejection = [](const cudaqx::heterogeneous_map &params) {
+    std::vector<task_graph_node_config> nodes;
+    auto edges = pattern_edges();
+    try {
+      lower_parallel_window(pattern_node(wide_readout_spec(), params), nodes,
+                            edges);
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+    return std::string("lowered");
+  };
+  const auto with =
+      [](std::initializer_list<std::pair<const char *, std::string>> extra) {
+        cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}},
+                                         {"gap_rounds", std::size_t{3}}};
+        for (const auto &[key, value] : extra)
+          params.insert(key, value);
+        return params;
+      };
+  const auto has = [](const std::string &message, const std::string &text) {
+    return message.find(text) != std::string::npos;
+  };
+  auto message = rejection(with({{"predecoder", "single_error_lut"}}));
+  EXPECT_TRUE(has(message, "parallel_window: a predecoder must declare "
+                           "residual_from"))
+      << message;
+  message = rejection(with({{"residual_from", "parity_check"}}));
+  EXPECT_TRUE(has(message, "parallel_window: residual_from is for a "
+                           "predecoder; set predecoder"))
+      << message;
+  message = rejection(with({{"predecoder_variants", "bulk"}}));
+  EXPECT_TRUE(has(message, "parallel_window: predecoder_variants is for a "
+                           "predecoder; set predecoder"))
+      << message;
+  message = rejection(
+      with({{"predecoder", "single_error_lut"}, {"residual_from", "model"}}));
+  EXPECT_TRUE(has(message, "residual_from must be parity_check; got 'model'"))
+      << message;
+  message = rejection(with({{"predecoder", "single_error_lut"},
+                            {"residual_from", "parity_check"},
+                            {"predecoder_variants", "most"}}));
+  EXPECT_TRUE(has(message, "predecoder_variants must be all or bulk; got "
+                           "'most'"))
+      << message;
+  // The predecoder's parameters are checked against its own schema.
+  auto unknown = with(
+      {{"predecoder", "single_error_lut"}, {"residual_from", "parity_check"}});
+  unknown.insert("predecoder_params",
+                 cudaqx::heterogeneous_map{{"no_such_key", 1}});
+  message = rejection(unknown);
+  EXPECT_TRUE(has(message, "Unknown key 'no_such_key'") &&
+              has(message, "predecoder_params"))
+      << message;
+} // end - TEST(WindowedGraph, PatternChecksItsPredecoderParameters)
+
+// A predecode_window node declares what its predecoder returns, which is
+// fault columns, and may limit it to its layer's bulk windows.
+TEST(WindowedGraph, ChecksAPredecodeWindowsParameters) {
+  // The build's message for @p p, which it must reject.
+  const auto rejection = [](predecoded_pattern &p) -> std::string {
+    try {
+      p.build();
+    } catch (const std::exception &e) {
+      return e.what();
+    }
+    return "built";
+  };
+  const auto has = [](const std::string &message, const std::string &text) {
+    return message.find(text) != std::string::npos;
+  };
+  {
+    predecoded_pattern p({"P.A"});
+    p.node("P.A.pre").node_params = {};
+    const auto message = rejection(p);
+    EXPECT_TRUE(has(message, "residual_from") && has(message, "'P.A.pre'"))
+        << message;
+  }
+  {
+    predecoded_pattern p({"P.A"});
+    p.node("P.A.pre").node_params = {{"residual_from", std::string("model")}};
+    const auto message = rejection(p);
+    EXPECT_TRUE(has(message, "residual_from must be 'parity_check' (the "
+                             "predecoder returns fault columns); got 'model'"))
+        << message;
+  }
+  {
+    predecoded_pattern p({"P.A"}, 1, 1, "single_error_lut", "some");
+    const auto message = rejection(p);
+    EXPECT_TRUE(has(message, "variants must be all or bulk; got 'some'"))
+        << message;
+  }
+  {
+    predecoded_pattern p({"P.A"}, 1, 1, "");
+    const auto message = rejection(p);
+    EXPECT_TRUE(has(message, "'P.A.pre'") && message != "built") << message;
+  }
+} // end - TEST(WindowedGraph, ChecksAPredecodeWindowsParameters)
+
+// Either layer alone may be predecoded: A, which receives nothing, or B,
+// whose receives then go to its predecode_window node.
+TEST(WindowedGraph, PredecodesOneLayerOfThePattern) {
+  task_graph_options async;
+  async.async_streaming = true;
+  for (const std::string layer : {"P.A", "P.B"}) {
+    SCOPED_TRACE(layer);
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams({}, 1, 1, 0, {layer}));
+    EXPECT_NO_THROW(expect_predecoded_pattern_streams(async, 2, 4, 0, {layer}));
+  }
+}
+
+// The windows of a predecoded pattern are the pattern's own: the same
+// schedule, each receive named as its layer's decode_window node's, and the
+// same decoders for its layers. Each predecode_window node is listed with a
+// predecoder for every variant it predecodes: one per copy for the bulk,
+// and with variants bulk for no other.
+TEST(WindowedGraph, DescribesAPredecodedPatternAsThePattern) {
+  task_graph_options async;
+  async.async_streaming = true;
+  constexpr std::size_t R = 23; // prefix, bulk and terminal windows
+  predecoded_pattern predecoded({"P.A", "P.B"}, 2, 4);
+  predecoded_pattern bulk_only({"P.A", "P.B"}, 2, 4, "single_error_lut",
+                               "bulk");
+  predecoded_pattern plain({}, 2, 4);
+  const auto got = describe_schedule(std::move(predecoded.nodes),
+                                     std::move(predecoded.edges), async, R);
+  const auto bulk = describe_schedule(std::move(bulk_only.nodes),
+                                      std::move(bulk_only.edges), async, R);
+  const auto want = describe_schedule(std::move(plain.nodes),
+                                      std::move(plain.edges), async, R);
+  // Whether @p d is a predecode_window node's entry.
+  const auto of_stage = [](const variant_decoders &d) {
+    return d.node.ends_with(".pre");
+  };
+  std::vector<variant_decoders> layers;
+  std::vector<variant_decoders> stages;
+  std::vector<variant_decoders> expected;
+  for (const auto &d : got.decoders)
+    (of_stage(d) ? stages : layers).push_back(d);
+  for (const auto &d : want.decoders)
+    expected.push_back({d.node + ".pre", d.variant,
+                        d.variant.bulk() ? std::size_t{2} : std::size_t{1},
+                        d.sha256});
+  ASSERT_FALSE(want.windows.empty());
+  EXPECT_EQ(got.windows, want.windows);
+  EXPECT_EQ(layers, want.decoders);
+  EXPECT_EQ(stages, expected);
+  EXPECT_EQ(got.templates, want.templates);
+  EXPECT_EQ(std::count_if(bulk.decoders.begin(), bulk.decoders.end(), of_stage),
+            2);
+  for (const auto &d : bulk.decoders)
+    if (of_stage(d))
+      EXPECT_TRUE(d.variant.bulk() && d.decoders == 2u) << d.node;
+} // end - TEST(WindowedGraph, DescribesAPredecodedPatternAsThePattern)
+
+// A predecoded layer's windows are in flight in either of its nodes, so a
+// queue left to the graph is sized for the copies of both: with four of
+// each, nine periods of five rounds, where four alone stay within the
+// default 32.
+TEST(WindowedGraph, QueueHoldsBothNodesOfAPredecodedLayer) {
+  task_graph_options async;
+  async.async_streaming = true;
+  predecoded_pattern both({"P.A", "P.B"}, 4, 4);
+  predecoded_pattern neither({}, 4, 4);
+  EXPECT_EQ(both.build(async)->async_queue_capacity(), 45u);
+  EXPECT_EQ(neither.build(async)->async_queue_capacity(), 32u);
+}
+
+// A layer names the stage before its node: its predecode_window node, which
+// reads the layer's window port, or none. Only a decode_window node reads a
+// stage, so a second predecode_window node behind the first is rejected.
+TEST(WindowedGraph, ALayerNamesTheStageBeforeItsNode) {
+  predecoded_pattern p({"P.B"});
+  data_artifact_store store;
+  task_graph_node_config mid;
+
+  const auto layers = validate_window_topology(p.nodes, p.edges, store);
+  ASSERT_EQ(layers.size(), 1u);
+  const auto &of_ingest = layers.at("P.ingest");
+  ASSERT_EQ(of_ingest.size(), 2u);
+  EXPECT_EQ(of_ingest[0].node, "P.A");
+  EXPECT_EQ(of_ingest[0].port, "A");
+  EXPECT_TRUE(of_ingest[0].stages.empty());
+  EXPECT_EQ(of_ingest[1].node, "P.B");
+  EXPECT_EQ(of_ingest[1].port, "B");
+  EXPECT_EQ(of_ingest[1].stages, (std::vector<std::string>{"P.B.pre"}));
+
+  mid.id = "P.B.mid";
+  mid.kind = "predecode_window";
+  p.edge_into("P.B", "input").to_node = "P.B.mid";
+  p.edges.push_back({"P.B.mid", "output", "P.B", "input"});
+  p.nodes.push_back(std::move(mid));
+  expect_error([&] { validate_window_topology(p.nodes, p.edges, store); },
+               "from_topology: predecode_window node 'P.B.mid' is fed by "
+               "'P.B.pre.output', which is not a window port of an ingest "
+               "node");
+} // end - TEST(WindowedGraph, ALayerNamesTheStageBeforeItsNode)
+
+// A stage that is not a layer's last feeds the input of exactly one later
+// stage at the same instance, the first reads an ingest window port, and
+// only the first takes the layer's receives.
+TEST(WindowedGraph, RejectsAMisplacedPredecodeWindow) {
+  {
+    predecoded_pattern p({"P.B"});
+    p.node("P.B").node_params.insert("num_receives", std::size_t{2});
+    expect_error([&] { p.build(); },
+                 "from_topology: decode_window node 'P.B' is fed by "
+                 "predecode_window node 'P.B.pre', so the first node of its "
+                 "layer takes the layer's receives and its num_receives must "
+                 "be 0; it is 2");
+  }
+  {
+    predecoded_pattern p({"P.A"});
+    p.edge_into("P.A.pre", "input").from_node = "P.sum";
+    p.edge_into("P.A.pre", "input").from_output = "output";
+    expect_error([&] { p.build(); },
+                 "from_topology: predecode_window node 'P.A.pre' is fed by "
+                 "'P.sum.output', which is not a window port of an ingest "
+                 "node");
+  }
+  {
+    predecoded_pattern p({"P.A"});
+    p.edge_into("P.A", "input").from_node = "P.ingest";
+    p.edge_into("P.A", "input").from_output = "A";
+    expect_error([&] { p.build(); },
+                 "from_topology: predecode_window node 'P.A.pre' must feed "
+                 "the input of exactly one decode_window node; it feeds 0");
+  }
+  // A stage reads a window port, not itself.
+  {
+    predecoded_pattern p({"P.A"});
+    p.edge_into("P.A", "input").from_node = "P.ingest";
+    p.edge_into("P.A", "input").from_output = "A";
+    p.edge_into("P.A.pre", "input").from_node = "P.A.pre";
+    p.edge_into("P.A.pre", "input").from_output = "output";
+    expect_error([&] { p.build(); },
+                 "from_topology: predecode_window node 'P.A.pre' is fed by "
+                 "'P.A.pre.output', which is not a window port of an ingest "
+                 "node");
+  }
+  {
+    predecoded_pattern p({"P.A"});
+    p.edge_into("P.A", "input").index_offset = -1;
+    expect_error([&] { p.build(); },
+                 "has a nonzero index_offset: a window is fed by the same "
+                 "instance of its predecode_window node");
+  }
+} // end - TEST(WindowedGraph, RejectsAMisplacedPredecodeWindow)
 
 // The pattern's corrections, which get_obs_corrections() returns, never
 // include the logical value; get_logical_measurements() returns the

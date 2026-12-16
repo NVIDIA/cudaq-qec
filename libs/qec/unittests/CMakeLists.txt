@@ -213,7 +213,8 @@ add_executable(test_decoding_window test_decoding_window.cpp)
 target_link_libraries(test_decoding_window PRIVATE GTest::gtest_main
                                            parallel_window_reference
                                            cudaq-qec
-                                           cudaq::cudaq-stim-target)
+                                           cudaq::cudaq-stim-target
+                                           CUDA::cudart)
 set_target_properties(test_decoding_window PROPERTIES
   BUILD_RPATH
     "${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/lib/decoder-plugins")

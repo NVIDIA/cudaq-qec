@@ -45,6 +45,10 @@ parallel_window_requests(const cudaqx::heterogeneous_map &params,
 /// appended to @p out in that order, and their edges, appended to
 /// @p edges. The edge into P's input feeds P.ingest instead, and the edges
 /// from P's output leave P.sum, which carries the corrections. With
+/// `predecoder`, a predecode_window node P.A.pre is added before P.A and
+/// P.B.pre before P.B, with the predecoder and its parameters: each reads
+/// its layer's window port, takes the layer's receives and feeds its
+/// layer's node. With
 /// `output: corrections_and_logical`, P.readout and P.logical are added to
 /// feed the graph's `logical` output; that needs a phase of the template with
 /// m2o_sparse, an edge from P to the graph's output, and no `logical` output

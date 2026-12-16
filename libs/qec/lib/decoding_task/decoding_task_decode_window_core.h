@@ -10,9 +10,9 @@
 // name: the canonical workload, into a slot sized beforehand for every
 // variant. Fires into different slots may run at once. Sends carry their
 // rows' place in the shot, so a receive needs neither instance's model.
-// The checking and applying of a window's receives are functions declared
-// here, apart from the core, so that a node in front of it can take a
-// layer's receives in its place. Never included from a public header.
+// A layer with a predecode_window node hands the core its windows already
+// received; the checking and applying of receives is declared here for
+// both cores. Never included from a public header.
 
 #pragma once
 
@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -75,8 +76,8 @@ inline window_send_value receive_of(const window_send_payload &payload) {
 /// Check that a window of @p variant, spanning @p rounds from shot row
 /// @p first_row, is window @p k of the layer @p request on @p context: its
 /// rounds are the request's zones at k's anchor, clipped to the shot, whose
-/// end a terminal variant gives. Allocates nothing for a window that
-/// passes.
+/// end a terminal variant gives. The decode_window and predecode_window
+/// cores both check a window so. Allocates nothing for a window that passes.
 /// @param span zone_span() of @p request, which a core finds once.
 /// @param kind The node kind the error names.
 /// @throws std::invalid_argument naming @p kind and what differs.
@@ -184,6 +185,16 @@ public:
   const window_fire &fire(std::size_t slot, const window_rows &window,
                           std::span<const window_send_value *const> receives);
 
+  /// Fire the window @p received holds into @p slot, as fire() above does a
+  /// window and its receives: a predecode_window node has applied them,
+  /// and a window it predecoded is finished by solve_predecoded_window().
+  /// @throws std::invalid_argument if the slot does not exist, or the
+  /// window is not this layer's window k, of one of its variants, holding
+  /// every row of that variant and, if predecoded, an estimate for every
+  /// decoder column and a residual for every row; std::logic_error as
+  /// fire() above does.
+  const window_fire &fire(std::size_t slot, const predecode_result &received);
+
   /// Start a new shot: no slot holds a fire, so held() shows none of an
   /// earlier shot's windows.
   void reset();
@@ -210,6 +221,9 @@ public:
   std::size_t num_variants() const { return variants_.size(); }
   /// The slots.
   std::size_t num_slots() const { return fires_.size(); }
+  /// The CUDA device the decoders are pinned to, if any: all are built
+  /// from one set of parameters, so they share it.
+  std::optional<int> cuda_device_id() const;
   /// The most rows send @p s has in any variant.
   std::size_t max_send_rows(std::size_t s) const;
 
@@ -236,10 +250,13 @@ private:
   /// window and what it receives have been checked. @p fill writes its
   /// detectors, one per row of the variant's model, once the variant's
   /// decoder is claimed and the slot is marked unfired.
+  /// @param predecoded The window as a predecode_window node predecoded
+  /// it; null, or with no estimate, for a window that was not.
   template <typename Fill>
   const window_fire &decode(std::size_t slot, std::size_t v, std::int64_t k,
                             round_range rounds, std::size_t first_row,
-                            Fill &&fill);
+                            Fill &&fill,
+                            const predecode_result *predecoded = nullptr);
 
   std::shared_ptr<const experiment_template> context_;
   window_request request_;
