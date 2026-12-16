@@ -1070,7 +1070,10 @@ public:
                                  " has " + std::to_string(col_rows.size()) +
                                  " ones. Must have 1 or 2 ones.");
       }
-      if (enable_correlations_) {
+      // A virtual column is not a fault: its rate is kept out of the
+      // marginals that a matched edge's implied weights divide by.
+      if (enable_correlations_ &&
+          column_roles[col] != column_role::not_a_fault) {
         // The edges that fire together: a graphlike column's own, or a wide
         // column's parts and its remnant edge.
         mechanism.clear();
@@ -1086,7 +1089,7 @@ public:
                 mechanism_edge_of(split.remnant, known_edges, remnant_ids));
         }
         correlations.add_mechanism(error_rate_vec[col], mechanism);
-      } // end - if(enable_correlations_)
+      } // end - if(enable_correlations_ && not virtual)
     } // end - for(col)
     if (enable_correlations_)
       populate_implied_edge_weights(correlations, known_edges, remnant_ids);

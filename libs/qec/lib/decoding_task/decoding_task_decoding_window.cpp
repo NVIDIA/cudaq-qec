@@ -1352,14 +1352,22 @@ namespace {
 // @p fired, whose earlier contents are discarded. A decoder that lists them
 // (fired_column_provider) is asked for the list; another's result is made
 // hard and scanned once. Returns whether it converged; @p what names the
-// caller in an error, which leaves @p fired empty.
+// caller in an error, which leaves @p fired empty, as does a throw from the
+// decoder: the next solve clears the estimate at @p fired, so it must never
+// hold an unchecked list.
 bool decode_columns(const decoding_window &window, decoder &dec,
                     const std::vector<float_t> &syndrome,
                     std::vector<std::uint32_t> &fired, const char *what) {
   const auto columns = window.model.h.num_cols();
   fired.clear();
   if (auto *lister = dynamic_cast<fired_column_provider *>(&dec)) {
-    const bool converged = lister->decode_fired_columns(syndrome, fired);
+    bool converged = false;
+    try {
+      converged = lister->decode_fired_columns(syndrome, fired);
+    } catch (...) {
+      fired.clear();
+      throw;
+    }
     for (const auto c : fired)
       if (c >= columns) {
         fired.clear();

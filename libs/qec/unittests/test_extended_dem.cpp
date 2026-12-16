@@ -3179,9 +3179,10 @@ TEST(ExtendedDemFromCss, NZeroRejectsRowsAndNonEmptyNoise) {
   EXPECT_EQ(dem.num_faults(), 0u);
 }
 
-// All four CSS matrices plus Z and Y faults fill both detector bands and both
-// observable bands.
-TEST(ExtendedDemFromCss, ZyFaultsWriteAllBands) {
+// All four CSS matrices plus Z and Y faults fill both check types of the
+// prev_round band and both observable bands. Data faults persist, so the
+// next_round band holds only measurement errors (none here).
+TEST(ExtendedDemFromCss, ZyFaultsWritePrevBandAndObservables) {
   css_code_matrices code;
   code.hz = sparse_binary_matrix::from_nested_csc(1, 2, {{0}, {0}});
   code.hx = sparse_binary_matrix::from_nested_csc(1, 2, {{0}, {0}});
@@ -3195,14 +3196,14 @@ TEST(ExtendedDemFromCss, ZyFaultsWriteAllBands) {
   ASSERT_EQ(dem.num_faults(), 4u);
   auto dense = dem.H.to_dense();
   auto obs = dem.O.to_dense();
-  // Z on q0 is column 0: X-check at nz=1 in both seam copies.
+  // Z on q0 is column 0: X-check at nz=1 in the prev_round band only.
   EXPECT_EQ(dense.at({1, 0}), 1u);
-  EXPECT_EQ(dense.at({3, 0}), 1u);
-  // Y on q0 is column 2: both checks in both copies, lz on obs 0.
+  EXPECT_EQ(dense.at({3, 0}), 0u);
+  // Y on q0 is column 2: both checks in the prev_round band, lz on obs 0.
   EXPECT_EQ(dense.at({0, 2}), 1u);
   EXPECT_EQ(dense.at({1, 2}), 1u);
-  EXPECT_EQ(dense.at({2, 2}), 1u);
-  EXPECT_EQ(dense.at({3, 2}), 1u);
+  EXPECT_EQ(dense.at({2, 2}), 0u);
+  EXPECT_EQ(dense.at({3, 2}), 0u);
   EXPECT_EQ(obs.at({0, 2}), 1u);
   EXPECT_EQ(obs.at({1, 3}), 1u);
 }

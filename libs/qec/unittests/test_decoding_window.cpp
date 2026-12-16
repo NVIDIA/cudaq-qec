@@ -3074,12 +3074,13 @@ TEST(DecodingWindow, TheDecodeStepAllocatesNothingPerShot) {
 
 // single_error_lut that also lists the columns that fired, counting the
 // decodes it is asked for each way. `extra`, when set, is added to its
-// next list.
+// next list; with `fail`, that list is then abandoned by a throw.
 class listing_lut final : public decoder, public fired_column_provider {
 public:
   static inline std::size_t dense_decodes = 0;
   static inline std::size_t listed_decodes = 0;
   static inline std::optional<std::uint32_t> extra;
+  static inline bool fail = false;
 
   listing_lut(decoder_init inputs, decoder_output_request output,
               const cudaqx::heterogeneous_map &params)
@@ -3102,6 +3103,10 @@ public:
     if (extra)
       columns.push_back(*extra);
     extra.reset();
+    if (fail) {
+      fail = false;
+      throw std::invalid_argument("listing_lut: failed mid-list");
+    }
     return result.converged;
   } // end - decode_fired_columns()
 
@@ -3124,8 +3129,8 @@ CUDAQ_EXT_PT_REGISTER_TYPE(listing_lut)
 // A decoder that lists the columns that fired is asked for the list and
 // not for its dense result, and the window's solution is the one the dense
 // result gives, shot after shot in one workspace. A column listed twice,
-// or one the window does not have, is rejected, and the workspace decodes
-// the next shot as a fresh one does.
+// or one the window does not have, is rejected, as is a list the decoder
+// throws from, and the workspace decodes the next shot as a fresh one does.
 TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList) {
   const auto tmpl =
       std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
@@ -3180,6 +3185,15 @@ TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList) {
       [&] { solve_window(w, listing.get(), detectors_of({c1}), listing_ws); },
       "solve_window: the decoder listed column " + std::to_string(c1) +
           " twice");
+  expect_alike(detectors_of({c2}));
+  // Thrown from with a column the window does not have on its list, which
+  // the next solve would otherwise clear.
+  listing_lut::extra = columns;
+  listing_lut::fail = true;
+  expect_error(
+      [&] { solve_window(w, listing.get(), detectors_of({c1}), listing_ws); },
+      "listing_lut: failed mid-list");
+  EXPECT_TRUE(listing_ws.fired.empty());
   expect_alike(detectors_of({c2}));
 } // end - TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList)
 
