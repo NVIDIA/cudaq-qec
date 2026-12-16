@@ -150,3 +150,24 @@
         - `inner_decoder_name` (string): The name of the inner decoder to use.
         - `inner_decoder_params` (Python dict or C++ `heterogeneous_map`): A
           dictionary of parameters to pass to the inner decoder.
+
+    .. note::
+      **What an inner decoder is told about its window.** Each inner decoder is
+      built from its window's slice of ``H`` and of ``error_rate_vec``. An
+      inner decoder that relates columns to each other needs more, and asks
+      for it by listing ``truncated_columns`` in its parameter schema. It is
+      then also given:
+
+      - the window's columns of ``O``, when the sliding window was given
+        ``O``;
+      - ``truncated_columns``: the indices of the window's columns that
+        cross a round at its edge and have therefore lost some of their
+        detectors.
+
+      Every other inner decoder is constructed exactly as before. The
+      ``pymatching`` decoder asks for both, and needs them for its
+      ``enable_correlations`` option:
+
+      .. literalinclude:: ../../examples/qec/python/sliding_window_correlated.py
+          :language: python
+          :start-after: [Begin Documentation]

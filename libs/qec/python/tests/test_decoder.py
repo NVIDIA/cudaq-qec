@@ -1309,5 +1309,39 @@ def test_pymatching_correlations_reject_invalid_input():
                         enable_correlations=True)
 
 
+def test_pymatching_correlations_window_column_lists():
+    # A windowed decoder names the columns its slice has cut. Column 2 flips
+    # the observable, which no split of its three detectors reproduces: it is
+    # rejected as a whole column and accepted as a truncated one. The lists
+    # arrive from Python as lists or 32-bit integer NumPy arrays.
+    H = np.array([[1, 0, 1], [1, 0, 1], [0, 1, 1]], dtype=np.uint8)
+    O = np.array([[0, 0, 1]], dtype=np.uint8)
+    rates = np.array([0.01, 0.15, 0.1])
+
+    with pytest.raises(ValueError, match="cannot be split"):
+        qec.get_decoder("pymatching",
+                        H,
+                        O=O,
+                        error_rate_vec=rates,
+                        enable_correlations=True)
+    for truncated in ([2], np.array([2], dtype=np.int32)):
+        decoder = qec.get_decoder("pymatching",
+                                  H,
+                                  O=O,
+                                  error_rate_vec=rates,
+                                  enable_correlations=True,
+                                  truncated_columns=truncated)
+        result = decoder.decode(np.ones(3, dtype=np.uint8))
+        np.testing.assert_array_equal(result.result, [1.0, 1.0, 0.0])
+
+    with pytest.raises(ValueError, match="virtual_columns"):
+        qec.get_decoder("pymatching",
+                        H,
+                        O=O,
+                        error_rate_vec=rates,
+                        enable_correlations=True,
+                        virtual_columns=[9])
+
+
 if __name__ == "__main__":
     pytest.main()

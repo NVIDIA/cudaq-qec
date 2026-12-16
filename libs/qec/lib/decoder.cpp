@@ -6,6 +6,7 @@
 #include "cudaq/qec/decoder.h"
 #include "cuda-qx/core/library_utils.h"
 #include "hardware_guards.h"
+#include "cudaq/qec/decoder_config_schema.h"
 #include "cudaq/qec/extended_dem.h"
 #include "cudaq/qec/logger.h"
 #include "cudaq/qec/plugin_loader.h"
@@ -869,5 +870,18 @@ bool decoder_needs_model_matrices(const std::string &decoder_name,
     return true;
   return iter->second.sources.count(source) == 0;
 } // end - decoder_needs_model_matrices()
+
+// The schema is where a decoder already declares the parameters it accepts,
+// so a decoder with no schema, or one that does not list the key, is never
+// handed it.
+bool decoder_takes_window_columns(const std::string &decoder_name) {
+  const auto *schema = decoding::config::find_decoder_schema(decoder_name);
+
+  if (schema == nullptr)
+    return false;
+  return std::any_of(
+      schema->params.begin(), schema->params.end(),
+      [](const auto &spec) { return spec.key == "truncated_columns"; });
+}
 
 } // namespace cudaq::qec
