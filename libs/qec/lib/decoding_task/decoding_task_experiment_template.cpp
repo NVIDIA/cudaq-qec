@@ -10,6 +10,7 @@
 #include "decoding_task_experiment_template.h"
 #include "sparse_dem_from_stim_text.h"
 #include "cudaq/qec/dem_chunks_memory.h"
+#include "cudaq/qec/sparse_binary_matrix.h"
 #include <algorithm>
 #include <limits>
 #include <set>
@@ -408,12 +409,14 @@ spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
   for (std::size_t observable = 0; observable < o_sparse.size(); ++observable)
     for (const auto fault : o_sparse[observable])
       model.fault_observables[fault] |= std::uint64_t{1} << observable;
-  // The split takes each detector's measurements in ascending order.
-  for (const auto &row : d_sparse) {
-    auto &sorted =
-        model.detector_measurements.emplace_back(row.begin(), row.end());
-    std::sort(sorted.begin(), sorted.end());
-  }
+  // The split takes each detector's measurements ascending, each once. One
+  // that a row repeats cancels in pairs, as in a plain flat decoder's map;
+  // `read` counted them before they cancel.
+  for (const auto &row :
+       sparse_binary_matrix::from_nested_csr(d_sparse.size(), read, d_sparse)
+           .canonicalize()
+           .to_nested_csr())
+    model.detector_measurements.emplace_back(row.begin(), row.end());
   auto spec = details::split_rounds(model, what);
   if (!states_rounds)
     spec.num_rounds.reset();

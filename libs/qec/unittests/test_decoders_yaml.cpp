@@ -5408,6 +5408,27 @@ decoders:
 )";
 }
 
+// A graph built from flat_rounds_yaml()'s model streams, and corrects a
+// data fault in any round of shots of three to nine rounds.
+void expect_flat_rounds_corrected(cudaq::qec::decoding_task_graph &graph) {
+  ASSERT_TRUE(graph.supports_streaming())
+      << graph.streaming_incompatibility_reason();
+  for (std::size_t rounds = 3; rounds <= 9; ++rounds)
+    for (std::size_t from = 0; from < rounds; ++from) {
+      SCOPED_TRACE("rounds " + std::to_string(rounds) + ", from " +
+                   std::to_string(from));
+      // A data fault in round `from` flips the check from then on.
+      graph.reset_decoder();
+      for (std::size_t r = 0; r < rounds; ++r) {
+        const std::uint8_t check = r >= from;
+        graph.enqueue_syndrome(&check, 1,
+                               r + 1 == rounds ? cudaq::qec::round_type::FINAL
+                                               : cudaq::qec::round_type::BULK);
+      }
+      EXPECT_EQ(graph.get_obs_corrections()[0], 1);
+    }
+} // end - expect_flat_rounds_corrected()
+
 } // namespace
 
 // An ingest node that states the rounds of its decoder's flat matrices
@@ -5421,27 +5442,26 @@ TEST(FlatMatricesIntoIngest, SplitIntoRoundsFromYaml) {
   const auto parsed =
       cfg::multi_decoder_config::from_yaml_str(flat_rounds_yaml());
   auto graph = build_task_graph(parsed.decoders.at(0));
-  ASSERT_TRUE(graph->supports_streaming())
-      << graph->streaming_incompatibility_reason();
-  for (std::size_t rounds = 3; rounds <= 9; ++rounds)
-    for (std::size_t from = 0; from < rounds; ++from) {
-      SCOPED_TRACE("rounds " + std::to_string(rounds) + ", from " +
-                   std::to_string(from));
-      // A data fault in round `from` flips the check from then on.
-      graph->reset_decoder();
-      for (std::size_t r = 0; r < rounds; ++r) {
-        const std::uint8_t check = r >= from;
-        graph->enqueue_syndrome(&check, 1,
-                                r + 1 == rounds ? cudaq::qec::round_type::FINAL
-                                                : cudaq::qec::round_type::BULK);
-      }
-      EXPECT_EQ(graph->get_obs_corrections()[0], 1);
-    }
+  expect_flat_rounds_corrected(*graph);
 
   const auto store = fill_data_artifact_store(parsed, ".");
   EXPECT_EQ(records_of(store, "dem_chunks").size(), 1u);
   EXPECT_FALSE(records_of(store, "window").empty());
 } // end - TEST(FlatMatricesIntoIngest, SplitIntoRoundsFromYaml)
+
+// A measurement that a detector's row repeats cancels in pairs, as in a
+// plain flat decoder's map: read three times it is read once, and the model
+// splits and decodes as flat_rounds_yaml()'s does.
+TEST(FlatMatricesIntoIngest, RepeatedMeasurementsCancelWhenSplit) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  auto yaml = flat_rounds_yaml();
+  const std::string once = "D_sparse: [0, -1,";
+  yaml.replace(yaml.find(once), once.size(), "D_sparse: [0, 0, 0, -1,");
+  auto graph = build_task_graph(
+      cfg::multi_decoder_config::from_yaml_str(yaml).decoders.at(0));
+  expect_flat_rounds_corrected(*graph);
+}
 
 // A node's rounds must fit its matrices, and a decoder described by
 // dem_chunks gives its rounds itself.
