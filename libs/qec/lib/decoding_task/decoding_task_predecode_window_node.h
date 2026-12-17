@@ -129,4 +129,19 @@ private:
   std::vector<std::optional<std::int64_t>> guaranteed_;
 };
 
+/// What a predecoder returns, from a `residual_from` @p value: the one
+/// place its spellings are listed, for the node's schema and factory and
+/// for a pattern that passes the parameter on.
+/// @param where What the error names: the node or the pattern.
+/// @throws std::invalid_argument naming @p where if @p value is neither
+/// `parity_check` nor `model`.
+predecode_form parse_residual_from(const std::string &value,
+                                   const std::string &where);
+
+/// parse_residual_from() for a schema's validate hook, which reports a bad
+/// parameter as validate_custom_args() does.
+/// @throws std::runtime_error with parse_residual_from()'s message.
+predecode_form validate_residual_from(const std::string &value,
+                                      const std::string &where);
+
 } // namespace cudaq::qec

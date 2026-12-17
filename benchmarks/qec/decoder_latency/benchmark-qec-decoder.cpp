@@ -37,8 +37,16 @@
 //   benchmark-qec-decoder --decoders <decoder> --param num_threads=4 \
 //     --decoder_instances 4 --instance_core_base 8 --instance_core_width 4
 //
+//   benchmark-qec-decoder --decoders pymatching --mode stream \
+//     --executions parallel-window-async \
+//     --pattern_param predecoder=pymatching \
+//     --pattern_param residual_from=parity_check \
+//     --pattern_param predecoder_params.merge_strategy=smallest_weight
+//
 // Values for --param are auto-typed: "true"/"false" -> bool,
-// digits -> uint64, decimal -> double, otherwise -> string.
+// digits -> uint64, decimal -> double, otherwise -> string. Values for
+// --pattern_param take the type the parallel_window pattern's schema declares
+// for them; a dotted path names a parameter inside a nested section.
 
 #include "benchmark_instance_pool.h"
 #include "stim.h"
@@ -49,17 +57,20 @@
 #include "cudaq/qec/extended_dem.h"
 #include "cudaq/qec/sparse_binary_matrix.h"
 #include <algorithm>
+#include <any>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -219,6 +230,9 @@ struct options {
   // A decoder that runs first on every parallel window; empty for none. It
   // returns fault columns, and the window's decoder decodes what it leaves.
   std::string predecoder;
+  // --pattern_param values, PATH -> text: parameters of the parallel_window
+  // pattern, applied after the layout options and --predecoder.
+  std::map<std::string, std::string> pattern_params;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
   cudaq::qec::decode_result_type output =
@@ -326,6 +340,10 @@ void print_usage(const char *argv0) {
       << "  --predecoder NAME          decoder that runs first on every\n"
       << "                             parallel window, returning the faults\n"
       << "                             it finds (default: none)\n"
+      << "  --pattern_param PATH=VALUE any parallel_window parameter, typed\n"
+      << "                             by the pattern's schema; a.b names b\n"
+      << "                             in section a (repeatable; overrides\n"
+      << "                             the layout options and --predecoder)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -536,6 +554,20 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
         return false;
       }
       opts.extra_params.push_back({val.substr(0, eq), val.substr(eq + 1)});
+    } else if (arg == "--pattern_param") {
+      const auto eq = val.find('=');
+      if (eq == std::string::npos || eq == 0) {
+        std::cerr << "error: --pattern_param requires PATH=VALUE format\n";
+        exit_code = 1;
+        return false;
+      }
+      if (!opts.pattern_params.emplace(val.substr(0, eq), val.substr(eq + 1))
+               .second) {
+        std::cerr << "error: --pattern_param " << val.substr(0, eq)
+                  << " is given twice\n";
+        exit_code = 1;
+        return false;
+      }
     } else {
       std::cerr << "error: unknown option " << typed << "\n";
       print_usage(argv[0]);
@@ -1205,6 +1237,126 @@ void insert_typed(cudaqx::heterogeneous_map &m, const std::string &key,
   m.insert(key, val);
 }
 
+// Refuse a --pattern_param value: @p path was given @p text where
+// @p expected is wanted.
+[[noreturn]] void reject_pattern_param(const std::string &path,
+                                       const std::string &text,
+                                       const std::string &expected) {
+  throw std::invalid_argument("--pattern_param " + path + "=" + text +
+                              ": expected " + expected);
+}
+
+// Insert @p text under @p spec's key in @p params as the kind stores it.
+// @p path names the parameter in a message.
+// Throws std::invalid_argument for text the kind cannot hold, for a list
+// kind, and for a section, which has no value of its own.
+void insert_as_kind(cudaqx::heterogeneous_map &params,
+                    const cudaq::qec::decoding::config::param_spec &spec,
+                    const std::string &path, const std::string &text) {
+  namespace cfg = cudaq::qec::decoding::config;
+  std::size_t used = 0;
+  switch (spec.kind) {
+  case cfg::param_kind::boolean:
+    if (text != "true" && text != "false")
+      reject_pattern_param(path, text, "true or false");
+    params.insert(spec.key, text == "true");
+    return;
+  case cfg::param_kind::string:
+    params.insert(spec.key, text);
+    return;
+  case cfg::param_kind::int32:
+  case cfg::param_kind::uint64:
+  case cfg::param_kind::f64:
+    break;
+  case cfg::param_kind::subschema:
+  case cfg::param_kind::discriminated:
+    reject_pattern_param(
+        path, text, "a parameter inside this section, as " + path + ".NAME");
+  default:
+    reject_pattern_param(path, text,
+                         "a single value; list parameters are not supported");
+  } // end - switch(kind)
+  // std::stoull would read a negative number as a large one.
+  if (spec.kind == cfg::param_kind::uint64 && text.starts_with('-'))
+    reject_pattern_param(path, text, "an unsigned integer");
+  try {
+    if (spec.kind == cfg::param_kind::int32)
+      params.insert(spec.key, std::stoi(text, &used));
+    else if (spec.kind == cfg::param_kind::uint64)
+      params.insert(spec.key,
+                    static_cast<std::size_t>(std::stoull(text, &used)));
+    else
+      params.insert(spec.key, std::stod(text, &used));
+  } catch (const std::logic_error &) {
+    // Not a number, or out of the kind's range.
+    used = text.size() + 1;
+  }
+  if (used != text.size())
+    reject_pattern_param(path, text, "a number");
+} // end - insert_as_kind()
+
+// Set @p leaves, PATH -> text, in @p params as @p schema types them. A path
+// a.b sets b in section a, whose own schema types it: the one its entry
+// names or, for a discriminated section, the one registered under the value
+// of its discriminator, which is read from @p params and so may be set by
+// another leaf or by the caller. A section replaces one already present.
+// With no schema, values are auto-typed as --param's are.
+// @p prefix is the path of @p params itself, for messages.
+// Throws std::invalid_argument for a parameter the schema does not have, a
+// section named as a value or a value as a section, and a discriminated
+// section whose discriminator is not set.
+void set_schema_params(
+    cudaqx::heterogeneous_map &params,
+    const cudaq::qec::decoding::config::decoder_schema *schema,
+    const std::map<std::string, std::string> &leaves,
+    const std::string &prefix = {}) {
+  namespace cfg = cudaq::qec::decoding::config;
+  std::map<std::string, std::map<std::string, std::string>> sections;
+  const auto spec_of = [schema, &prefix](const std::string &key) {
+    const auto found =
+        std::find_if(schema->params.begin(), schema->params.end(),
+                     [&key](const cfg::param_spec &s) { return s.key == key; });
+    if (found == schema->params.end())
+      throw std::invalid_argument("--pattern_param: " + schema->name +
+                                  " has no parameter '" + prefix + key + "'");
+    return *found;
+  };
+  // Values first, so a section may precede its discriminator on the command
+  // line.
+  for (const auto &[path, text] : leaves) {
+    const auto dot = path.find('.');
+    if (dot != std::string::npos)
+      sections[path.substr(0, dot)].emplace(path.substr(dot + 1), text);
+    else if (schema)
+      insert_as_kind(params, spec_of(path), prefix + path, text);
+    else
+      insert_typed(params, path, text);
+  }
+  for (const auto &[key, children] : sections) {
+    cudaqx::heterogeneous_map section;
+    std::string schema_name;
+    if (!schema)
+      throw std::invalid_argument("--pattern_param " + prefix + key +
+                                  ".*: no schema describes this section");
+    const auto spec = spec_of(key);
+    if (spec.kind == cfg::param_kind::subschema) {
+      schema_name = spec.subschema;
+    } else if (spec.kind == cfg::param_kind::discriminated) {
+      if (!params.contains(spec.discriminator))
+        throw std::invalid_argument("--pattern_param " + prefix + key +
+                                    ".* needs " + prefix + spec.discriminator);
+      schema_name = spec.discriminator_prefix +
+                    params.get<std::string>(spec.discriminator);
+    } else {
+      throw std::invalid_argument("--pattern_param " + prefix + key +
+                                  " is a value, not a section");
+    }
+    set_schema_params(section, cfg::find_decoder_schema(schema_name), children,
+                      prefix + key + ".");
+    params.insert(key, section);
+  } // end - for(section)
+} // end - set_schema_params()
+
 // True for a --param value that means numeric zero, the sentinel decoders use
 // for "size this yourself".
 bool spells_zero(const std::string &val) {
@@ -1842,6 +1994,64 @@ std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
       graph_options);
 } // end - make_sliding_graph()
 
+// The parallel_window node's parameters at distance @p d: the layout
+// options, where an unset one takes the app examples' d committed rounds,
+// d buffer rounds or gaps of 3d, then --predecoder, then --pattern_param,
+// which overrides both. The graph and the run summary both read them here.
+// Throws std::invalid_argument for a --pattern_param the schema refuses.
+cudaqx::heterogeneous_map parallel_window_params(const options &opts,
+                                                 std::size_t d) {
+  const auto or_default = [](std::size_t value, std::size_t fallback) {
+    return value != 0 ? value : fallback;
+  };
+  cudaqx::heterogeneous_map params{
+      {"commit_rounds", or_default(opts.commit_rounds, d)},
+      {"buffer_rounds", or_default(opts.buffer_rounds, d)},
+      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
+      {"output", std::string("corrections")}};
+  if (!opts.predecoder.empty()) {
+    params.insert("predecoder", opts.predecoder);
+    params.insert("residual_from", std::string("parity_check"));
+  }
+  // Last, so that they override the layout options and --predecoder.
+  set_schema_params(
+      params, cudaq::qec::task_graph_node_params_schema("parallel_window"),
+      opts.pattern_params);
+  return params;
+} // end - parallel_window_params()
+
+// @p params as KEY=VALUE pairs sorted by key, a section as KEY={...}, for
+// the run summary. A value of a type no parameter here takes prints as ?.
+std::string describe_params(const cudaqx::heterogeneous_map &params) {
+  std::vector<std::pair<std::string, const std::any *>> entries;
+  std::string out;
+  for (const auto &[key, value] : params)
+    entries.emplace_back(key, &value);
+  std::sort(entries.begin(), entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  for (const auto &[key, value] : entries) {
+    std::string text = "?";
+    if (const auto *s = std::any_cast<std::string>(value)) {
+      text = *s;
+    } else if (const auto *b = std::any_cast<bool>(value)) {
+      text = *b ? "true" : "false";
+    } else if (const auto *u = std::any_cast<std::size_t>(value)) {
+      text = std::to_string(*u);
+    } else if (const auto *i = std::any_cast<int>(value)) {
+      text = std::to_string(*i);
+    } else if (const auto *f = std::any_cast<double>(value)) {
+      std::ostringstream os;
+      os << *f;
+      text = os.str();
+    } else if (const auto *m =
+                   std::any_cast<cudaqx::heterogeneous_map>(value)) {
+      text = "{" + describe_params(*m) + "}";
+    }
+    out += (out.empty() ? "" : " ") + key + "=" + text;
+  } // end - for(entry)
+  return out;
+} // end - describe_params()
+
 // A guard sliding window over the per-round chunks, written out: windows
 // commit c rounds between b buffer rounds on each side, one every c rounds,
 // with an open input at @p prior and no sends, so they decode independently;
@@ -1880,10 +2090,10 @@ make_guard_graph(const dem_matrices &matrices, const std::string &decoder_type,
 } // end - make_guard_graph()
 
 // One parallel_window node over the per-round chunks, or the sliding window
-// a sliding-window or guard-window row names, decoding
-// each window with the point's decoder and reporting observable corrections. An
-// unset layout takes the app examples' d committed rounds, d buffer rounds, and
-// gaps of 3d.
+// a sliding-window or guard-window row names, decoding each window with the
+// point's decoder and reporting observable corrections. An unset layout
+// takes the app examples' d committed rounds, d buffer rounds, and gaps of
+// 3d; --pattern_param applies to the parallel_window node only.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
@@ -1926,15 +2136,7 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
         *std::max_element(matrices.priors.begin(), matrices.priors.end()),
         node.max_in_flight, graph_options);
   }
-  node.node_params = cudaqx::heterogeneous_map{
-      {"commit_rounds", or_default(opts.commit_rounds, d)},
-      {"buffer_rounds", or_default(opts.buffer_rounds, d)},
-      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
-      {"output", std::string("corrections")}};
-  if (!opts.predecoder.empty()) {
-    node.node_params.insert("predecoder", opts.predecoder);
-    node.node_params.insert("residual_from", std::string("parity_check"));
-  }
+  node.node_params = parallel_window_params(opts, d);
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},
@@ -2311,17 +2513,36 @@ int main(int argc, char **argv) {
               ? "chunks"
               : "matrices")
       << "\n";
+  // Windows as their graphs are built: a parallel window's parameters after
+  // --pattern_param, which a sliding or guard window does not take.
+  const auto rounds_or_d = [](std::size_t value) {
+    return value != 0 ? std::to_string(value) : std::string("d");
+  };
+  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_sliding))
+    std::cout << "sliding windows: commit=" << rounds_or_d(opts.commit_rounds)
+              << "  buffer=" << rounds_or_d(opts.buffer_rounds) << "\n";
+  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_guard))
+    std::cout << "guard windows: commit=" << rounds_or_d(opts.commit_rounds)
+              << "  buffer=" << rounds_or_d(opts.buffer_rounds)
+              << "  max_in_flight=" << opts.max_in_flight << " (async)\n";
   if (std::any_of(opts.executions.begin(), opts.executions.end(),
-                  is_windowed)) {
-    const auto rounds_or_d = [](std::size_t value, const char *fallback) {
-      return value != 0 ? std::to_string(value) : std::string(fallback);
-    };
-    std::cout << "windows: commit=" << rounds_or_d(opts.commit_rounds, "d")
-              << "  buffer=" << rounds_or_d(opts.buffer_rounds, "d")
-              << "  gap=" << rounds_or_d(opts.gap_rounds, "3d")
-              << " (parallel)  max_in_flight=" << opts.max_in_flight
-              << " (async: not sequential)\n";
-  }
+                  [](execution_kind e) {
+                    return is_windowed(e) && !is_sliding(e) && !is_guard(e);
+                  })) {
+    std::cout << "parallel windows: max_in_flight=" << opts.max_in_flight
+              << " (async)\n";
+    // Described before printing, so a refused --pattern_param fails the run
+    // here rather than partway through a line or the sweep.
+    try {
+      for (const auto d : opts.distances) {
+        const auto described = describe_params(parallel_window_params(opts, d));
+        std::cout << "  d=" << d << ": " << described << "\n";
+      }
+    } catch (const std::invalid_argument &e) {
+      std::cerr << "error: " << e.what() << "\n";
+      return 1;
+    }
+  } // end - if(parallel windows)
   std::cout << "instances: ";
   for (std::size_t i = 0; i < opts.instances_list.size(); ++i)
     std::cout << (i ? ", " : "") << opts.instances_list[i];

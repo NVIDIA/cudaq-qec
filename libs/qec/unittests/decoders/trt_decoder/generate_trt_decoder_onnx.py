@@ -92,6 +92,17 @@ def main():
         os.path.join(args.out_dir, "trt_predecoder_identity.onnx"),
         syndrome_size=3,
     )
+    # The bulk windows of the parallel_window pattern in test_decoding_window:
+    # 4 detectors a round, layer A over 4 rounds and layer B over 4 rounds
+    # and 1 imported round.
+    make_predecoder_identity_model(
+        os.path.join(args.out_dir, "trt_window_predecoder_a.onnx"),
+        syndrome_size=16,
+    )
+    make_predecoder_identity_model(
+        os.path.join(args.out_dir, "trt_window_predecoder_b.onnx"),
+        syndrome_size=20,
+    )
 
 
 if __name__ == "__main__":
