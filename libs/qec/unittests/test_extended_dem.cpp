@@ -8,13 +8,13 @@
 //
 // The central invariant under test:
 //   dem_close(dem_stitch_all(T one-round chunks)) ==
-//   dem_from_css_matrices(code, noise, T)
+//   flat_rounds_only(code, noise, T)
 //
 // Additional cases:
 //   - One-round chunk structure (in_syndrome == out_syndrome, no interior)
 //   - Stitch dimensions (interior grows by one seam per stitch)
 //   - Tag validation (mismatched tags throw)
-//   - dem_close() row ordering matches monolithic model
+//   - dem_close() row ordering matches flat_rounds_only()
 //   - Per-qubit noise propagates correctly through stitch
 
 #include "task_graph_test_fixtures.h"
@@ -66,9 +66,8 @@ css_noise_params px_only(double p) {
   return n;
 }
 
-// dem_from_css_matrices() without the data readout: drop the readout band and
-// the readout fault columns. Valid for codes with only Z checks and Z
-// logicals (rep3), where no other row or column differs from the chunks.
+// dem_from_css_matrices() without the readout band and the readout columns.
+// Valid only for codes with only Z checks and Z logicals (rep3).
 detector_error_model flat_rounds_only(const css_code_matrices &code,
                                       const css_noise_params &noise,
                                       std::size_t num_rounds = 1) {
@@ -246,10 +245,10 @@ TEST(ExtendedDem, Stitch_TreeFoldMatchesLeftFold) {
 
 // ---------------------------------------------------------------------------
 // dem_close() — invariant: dem_close(dem_stitch_all(T)) ==
-// dem_from_css_matrices(T)
+// flat_rounds_only(T)
 // ---------------------------------------------------------------------------
 
-// T=1: close of a single chunk == single-round monolithic DEM.
+// T=1: close of a single chunk == flat_rounds_only(code, noise, 1).
 TEST(ExtendedDem, Close_T1_MatchesMonolithic) {
   css_code_matrices code = rep3();
   css_noise_params noise = px_only(0.01);
@@ -268,7 +267,7 @@ TEST(ExtendedDem, Close_T1_MatchesMonolithic) {
 }
 
 // T=2: dem_close(dem_stitch(c0, c1, seam_name::next_round,
-// seam_name::prev_round)) == dem_from_css_matrices(code, noise, 2).
+// seam_name::prev_round)) == flat_rounds_only(code, noise, 2).
 TEST(ExtendedDem, Close_T2_MatchesMonolithic) {
   css_code_matrices code = rep3();
   css_noise_params noise = px_only(0.01);
@@ -456,7 +455,7 @@ TEST(ExtendedDem, CloseAll_T4_MatchesCloseStitchAll) {
   EXPECT_EQ(via_close_all.error_rates, via_stitch.error_rates);
 }
 
-// dem_close_all output matches dem_from_css_matrices for the same T rounds.
+// dem_close_all output matches flat_rounds_only for the same T rounds.
 TEST(ExtendedDem, CloseAll_T5_MatchesMonolithic) {
   css_code_matrices code = rep3();
   css_noise_params noise = px_only(0.01);
@@ -511,7 +510,7 @@ TEST(ExtendedDem, MeasurementErrors_OneRoundDemChunk_ExtraColumns) {
   EXPECT_EQ(obs_dense.at({0, 1}), 0u);
 }
 
-// dem_close_all on T pm-only chunks must match dem_from_css_matrices(T, pm).
+// dem_close_all on T pm-only chunks must match flat_rounds_only(T, pm).
 TEST(ExtendedDem, MeasurementErrors_CloseAll_MatchesMonolithic) {
   css_noise_params noise;
   noise.pm = 0.005;
@@ -2817,7 +2816,7 @@ TEST(ExtendedDemNoiseValidation, RejectsBadPerElementRates) {
                std::invalid_argument);
 
   css_noise_params per_check;
-  per_check.pm_per_check = {0.01, 2.0};
+  per_check.pm_per_check = {0.01, 2.0, 0.0, 0.0, 0.0};
   EXPECT_THROW(extended_dem_from_css_matrices(rep3(), per_check),
                std::invalid_argument);
 }
@@ -2830,18 +2829,17 @@ TEST(ExtendedDemNoiseValidation, AcceptsTheEndpointsOfTheUnitInterval) {
   EXPECT_NO_THROW(extended_dem_from_css_matrices(rep3(), css_noise_params{}));
 }
 
-// pm_per_check is sized by checks, not qubits, so its message must say so --
-// the two dimensions differ and a wrong one sends the reader to the wrong
-// field.
-TEST(ExtendedDemNoiseValidation, PerCheckLengthErrorNamesTheCheckCount) {
+// pm_per_check is sized by measurements (checks, then data readouts), not
+// qubits, so its message must say so.
+TEST(ExtendedDemNoiseValidation, PerCheckLengthErrorNamesTheMeasurementCount) {
   css_noise_params noise;
-  noise.pm_per_check = {0.01}; // rep3 has 2 checks
+  noise.pm_per_check = {0.01, 0.01}; // rep3 has 2 checks and 3 data readouts
   try {
     extended_dem_from_css_matrices(rep3(), noise);
     ADD_FAILURE() << "expected a length mismatch";
   } catch (const std::invalid_argument &error) {
     const std::string message = error.what();
-    EXPECT_NE(message.find("n_checks"), std::string::npos) << message;
+    EXPECT_NE(message.find("n_measurements"), std::string::npos) << message;
     EXPECT_EQ(message.find("n_qubits"), std::string::npos) << message;
   }
 }

@@ -178,7 +178,7 @@ TEST(DemConstruction, XAndZErrors_Dimensions) {
   EXPECT_EQ(dem.num_error_mechanisms(), 3u);
 }
 
-TEST(DemConstruction, XAndZErrors_ZFaultColumns) {
+TEST(DemConstruction, XAndZErrors_XBasis_OnlyZOnQ0HasColumn) {
   css_code_matrices code = rep3_z_basis_matrices();
   code.lx = sparse_binary_matrix::from_nested_csc(1, 3, {{0}, {}, {}});
   css_noise_params noise;
@@ -267,7 +267,7 @@ TEST(DemConstruction, AllMatricesDefault_ReturnsEmptyDem) {
 
 // A default-constructed hx (0 columns) must not cause bounds errors even
 // when pz > 0. The Z faults have no effect, so they get no column.
-TEST(DemConstruction, DefaultHxLx_ZFaultColumnsAreEmpty) {
+TEST(DemConstruction, DefaultHxLx_ZFaultsGetNoColumn) {
   css_code_matrices code = rep3_z_basis_matrices();
   // hx and lx are default-constructed (0x0); Z errors are undetectable.
   css_noise_params noise;
@@ -557,9 +557,7 @@ TEST(DemConstruction, MultiRound_T3_DataAndMeasurementFaults_MatchStim) {
     EXPECT_DOUBLE_EQ(dem.error_rates[i], from_stim.error_rates[i]);
 }
 // Two single faults must never produce the same detectors with different
-// observable flips; otherwise the model has fault distance 1 and no decoder
-// can tell them apart. The readout band makes this hold in the final round
-// too.
+// observable flips; otherwise no decoder can tell them apart.
 TEST(DemConstruction, MultiRound_NoDetectorAliasWithDifferentObservable) {
   css_code_matrices code = rep3_z_basis_matrices();
   css_noise_params noise;
@@ -596,7 +594,7 @@ TEST(DemConstruction, MultiRound_NoDetectorAliasWithDifferentObservable) {
 // follow.
 //   col 0: meas error on Z0Z1 → D0 and D2
 //   col 1: meas error on Z1Z2 → D1 and D3
-TEST(DemConstruction, MeasurementErrors_T1_SingleDetector) {
+TEST(DemConstruction, MeasurementErrors_T1_RoundAndReadoutDetector) {
   css_code_matrices code = rep3_z_basis_matrices();
   css_noise_params noise;
   noise.pm = 0.005;
@@ -812,6 +810,28 @@ TEST(DemConstruction, HasAnyNoiseVisitsEveryField) {
   late(&css_noise_params::py_per_qubit);
   late(&css_noise_params::pz_per_qubit);
   late(&css_noise_params::pm_per_check);
+}
+
+// pm_per_check holds the check rates, then the data readout rates, and it
+// overrides the scalar pm for both.
+TEST(DemConstruction, PmPerCheck_SetsCheckAndReadoutRates) {
+  css_code_matrices code; // rep3: 2 Z checks, 3 data qubits
+  code.hz = sparse_binary_matrix::from_nested_csc(2, 3, {{0}, {0, 1}, {1}});
+  code.lz = sparse_binary_matrix::from_nested_csc(1, 3, {{0}, {}, {}});
+  css_noise_params noise;
+  noise.pm = 0.5;
+  noise.pm_per_check = {0.005, 0.007, 0.01, 0.0, 0.03};
+  auto dem = dem_from_css_matrices(code, noise);
+  // Columns: check 0, check 1, readout of q0, readout of q2.
+  ASSERT_EQ(dem.num_error_mechanisms(), 4u);
+  EXPECT_EQ(dem.error_rates, (std::vector<double>{0.005, 0.007, 0.01, 0.03}));
+  // The readout of q0 fires readout detector D2 and flips the observable.
+  EXPECT_EQ(dem.detector_error_matrix.at({2, 2}), 1u);
+  EXPECT_EQ(dem.observables_flips_matrix.at({0, 2}), 1u);
+
+  // The length is n_checks + n_qubits.
+  noise.pm_per_check = {0.005, 0.007};
+  EXPECT_THROW(dem_from_css_matrices(code, noise), std::invalid_argument);
 }
 
 } // namespace

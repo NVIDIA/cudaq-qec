@@ -66,13 +66,15 @@ void bindDemConstruction(nb::module_ &mod) {
       mod, "CssNoise",
       "Phenomenological noise parameters for CSS memory DEM\n"
       "construction. Scalar rates apply uniformly; per-element vectors\n"
-      "override when non-empty (length must equal n_qubits or n_checks).")
+      "override when non-empty (length must equal n_qubits, or n_checks + "
+      "n_qubits for pm_per_check).")
       .def(nb::init<>())
       .def_rw("px", &css_noise_params::px, "Uniform X data-qubit error rate")
       .def_rw("py", &css_noise_params::py, "Uniform Y data-qubit error rate")
       .def_rw("pz", &css_noise_params::pz, "Uniform Z data-qubit error rate")
       .def_rw("pm", &css_noise_params::pm,
-              "Uniform syndrome measurement error rate per check per round")
+              "Uniform measurement error rate per check per round and per\n"
+              "data readout; overridden by pm_per_check if set.")
       .def_rw("px_per_qubit", &css_noise_params::px_per_qubit,
               "Per-qubit X rates (overrides px when non-empty)")
       .def_rw("py_per_qubit", &css_noise_params::py_per_qubit,
@@ -80,7 +82,8 @@ void bindDemConstruction(nb::module_ &mod) {
       .def_rw("pz_per_qubit", &css_noise_params::pz_per_qubit,
               "Per-qubit Z rates")
       .def_rw("pm_per_check", &css_noise_params::pm_per_check,
-              "Per-check measurement error rates (Z-checks first)");
+              "Per-measurement error rates: Z checks, then X checks, then\n"
+              "the data readouts (length n_checks + n_qubits).");
 
   // -------------------------------------------------------------------------
   // dem_from_css_matrices — matrix-based overload

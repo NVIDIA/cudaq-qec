@@ -234,23 +234,39 @@ struct extended_dem {
 // Build a one-round extended_dem from CSS matrices
 // ---------------------------------------------------------------------------
 
-/// @brief Build a one-round extended_dem from CSS matrices and noise.
+/// @brief Build one middle-round extended_dem from CSS matrices and noise.
 ///
-/// Emits one fault column per active fault. The H matrix has:
-///   rows [0, d):   prev_round seam (this round's detectors)
-///   rows [d, 2d):  next_round seam (the next round's detectors)
-///   rows [2d, ..): interior (empty for a one-round chunk)
+/// The chunk describes one round of checks between two other rounds. It holds
+/// no state prep and no data readout, and it does not depend on a memory
+/// basis. With n = n_qubits, nz = hz.num_rows(), nx = hx.num_rows(), and
+/// d = nz + nx, the returned chunk has:
 ///
-/// Data faults (X, Z, Y) persist into later rounds, so they appear only in
-/// the prev_round band. Measurement errors flip a single outcome, so they
-/// appear in both bands.
+///   H: 2d rows, no interior rows. Within each band, the Z checks come first.
+///     rows [0, d):   prev_round seam (this round's detectors)
+///     rows [d, 2d):  next_round seam (the next round's detectors)
+///   O: lz.num_rows() + lx.num_rows() rows, the lz rows first.
+///   Columns, one per fault with a nonzero rate, in this order:
+///     X on each qubit:  hz column in prev_round; lz column in O
+///     Z on each qubit:  hx column in prev_round; lx column in O
+///     Y on each qubit:  both of the above
+///     flip of check k:  row k in prev_round and row k in next_round
+///   error_rates: one entry per column. A check uses pm_per_check[k] (the
+///     first d entries; the n readout entries are unused), else pm.
+///   tags: 0..d-1 for each seam.
 ///
-/// O holds the observable-flip rows (lz/lx columns). Tags are sequential.
+/// A fault keeps its column even if the column is all zero. If no rate is
+/// nonzero, or the code is empty, the chunk is default-constructed (no
+/// seams).
+///
+/// dem_close_all() on T copies gives T*d detectors and both observable
+/// bases. This differs from dem_from_css_matrices(), which also models the
+/// state prep and the data readout of one memory basis.
 ///
 /// @param code  CSS code matrices.
 /// @param noise Depolarizing noise rates.
-/// @return      One-round extended_dem.
-/// @throws std::invalid_argument on dimension or per-qubit size mismatch.
+/// @return      One middle-round extended_dem.
+/// @throws std::invalid_argument on dimension or rate-vector size mismatch,
+///         or if a rate is not a probability in [0, 1].
 extended_dem extended_dem_from_css_matrices(const css_code_matrices &code,
                                             const css_noise_params &noise);
 

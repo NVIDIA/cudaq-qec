@@ -4,14 +4,13 @@
  */
 
 // Constructs the detector_error_model of a T-round memory experiment from
-// CSS generator matrices and a phenomenological noise model. The detector
-// rows and the observable rows follow the layout of dem_from_memory_circuit:
-// the faults before round 0 act as state prep faults, and a final band of
-// detectors comes from the data readout.
+// CSS matrices and phenomenological noise, in the dem_from_memory_circuit
+// layout.
 
 #include "cudaq/qec/dem_construction.h"
 #include "dem_construction_utils.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -85,12 +84,12 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
     const std::size_t kx = static_cast<std::size_t>(code.lx.num_rows());
     const std::size_t d = nz + nx; // detector rows per round = total checks
 
-    // pm_per_check must have length d (= nz + nx) when non-empty.
-    check_rate_vector_size(noise.pm_per_check, d, "pm_per_check", "n_checks");
+    // pm_per_check holds the d checks, then the n data readouts.
+    check_rate_vector_size(noise.pm_per_check, d + n, "pm_per_check",
+                           "n_measurements");
 
-    // Detector rows follow the memory circuit: one band of basis checks for
-    // round 0, a full [Z][X] band for each later round, and one band of basis
-    // checks from the data readout.
+    // Detector bands: basis checks for round 0, [Z][X] for each later round,
+    // and basis checks for the data readout.
     const std::size_t n_fixed = z_basis ? nz : nx;
     const std::size_t n_detectors = 2 * n_fixed + (num_rounds - 1) * d;
     const std::size_t n_observables = z_basis ? kz : kx;
@@ -106,8 +105,7 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
         x_qubits.size() + z_qubits.size() + y_qubits.size() + m_checks.size();
     // Upper bound: a fault that fires no detector and flips no observable
     // gets no column.
-    const std::size_t max_errors =
-        num_rounds * per_round + (noise.pm > 0.0 ? n : 0);
+    const std::size_t max_errors = num_rounds * per_round + n;
 
     result.detector_error_matrix =
         cudaqx::tensor<uint8_t>({n_detectors, max_errors});
@@ -184,27 +182,30 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
       }
     } // end - for(r)
 
-    // Data readout faults: a flip of the readout of qubit q, at rate pm,
-    // fires the readout band and flips the observables that contain q.
-    if (noise.pm > 0.0)
-      for (std::size_t q = 0; q < n; ++q) {
-        if (z_basis)
-          x_part(num_rounds, q);
-        else
-          z_part(num_rounds, q);
-        end_column(noise.pm);
-      }
+    // Data readout faults: a flip of the readout of qubit q fires the
+    // readout band and flips the observables that contain q.
+    for (std::size_t q = 0; q < n; ++q) {
+      const double rate = check_rate(noise.pm, noise.pm_per_check, d + q);
+      if (rate <= 0.0)
+        continue;
+      if (z_basis)
+        x_part(num_rounds, q);
+      else
+        z_part(num_rounds, q);
+      end_column(rate);
+    }
 
     // Remove the unused columns.
     if (col < max_errors) {
       cudaqx::tensor<uint8_t> dets({n_detectors, col});
       cudaqx::tensor<uint8_t> obs({n_observables, col});
-      for (std::size_t c = 0; c < col; ++c) {
-        for (std::size_t i = 0; i < n_detectors; ++i)
-          dets.at({i, c}) = result.detector_error_matrix.at({i, c});
-        for (std::size_t i = 0; i < n_observables; ++i)
-          obs.at({i, c}) = result.observables_flips_matrix.at({i, c});
-      }
+      // Row-major storage: keep the first col entries of each row.
+      for (std::size_t i = 0; i < n_detectors; ++i)
+        std::copy_n(result.detector_error_matrix.data() + i * max_errors, col,
+                    dets.data() + i * col);
+      for (std::size_t i = 0; i < n_observables; ++i)
+        std::copy_n(result.observables_flips_matrix.data() + i * max_errors,
+                    col, obs.data() + i * col);
       result.detector_error_matrix = std::move(dets);
       result.observables_flips_matrix = std::move(obs);
     }

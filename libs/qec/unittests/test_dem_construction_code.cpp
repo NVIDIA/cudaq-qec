@@ -4,10 +4,9 @@
  */
 
 // Tests for css_matrices_from_code() and the dem_from_css_matrices(code&,...)
-// overload. These require the
-// full cudaq-qec library (code objects depend on the CUDA-Q framework), so they
-// live in a separate executable from the matrix-level tests in
-// test_dem_construction.cpp.
+// overload. These require the full cudaq-qec library (code objects depend on
+// the CUDA-Q framework), so they live in a separate executable from the
+// matrix-level tests in test_dem_construction.cpp.
 
 #include "cuda-qx/core/heterogeneous_map.h"
 #include "cudaq/qec/code_matrices.h"

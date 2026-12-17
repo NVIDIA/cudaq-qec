@@ -6,11 +6,10 @@
 // This file declares dem_from_css_matrices(), which builds a T-round
 // detector_error_model directly from CSS generator matrices and a noise
 // model, without requiring a stabilizer circuit or Stim round-trip.
-// num_rounds defaults to 1 for the single-round case.
-//
-// The model is code-capacity when only data-qubit rates are set, and
-// phenomenological when a measurement error rate (pm / pm_per_check) is set
-// as well, which adds one fault column per active check per round.
+// The DEM describes a memory experiment in one basis (z_basis): state prep,
+// num_rounds rounds, data readout. It holds only the observables of that
+// basis. A measurement error rate (pm / pm_per_check) adds measurement fault
+// columns per round and the data readout fault columns.
 
 #pragma once
 
@@ -36,7 +35,7 @@ namespace cudaq::qec {
 /// round-0 band and the readout band (band T) hold only the F checks of the
 /// memory basis; a detector row that a band does not hold is skipped. The
 /// round-0 data faults act as state prep faults. A data readout fault on a
-/// qubit, at the scalar rate pm, fires band T and flips the observables that
+/// qubit, at the measurement rate, fires band T and flips the observables that
 /// contain the qubit. A fault that fires no detector and flips no observable
 /// gets no column. The columns are not canonicalized.
 ///
@@ -76,7 +75,8 @@ namespace cudaq::qec {
 /// @throws std::invalid_argument if num_rounds is 0, if two non-empty
 ///         matrices have inconsistent num_cols() values, if a per-qubit rate
 ///         vector length does not equal n_qubits, if pm_per_check's length
-///         does not equal d, or if any rate is not a probability in [0, 1].
+///         does not equal d + n_qubits, or if any rate is not a probability in
+///         [0, 1].
 detector_error_model dem_from_css_matrices(const css_code_matrices &code,
                                            const css_noise_params &noise,
                                            std::size_t num_rounds = 1,

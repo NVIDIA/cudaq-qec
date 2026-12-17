@@ -129,16 +129,20 @@ void bindExtendedDem(nb::module_ &mod) {
   // -------------------------------------------------------------------------
   mod.def("extended_dem_from_css_matrices", &extended_dem_from_css_matrices,
           nb::arg("code"), nb::arg("noise"),
-          "Build a one-round ExtendedDem from CSS generator matrices.\n\n"
-          "H has seam bands for prev_round (this round's detectors) and\n"
-          "next_round (the next round's). Data faults appear only in the\n"
-          "prev_round band; measurement errors appear in both. O holds the\n"
-          "observable-flip rows.\n\n"
+          "Build one middle-round ExtendedDem from CSS generator matrices.\n\n"
+          "The chunk holds one round of checks, with no state prep and no\n"
+          "data readout. H has 2d rows (d = number of checks): the\n"
+          "prev_round band (this round's detectors), then the next_round\n"
+          "band (the next round's). Columns: X, Z, then Y faults per qubit\n"
+          "(prev_round band only), then one measurement flip per check\n"
+          "(both bands). O holds the lz rows, then the lx rows.\n\n"
+          "dem_close_all() on T copies gives T*d detectors, which differs\n"
+          "from dem_from_css_matrices().\n\n"
           "Args:\n"
           "    code:  CssCodes instance.\n"
           "    noise: CssNoise instance.\n"
           "Returns:\n"
-          "    One-round ExtendedDem.");
+          "    One middle-round ExtendedDem.");
 
   // -------------------------------------------------------------------------
   // dem_seam_spec / seam_spec_entry / dem_chunk_spec

@@ -56,16 +56,17 @@ struct css_code_matrices {
 ///
 /// Scalar rates (px, py, pz, pm) apply uniformly. Per-element override
 /// vectors take priority when non-empty; their length must equal n_qubits
-/// (for data-qubit rates) or n_checks = hz.num_rows() + hx.num_rows()
-/// (for pm_per_check, Z-checks first then X-checks). Elements with
+/// (for data-qubit rates) or n_measurements = hz.num_rows() + hx.num_rows() +
+/// n_qubits (for pm_per_check: Z checks, then X checks, then the data
+/// readouts). Elements with
 /// effective rate zero produce no DEM column.
 struct css_noise_params {
   double px = 0.0; ///< Uniform X data-qubit rate; overridden by px_per_qubit
   double py = 0.0; ///< Uniform Y data-qubit rate; overridden by py_per_qubit
   double pz = 0.0; ///< Uniform Z data-qubit rate; overridden by pz_per_qubit
   double pm = 0.0; ///< Uniform syndrome measurement error rate per check per
-                   ///< round; overridden by pm_per_check if set. Always
-                   ///< the rate of a data readout fault per qubit.
+                   ///< round and per data readout; overridden by
+                   ///< pm_per_check if set.
 
   /// Per-qubit X rates. If non-empty, length must equal n_qubits.
   std::vector<double> px_per_qubit;
@@ -73,8 +74,9 @@ struct css_noise_params {
   std::vector<double> py_per_qubit;
   /// Per-qubit Z rates. If non-empty, length must equal n_qubits.
   std::vector<double> pz_per_qubit;
-  /// Per-check measurement error rates. If non-empty, length must equal
-  /// n_checks (= hz.num_rows() + hx.num_rows()); Z-checks first.
+  /// Per-measurement error rates. If non-empty, length must equal
+  /// hz.num_rows() + hx.num_rows() + n_qubits: the Z checks, then the X
+  /// checks (each rate applies in every round), then the data readouts.
   std::vector<double> pm_per_check;
 };
 
