@@ -103,9 +103,16 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
 
     const std::size_t per_round =
         x_qubits.size() + z_qubits.size() + y_qubits.size() + m_checks.size();
+    // Data qubits with a nonzero readout rate.
+    std::vector<std::size_t> readout_qubits;
+    for (std::size_t q = 0; q < n; ++q)
+      if (check_rate(noise.pm, noise.pm_per_check, d + q) > 0.0)
+        readout_qubits.push_back(q);
+
     // Upper bound: a fault that fires no detector and flips no observable
     // gets no column.
-    const std::size_t max_errors = num_rounds * per_round + n;
+    const std::size_t max_errors =
+        num_rounds * per_round + readout_qubits.size();
 
     result.detector_error_matrix =
         cudaqx::tensor<uint8_t>({n_detectors, max_errors});
@@ -184,15 +191,12 @@ detector_error_model dem_from_css_matrices(const css_code_matrices &code,
 
     // Data readout faults: a flip of the readout of qubit q fires the
     // readout band and flips the observables that contain q.
-    for (std::size_t q = 0; q < n; ++q) {
-      const double rate = check_rate(noise.pm, noise.pm_per_check, d + q);
-      if (rate <= 0.0)
-        continue;
+    for (const std::size_t q : readout_qubits) {
       if (z_basis)
         x_part(num_rounds, q);
       else
         z_part(num_rounds, q);
-      end_column(rate);
+      end_column(check_rate(noise.pm, noise.pm_per_check, d + q));
     }
 
     // Remove the unused columns.
