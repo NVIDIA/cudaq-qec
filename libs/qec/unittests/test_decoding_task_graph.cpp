@@ -9673,6 +9673,15 @@ TEST(DecodingTaskGraph, FromTopologyMatchesFromSpecForOneNode) {
   EXPECT_EQ(topology->run(m).bits, spec_built->run(m).bits);
 }
 
+// task_graph_node_config is a public aggregate, so a caller may fill it by
+// position: its fields keep their order, and a new one goes last.
+TEST(DecodingTaskGraph, NodeConfigKeepsItsFieldOrder) {
+  const task_graph_node_config node{
+      "left", "single_window", {}, 2, std::nullopt, {}, {}, {}, {}, "lut"};
+  EXPECT_EQ(node.max_in_flight, 2u);
+  EXPECT_EQ(node.decoder_type, "lut");
+}
+
 TEST(DecodingTaskGraph, FromTopologyMatchesCombine) {
   // combine()'s topology, written out: two windows over the same DEM feeding
   // an xor node.

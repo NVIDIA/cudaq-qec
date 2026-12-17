@@ -5345,6 +5345,27 @@ TEST(FlatMatricesIntoIngest, NeedPriors) {
                      "which needs h_sparse and error_rates");
 }
 
+// There is a prior for each of block_size's faults, as a plain flat decoder
+// has: with three for a block_size of four, whose matrices name only the
+// first three faults, neither the graph nor the artifact store is built.
+TEST(FlatMatricesIntoIngest, PriorsMatchBlockSize) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  auto yaml = flat_ingest_yaml();
+  const std::string size = "    block_size: 3\n";
+  const std::string text =
+      "error_rate_vec size is not equal to block_size: 3 != 4";
+  yaml.replace(yaml.find(size), size.size(), "    block_size: 4\n");
+  const auto parsed = cfg::multi_decoder_config::from_yaml_str(yaml);
+  expect_build_error(parsed, text);
+  try {
+    fill_data_artifact_store(parsed, ".");
+    ADD_FAILURE() << "the store filled; expected: " << text;
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find(text), std::string::npos) << e.what();
+  }
+} // end - TEST(FlatMatricesIntoIngest, PriorsMatchBlockSize)
+
 // Bad pool options are rejected when parsed, and the graph rejects set ones
 // until the pool applies them.
 TEST(TaskGraphPoolOptions, AreChecked) {

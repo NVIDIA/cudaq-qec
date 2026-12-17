@@ -248,9 +248,6 @@ struct task_graph_node_config {
   /// `o_sparse` and `error_rates`: the text carries all three, and
   /// `d_sparse` stays the measurement map.
   std::vector<std::vector<uint32_t>> d_sparse, o_sparse, h_sparse;
-  /// The prior of each fault column of `h_sparse`, for a kind that builds
-  /// decoders from the flat matrices.
-  std::vector<double> error_rates;
 
   /// Inner decoder plugin name and its constructor parameters. Ignored by a
   /// kind that wraps no decoder.
@@ -273,6 +270,11 @@ struct task_graph_node_config {
   /// The members and join of a node of kind `ensemble`, which from_topology()
   /// lowers in place; the fields above are ignored for it.
   std::optional<task_graph_ensemble_spec> ensemble;
+
+  /// The prior of each fault column of `h_sparse`, for a kind that builds
+  /// decoders from the flat matrices. Last, so the fields above keep their
+  /// places for a caller that fills them by position.
+  std::vector<double> error_rates;
 };
 
 /// Operational state of a streaming graph or one of its named outputs.

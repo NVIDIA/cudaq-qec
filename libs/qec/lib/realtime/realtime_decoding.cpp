@@ -454,13 +454,15 @@ namespace {
 // dem_chunks, and the flat matrices then outrank it, so such a node has no
 // template. A decoder described by flat matrices alone gives a node with
 // layers the one phase holding the whole shot, the model from_topology()
-// gives such a node. Shared by translate_task_graph_node() and
-// fill_data_artifact_store(), so a node's windows are built on the template
-// it runs on.
+// gives such a node; its priors are one for each of block_size's faults, as
+// resolve_decoder_init() requires of a plain flat decoder. Shared by
+// translate_task_graph_node() and fill_data_artifact_store(), so a node's
+// windows are built on the template it runs on.
 std::optional<cudaq::qec::dem_chunks_spec>
 node_template(const config::decoder_config &cfg,
               const config::decoder_config::task_graph_spec::node_spec &ns,
               const std::string &where) {
+  std::vector<double> rates;
   if (!ns.D_sparse.empty())
     return std::nullopt;
   if (ns.dem_chunks)
@@ -469,11 +471,17 @@ node_template(const config::decoder_config &cfg,
     return cfg.H_sparse.empty() ? cfg.dem_chunks : std::nullopt;
   if (cfg.H_sparse.empty() || ns.windows.empty())
     return std::nullopt;
+  // The template counts its faults by the priors, so fewer would pass as a
+  // smaller model. None at all is the template's own refusal.
+  rates = cfg.effective_error_rate_vec();
+  if (!rates.empty() && rates.size() != cfg.block_size)
+    throw std::runtime_error(fmt::format(
+        "{}: error_rate_vec size is not equal to block_size: {} != {}", where,
+        rates.size(), cfg.block_size));
   return cudaq::qec::whole_shot_spec_from_flat(
       parse_flat_sparse_rows(cfg.D_sparse, "D_sparse"),
       parse_flat_sparse_rows(cfg.O_sparse, "O_sparse"),
-      parse_flat_sparse_rows(cfg.H_sparse, "H_sparse"),
-      cfg.effective_error_rate_vec(), where);
+      parse_flat_sparse_rows(cfg.H_sparse, "H_sparse"), rates, where);
 } // end - node_template()
 
 } // namespace
