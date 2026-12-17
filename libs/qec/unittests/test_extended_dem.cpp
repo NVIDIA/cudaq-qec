@@ -3294,6 +3294,88 @@ TEST(DemChunksSpec, RepeatingPhaseAndSelfLoopSequence) {
   EXPECT_EQ(seq[2], phase_name::dem_bulk);
 }
 
+// ---------------------------------------------------------------------------
+// One-round models
+// ---------------------------------------------------------------------------
+
+// Expect validating @p spec to fail with a message containing @p text.
+void expect_invalid_spec(const dem_chunks_spec &spec, const std::string &text) {
+  try {
+    spec.validate();
+    ADD_FAILURE() << "expected: " << text;
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find(text), std::string::npos) << e.what();
+  }
+}
+
+// One phase with no connection is a model of one round: the phase is the
+// whole shot, with num_rounds unset or 1. It expands to one chunk, closed at
+// both ends, with its measurement map.
+TEST(DemChunksOneRound, APhaseWithNoConnectionIsOneRound) {
+  auto spec = one_round_spec();
+  const auto shot = spec.phases.front().id;
+  EXPECT_NO_THROW(spec.validate());
+  EXPECT_FALSE(spec.is_empty());
+  EXPECT_FALSE(spec.has_repeating_phase());
+  EXPECT_TRUE(spec.is_linear_chain());
+  EXPECT_EQ(spec.minimum_rounds(), 1u);
+  EXPECT_EQ(spec.num_observables(), 1u);
+  EXPECT_EQ(spec.phase_sequence(), std::vector<phase_id>{shot});
+  spec.num_rounds = 1;
+  EXPECT_NO_THROW(spec.validate());
+  EXPECT_EQ(spec.phase_sequence(), std::vector<phase_id>{shot});
+
+  const auto chunks = dem_chunks_from_spec(spec);
+  ASSERT_EQ(chunks.size(), 1u);
+  EXPECT_TRUE(chunks.front().has_seam(seam_name::prev_round));
+  EXPECT_FALSE(chunks.front().has_seam(seam_name::next_round));
+  const auto closed = dem_close(dem_stitch_all(chunks));
+  EXPECT_EQ(closed.num_detectors(), 2u);
+  EXPECT_EQ(closed.num_error_mechanisms(), 3u);
+  EXPECT_EQ(closed.num_observables(), 1u);
+  EXPECT_EQ(closed.error_rates, (std::vector<double>{0.01, 0.02, 0.03}));
+  EXPECT_EQ(dem_chunks_to_d_sparse(spec),
+            (std::vector<std::vector<std::uint32_t>>{{0}, {1}}));
+  EXPECT_EQ(dem_chunks_measurement_count(spec), std::optional<uint64_t>{2});
+} // end - TEST(DemChunksOneRound, APhaseWithNoConnectionIsOneRound)
+
+// A phase with no connection does not repeat: num_rounds above 1 is
+// refused, pointing to the self-loop that says a phase follows itself. More
+// than one phase still needs connections, and the phase's own rules hold.
+TEST(DemChunksOneRound, RefusesWhatIsNotOneRound) {
+  auto repeated = one_round_spec();
+  repeated.num_rounds = 3;
+  expect_invalid_spec(repeated, "phase 'shot' has no connection, so the model "
+                                "is one round and num_rounds must be 1 or "
+                                "unset; connect the phase to itself to "
+                                "repeat it");
+  auto zero = one_round_spec();
+  zero.num_rounds = 0;
+  expect_invalid_spec(zero, "num_rounds must be 1 or unset");
+
+  auto two = one_round_spec();
+  two.phases.push_back({phase_id::from_name("other"), two.phases[0].spec});
+  expect_invalid_spec(two, "connections must not be empty for a model of "
+                           "more than one phase");
+  EXPECT_THROW(two.phase_sequence(), std::invalid_argument);
+
+  dem_chunks_spec none;
+  expect_invalid_spec(none, "no phases or connections");
+
+  // A measurement map with no measurement count is still refused.
+  auto unsized = one_round_spec();
+  unsized.phases.front().spec.num_measurements.reset();
+  expect_invalid_spec(unsized, "sets a measurement count");
+
+  // A self-loop still needs two rounds.
+  auto looped = one_round_spec();
+  looped.phases.front().spec.seam_specs.push_back(
+      {seam_name::next_round, {{-1, -1}, {}}});
+  looped.connections = {{looped.phases.front().id, looped.phases.front().id}};
+  looped.num_rounds = 1;
+  expect_invalid_spec(looped, "num_rounds must be >= 2");
+} // end - TEST(DemChunksOneRound, RefusesWhatIsNotOneRound)
+
 // chain_o_columns skips a default 0x0 O (it has no per-fault columns to copy).
 // dem_stitch_all still sizes the result to n_faults, so two 1-fault chunks
 // yield 0 rows x 2 cols rather than remaining 0x0.

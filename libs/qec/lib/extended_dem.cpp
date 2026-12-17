@@ -706,10 +706,19 @@ static std::size_t add_phase(phase_graph &graph, phase_id id) {
   return index;
 } // end - add_phase()
 
-// The graph @p spec's connections draw.
+// Whether @p spec is a one-round model: one phase and no connections, so
+// its phase is the whole shot.
+static bool is_one_round(const dem_chunks_spec &spec) {
+  return spec.connections.empty() && spec.phases.size() == 1;
+}
+
+// The graph @p spec's connections draw. A one-round model's is its phase
+// alone, which no connection names.
 static phase_graph graph_of(const dem_chunks_spec &spec) {
   phase_graph graph;
 
+  if (is_one_round(spec))
+    add_phase(graph, spec.phases.front().id);
   for (const auto &c : spec.connections) {
     const std::size_t from = add_phase(graph, c.from_phase);
     const std::size_t to = add_phase(graph, c.to_phase);
@@ -1033,6 +1042,9 @@ std::vector<phase_id> dem_chunks_spec::phase_sequence() const {
   if (phases.empty())
     throw std::invalid_argument(
         "dem_chunks_spec::phase_sequence: no phases defined");
+  // A one-round model's shot is its phase.
+  if (is_one_round(*this))
+    return {phases.front().id};
   if (connections.empty())
     throw std::invalid_argument(
         "dem_chunks_spec::phase_sequence: no connections defined");
@@ -1287,12 +1299,20 @@ static void validate_observables(const dem_chunks_spec &spec,
 void dem_chunks_spec::validate() const {
   if (is_empty())
     throw std::invalid_argument("dem_chunks_spec: no phases or connections");
-  if (connections.empty())
-    throw std::invalid_argument(
-        "dem_chunks_spec: connections must not be empty");
   if (phases.empty())
     throw std::invalid_argument("dem_chunks_spec: phases must not be empty");
-  if (num_rounds.has_value() && *num_rounds < 2)
+  // Without connections, one phase is a one-round model; more are not
+  // ordered.
+  if (connections.empty() && phases.size() > 1)
+    throw std::invalid_argument(
+        "dem_chunks_spec: connections must not be empty for a model of more "
+        "than one phase");
+  if (is_one_round(*this) && num_rounds.has_value() && *num_rounds != 1)
+    throw std::invalid_argument(
+        "dem_chunks_spec: phase '" + phases.front().id.name() +
+        "' has no connection, so the model is one round and num_rounds must "
+        "be 1 or unset; connect the phase to itself to repeat it");
+  if (!is_one_round(*this) && num_rounds.has_value() && *num_rounds < 2)
     throw std::invalid_argument("dem_chunks_spec: num_rounds must be >= 2");
   for (const auto &e : phases)
     e.spec.validate("dem_chunks." + e.id.name());
@@ -1372,6 +1392,8 @@ uint64_t dem_chunks_spec::num_observables() const {
         e.spec.O_sparse.begin(), e.spec.O_sparse.end(), std::int64_t{-1}));
   };
   const auto in_chain = [&](const phase_spec_entry &e) {
+    if (is_one_round(*this))
+      return true;
     return std::any_of(connections.begin(), connections.end(),
                        [&](const phase_connection &c) {
                          return c.from_phase == e.id || c.to_phase == e.id;
