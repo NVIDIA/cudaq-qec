@@ -243,6 +243,38 @@ TEST(StabilizerTester, checkToParityMatrixEdgeCases) {
   }
 }
 
+TEST(StabilizerTester, checkToParityMatrixNonCss) {
+  auto check = [](const cudaqx::tensor<uint8_t> &parity,
+                  const std::vector<std::string> &rows) {
+    std::vector<std::size_t> expected_shape{rows.size(), rows[0].size()};
+    ASSERT_EQ(parity.shape(), expected_shape);
+    for (std::size_t r = 0; r < rows.size(); r++)
+      for (std::size_t c = 0; c < rows[r].size(); c++)
+        EXPECT_EQ(parity.at({r, c}), rows[r][c] - '0')
+            << "row " << r << " column " << c;
+  };
+
+  // [[5,1,3]] code: every generator mixes X and Z. Rows are [Z | X], sorted by
+  // the first Z: ZXIXZ, XZZXI, IXZZX, XIXZZ.
+  const std::vector<std::string> five_qubit{"XZZXI", "IXZZX", "XIXZZ", "ZXIXZ"};
+  check(cudaq::qec::to_parity_matrix(five_qubit),
+        {"1000101010", "0110010010", "0011001001", "0001110100"});
+  check(
+      cudaq::qec::to_parity_matrix(five_qubit, cudaq::qec::stabilizer_type::Z),
+      {"10001", "01100", "00110", "00011"});
+  check(
+      cudaq::qec::to_parity_matrix(five_qubit, cudaq::qec::stabilizer_type::X),
+      {"01010", "10010", "01001", "10100"});
+
+  // Y sets both the Z and the X bit
+  const std::vector<std::string> yyyy{"YYYY"};
+  check(cudaq::qec::to_parity_matrix(yyyy), {"11111111"});
+  check(cudaq::qec::to_parity_matrix(yyyy, cudaq::qec::stabilizer_type::Z),
+        {"1111"});
+  check(cudaq::qec::to_parity_matrix(yyyy, cudaq::qec::stabilizer_type::X),
+        {"1111"});
+}
+
 TEST(QECCodeTester, checkSampleMemoryCircuit) {
   {
     // Steane tests
