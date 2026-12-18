@@ -134,6 +134,8 @@ Advanced options
        observables: ``reject`` (default) the configuration, or keep the
        ``most_likely``.
 
+.. _task_graph_parallel_window_predecoder:
+
 Predecoding each window
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -340,8 +342,8 @@ Written out node by node, the same graph is below. The keys of ``ingest``'s
    :dedent: 4
 
 Write the graph out to give the layers different decoders or to change the
-windows themselves; :doc:`task_graph_sliding_window` writes two sliding
-windows this way.
+windows themselves; :doc:`task_graph_sliding_window` shows two sliding
+windows written this way.
 
 * The ``windows`` block of ``ingest`` defines each layer's windows: the
   rounds each commits and buffers, and what it receives and sends.

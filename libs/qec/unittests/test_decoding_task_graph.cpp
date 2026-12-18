@@ -15,6 +15,7 @@
 #include "../lib/decoding_task/decoding_task_node_kind_registry.h"
 #include "../lib/decoding_task/decoding_task_parallel_window_pattern.h"
 #include "../lib/decoding_task/decoding_task_predecoder_node.h"
+#include "../lib/decoding_task/decoding_task_sliding_window_pattern.h"
 #include "../lib/decoding_task/decoding_task_streaming_node.h"
 #include "../lib/decoding_task/decoding_task_window_node.h"
 #include "../lib/realtime/decode_target.h"
@@ -20762,6 +20763,490 @@ TEST(ParallelWindowLowering, IsARegisteredPatternWithWindows) {
   EXPECT_EQ(find_node_factory("parallel_window"), nullptr);
   EXPECT_EQ(find_node_pattern("xor"), nullptr);
 }
+
+// ---------------------------------------------------------------------------
+// sliding_window_pattern lowering
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Pattern node P of kind sliding_window_pattern over @p spec with
+// @p params, fed by measurements and read at the output, lowered.
+struct lowered_sliding_pattern {
+  std::vector<task_graph_node_config> nodes;
+  std::vector<task_graph_edge> edges{{"measurements", "output", "P", "input"},
+                                     {"P", "output", "output", "input"}};
+
+  lowered_sliding_pattern(const dem_chunks_spec &spec,
+                          cudaqx::heterogeneous_map params,
+                          std::size_t max_in_flight = 1) {
+    task_graph_node_config cfg;
+    cfg.id = "P";
+    cfg.kind = "sliding_window_pattern";
+    cfg.dem = spec;
+    cfg.decoder_type = "single_error_lut";
+    cfg.params.insert("lut_size", std::size_t{7});
+    cfg.node_params = std::move(params);
+    cfg.max_in_flight = max_in_flight;
+    lower_sliding_window(std::move(cfg), nodes, edges);
+  }
+};
+
+} // namespace
+
+// With the default hand-off, forward, the pattern lowers into the
+// hand-written sequential window: P.ingest with layer W, and P.W with the
+// pattern's inner decoder, one receive and its own forward send of the
+// window before; over a template with a readout map, plus P.readout and
+// P.logical (P.W xor P.readout), which feeds the graph's `logical` output.
+TEST(SlidingWindowLowering, LowersAForwardHandoffIntoTheSequentialGraph) {
+  auto spec = arbitrary_memory_spec(5, true);
+  spec.phases.back().spec.m2o_sparse = {0, -1};
+  const lowered_sliding_pattern p(
+      spec, {{"commit_rounds", std::size_t{3}},
+             {"buffer_rounds", std::size_t{2}},
+             {"verify_residual", std::string("report")},
+             {"output", std::string("corrections_and_logical")}});
+  ASSERT_EQ(p.nodes.size(), 4u);
+  EXPECT_EQ(p.nodes[0].id, "P.ingest");
+  EXPECT_EQ(p.nodes[0].kind, "ingest");
+  EXPECT_EQ(p.nodes[0].dem, spec);
+  EXPECT_EQ(p.nodes[0].windows, (std::vector<experimental::ingest_window>{
+                                    {"W", sliding(3, 5), ""}}));
+  const auto &w = p.nodes[1];
+  EXPECT_EQ(w.id, "P.W");
+  EXPECT_EQ(w.kind, "decode_window");
+  EXPECT_FALSE(w.dem.has_value());
+  EXPECT_EQ(w.decoder_type, "single_error_lut");
+  EXPECT_EQ(w.params.get<std::size_t>("lut_size"), 7u);
+  EXPECT_EQ(w.max_in_flight, 1u);
+  EXPECT_EQ(w.node_params.get<std::string>("verify_residual"), "report");
+  EXPECT_EQ(w.node_params.get<std::size_t>("num_receives"), 1u);
+  EXPECT_EQ(p.nodes[2].id, "P.readout");
+  EXPECT_EQ(p.nodes[2].kind, "logical_readout");
+  EXPECT_EQ(p.nodes[2].dem, spec);
+  EXPECT_EQ(p.nodes[3].id, "P.logical");
+  EXPECT_EQ(p.nodes[3].kind, "xor");
+  EXPECT_EQ(p.nodes[3].node_params.get<std::size_t>("num_inputs"), 2u);
+  EXPECT_EQ(p.edges, (std::vector<task_graph_edge>{
+                         {"measurements", "output", "P.ingest", "input"},
+                         {"P.W", "output", "output", "input"},
+                         {"P.ingest", "W", "P.W", "input"},
+                         {"P.W", "forward", "P.W", "receive_0", -1},
+                         {"measurements", "output", "P.readout", "input"},
+                         {"P.W", "output", "P.logical", "in_0"},
+                         {"P.readout", "output", "P.logical", "in_1"},
+                         {"P.logical", "output", "output", "logical"}}));
+  // `handoff: forward` is the default.
+  const lowered_sliding_pattern stated(
+      spec, {{"commit_rounds", std::size_t{3}},
+             {"buffer_rounds", std::size_t{2}},
+             {"handoff", std::string("forward")},
+             {"output", std::string("corrections")}});
+  ASSERT_EQ(stated.nodes.size(), 2u);
+  EXPECT_EQ(stated.nodes[0].windows, p.nodes[0].windows);
+} // end - TEST(LowersAForwardHandoffIntoTheSequentialGraph)
+
+// With `handoff: none` the pattern lowers into the hand-written guard
+// window: buffers on both sides of the commit zone, the leading one
+// lead_rounds or else buffer_rounds, an open input, no sends and unchecked
+// seams. P.W takes no receive and no edge from itself, and the pattern's
+// max_in_flight.
+TEST(SlidingWindowLowering, LowersNoHandoffIntoTheGuardGraph) {
+  const auto spec = arbitrary_memory_spec(5);
+  auto request = guard(3, 2, 2);
+  request.input.prior = 0.02;
+  const lowered_sliding_pattern p(spec,
+                                  {{"commit_rounds", std::size_t{3}},
+                                   {"buffer_rounds", std::size_t{2}},
+                                   {"handoff", std::string("none")},
+                                   {"boundary_prior", 0.02}},
+                                  /*max_in_flight=*/4);
+  ASSERT_EQ(p.nodes.size(), 2u);
+  EXPECT_EQ(p.nodes[0].windows,
+            (std::vector<experimental::ingest_window>{{"W", request, ""}}));
+  EXPECT_EQ(p.nodes[0].max_in_flight, 1u);
+  EXPECT_EQ(p.nodes[1].id, "P.W");
+  EXPECT_EQ(p.nodes[1].max_in_flight, 4u);
+  EXPECT_FALSE(p.nodes[1].node_params.contains("num_receives"));
+  EXPECT_EQ(p.edges, (std::vector<task_graph_edge>{
+                         {"measurements", "output", "P.ingest", "input"},
+                         {"P.W", "output", "output", "input"},
+                         {"P.ingest", "W", "P.W", "input"}}));
+
+  // lead_rounds sets the leading buffer, down to none.
+  for (const std::size_t lead : {std::size_t{0}, std::size_t{1}}) {
+    auto led = guard(3, static_cast<std::int64_t>(lead), 2);
+    led.input.prior = 0.02;
+    const lowered_sliding_pattern q(spec, {{"commit_rounds", std::size_t{3}},
+                                           {"buffer_rounds", std::size_t{2}},
+                                           {"lead_rounds", lead},
+                                           {"handoff", std::string("none")},
+                                           {"boundary_prior", 0.02}});
+    EXPECT_EQ(q.nodes[0].windows,
+              (std::vector<experimental::ingest_window>{{"W", led, ""}}))
+        << "lead " << lead;
+  }
+} // end - TEST(SlidingWindowLowering, LowersNoHandoffIntoTheGuardGraph)
+
+// The column options reach the layer under either hand-off, and a truncated
+// input under `handoff: none`.
+TEST(SlidingWindowLowering, PassesTheOptionsOn) {
+  const auto spec = arbitrary_memory_spec(5);
+  auto sequential = sliding(2, 3);
+  auto independent = guard(2, 1, 1);
+  sequential.columns = {true, experimental::parallel_resolution::most_likely};
+  independent.columns = sequential.columns;
+  independent.input = {experimental::port_disposition::open, std::nullopt,
+                       experimental::input_boundary::truncate};
+  const lowered_sliding_pattern forward(
+      spec, {{"commit_rounds", std::size_t{2}},
+             {"buffer_rounds", std::size_t{1}},
+             {"merge_identical", true},
+             {"conflicting_parallel", std::string("most_likely")}});
+  const lowered_sliding_pattern none(
+      spec, {{"commit_rounds", std::size_t{2}},
+             {"buffer_rounds", std::size_t{1}},
+             {"handoff", std::string("none")},
+             {"input_boundary", std::string("truncate")},
+             {"merge_identical", true},
+             {"conflicting_parallel", std::string("most_likely")}});
+  EXPECT_EQ(forward.nodes[0].windows,
+            (std::vector<experimental::ingest_window>{{"W", sequential, ""}}));
+  EXPECT_EQ(none.nodes[0].windows,
+            (std::vector<experimental::ingest_window>{{"W", independent, ""}}));
+} // end - TEST(SlidingWindowLowering, PassesTheOptionsOn)
+
+// Without boundary_prior, the open input of `handoff: none` takes the
+// largest chance that an odd number of the faults crossing into a detector
+// fire, and asks for one when no fault crosses. A forward hand-off's input
+// is closed, so it needs none.
+TEST(SlidingWindowLowering, DefaultsTheBoundaryPrior) {
+  const cudaqx::heterogeneous_map forward{{"commit_rounds", std::size_t{2}},
+                                          {"buffer_rounds", std::size_t{1}}};
+  auto none = forward;
+  none.insert("handoff", std::string("none"));
+  auto crossing = next_only_spec();
+  for (auto &phase : crossing.phases)
+    phase.spec.error_rates = {0.3, 0.3, 0.3, 0.3, 0.05};
+  EXPECT_EQ(
+      sliding_window_request(none, experiment_template(crossing)).input.prior,
+      std::optional<double>{0.05});
+  EXPECT_EQ(sliding_window_request(forward, experiment_template(crossing))
+                .input.prior,
+            std::nullopt);
+  EXPECT_NO_THROW(sliding_window_request(
+      forward, experiment_template(single_round_spec())));
+  expect_lowering_error(
+      [&] {
+        sliding_window_request(none, experiment_template(single_round_spec()));
+      },
+      "sliding_window_pattern: no fault crosses into the next round with a "
+      "prior strictly between 0 and 1");
+} // end - TEST(SlidingWindowLowering, DefaultsTheBoundaryPrior)
+
+// The pattern is wired measurements -> P -> output: one edge into its
+// input, and none into or out of another port. It needs a template and its
+// required parameters, and takes no model or windows of its own.
+TEST(SlidingWindowLowering, RejectsWhatIsNotThePattern) {
+  const cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}}};
+  const std::vector<task_graph_edge> wired{
+      {"measurements", "output", "P", "input"},
+      {"P", "output", "output", "input"}};
+  const auto spec = arbitrary_memory_spec(5);
+  // Lower P with @p edges, @p dem and @p with, after @p change.
+  const auto lower =
+      [&](std::vector<task_graph_edge> edges,
+          std::optional<dem_chunks_spec> dem, cudaqx::heterogeneous_map with,
+          const std::function<void(task_graph_node_config &)> &change = {}) {
+        task_graph_node_config cfg;
+        std::vector<task_graph_node_config> nodes;
+        cfg.id = "P";
+        cfg.kind = "sliding_window_pattern";
+        cfg.dem = std::move(dem);
+        cfg.node_params = std::move(with);
+        if (change)
+          change(cfg);
+        lower_sliding_window(std::move(cfg), nodes, edges);
+      };
+  expect_lowering_error(
+      [&] {
+        lower({{"measurements", "output", "P", "input"},
+               {"measurements", "output", "P", "input"}},
+              spec, params);
+      },
+      "sliding_window_pattern 'P' needs exactly one edge into 'input'");
+  expect_lowering_error(
+      [&] { lower({{"P", "output", "output", "input"}}, spec, params); },
+      "sliding_window_pattern 'P' needs exactly one edge into 'input'");
+  expect_lowering_error(
+      [&] { lower({{"measurements", "output", "P", "seed"}}, spec, params); },
+      "sliding_window_pattern 'P' has no input 'seed'");
+  expect_lowering_error(
+      [&] {
+        lower({{"measurements", "output", "P", "input"},
+               {"P", "forward", "output", "input"}},
+              spec, params);
+      },
+      "sliding_window_pattern 'P' has no output 'forward'");
+  expect_lowering_error([&] { lower(wired, std::nullopt, params); },
+                        "sliding_window_pattern 'P' has no dem_chunks "
+                        "template");
+  expect_lowering_error(
+      [&] { lower(wired, spec, {{"commit_rounds", std::size_t{2}}}); },
+      "buffer_rounds");
+  expect_lowering_error(
+      [&] {
+        auto with = params;
+        with.insert("handoff", std::string("sideways"));
+        lower(wired, spec, with);
+      },
+      "sliding_window_pattern: handoff must be forward or none; got "
+      "'sideways'");
+  expect_lowering_error(
+      [&] {
+        lower(wired, spec, params,
+              [](task_graph_node_config &cfg) { cfg.d_sparse = {{0}}; });
+      },
+      "sliding_window_pattern 'P' takes no flat matrices");
+  expect_lowering_error(
+      [&] {
+        lower(wired, spec, params, [](task_graph_node_config &cfg) {
+          cfg.stim_dem = "error(0.1) D0";
+        });
+      },
+      "sliding_window_pattern 'P' takes no stim_dem");
+  expect_lowering_error(
+      [&] {
+        lower(wired, spec, params, [](task_graph_node_config &cfg) {
+          cfg.windows = {{"W", sliding(2, 3), ""}};
+        });
+      },
+      "sliding_window_pattern 'P' takes no windows: its layer is W, from its "
+      "parameters");
+} // end - TEST(SlidingWindowLowering, RejectsWhatIsNotThePattern)
+
+// A forward hand-off's windows decode one after another behind a closed
+// input, so it takes no leading buffer, no open-input parameter and one
+// copy of its layer.
+TEST(SlidingWindowLowering, AForwardHandoffTakesNoLeadOpenInputOrCopies) {
+  const auto spec = arbitrary_memory_spec(5);
+  const cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}}};
+  // The error of lowering P with @p key set to @p value.
+  const auto with = [&](const std::string &key, auto value) {
+    auto changed = params;
+    changed.insert(key, value);
+    return [=] { lowered_sliding_pattern(spec, changed); };
+  };
+  expect_lowering_error(with("lead_rounds", std::size_t{1}),
+                        "sliding_window_pattern: lead_rounds is for handoff: "
+                        "none");
+  expect_lowering_error(with("boundary_prior", 0.02),
+                        "sliding_window_pattern: boundary_prior is for "
+                        "handoff: none");
+  expect_lowering_error(with("input_boundary", std::string("truncate")),
+                        "sliding_window_pattern: input_boundary is for "
+                        "handoff: none");
+  expect_lowering_error(
+      [&] { lowered_sliding_pattern(spec, params, /*max_in_flight=*/2); },
+      "sliding_window_pattern 'P' has handoff: forward, whose windows decode "
+      "one at a time, so max_in_flight must be 1");
+  // A leading buffer of none is no leading buffer.
+  EXPECT_NO_THROW(
+      lowered_sliding_pattern(spec, {{"commit_rounds", std::size_t{2}},
+                                     {"buffer_rounds", std::size_t{1}},
+                                     {"lead_rounds", std::size_t{0}}}));
+} // end - TEST(AForwardHandoffTakesNoLeadOpenInputOrCopies)
+
+// A pattern that names a predecoder lowers a predecode_window node, P.W.pre,
+// in front of P.W: it reads the layer's window port, takes the predecoder
+// with its parameters, and feeds P.W, which keeps the inner decoder. With a
+// forward hand-off it takes the layer's receive too, so window k - 1's
+// forward send feeds it. A guard window's takes the pattern's copies, or
+// its own.
+TEST(SlidingWindowLowering, LowersItsPredecoder) {
+  const auto spec = arbitrary_memory_spec(5);
+  cudaqx::heterogeneous_map lut;
+  cudaqx::heterogeneous_map forward{
+      {"commit_rounds", std::size_t{3}},
+      {"buffer_rounds", std::size_t{2}},
+      {"predecoder", std::string("multi_error_lut")},
+      {"residual_from", std::string("parity_check")},
+      {"predecoder_variants", std::string("bulk")}};
+  cudaqx::heterogeneous_map none{
+      {"commit_rounds", std::size_t{3}},
+      {"buffer_rounds", std::size_t{2}},
+      {"handoff", std::string("none")},
+      {"boundary_prior", 0.02},
+      {"predecoder", std::string("single_error_lut")},
+      {"residual_from", std::string("parity_check")}};
+  lut.insert("lut_error_depth", 1);
+  forward.insert("predecoder_params", lut);
+  const lowered_sliding_pattern p(spec, forward);
+  ASSERT_EQ(p.nodes.size(), 3u);
+  EXPECT_EQ(p.nodes[0].id, "P.ingest");
+  EXPECT_EQ(p.nodes[0].windows, (std::vector<experimental::ingest_window>{
+                                    {"W", sliding(3, 5), ""}}));
+  const auto &pre = p.nodes[1];
+  const auto &w = p.nodes[2];
+  EXPECT_EQ(pre.id, "P.W.pre");
+  EXPECT_EQ(pre.kind, "predecode_window");
+  EXPECT_FALSE(pre.dem.has_value());
+  EXPECT_EQ(pre.decoder_type, "multi_error_lut");
+  EXPECT_EQ(pre.params.get<int>("lut_error_depth"), 1);
+  EXPECT_FALSE(pre.params.contains("lut_size"));
+  EXPECT_EQ(pre.max_in_flight, 1u);
+  EXPECT_EQ(pre.node_params.get<std::string>("residual_from"), "parity_check");
+  EXPECT_EQ(pre.node_params.get<std::string>("variants"), "bulk");
+  EXPECT_EQ(pre.node_params.get<std::size_t>("num_receives"), 1u);
+  EXPECT_EQ(w.id, "P.W");
+  EXPECT_EQ(w.kind, "decode_window");
+  EXPECT_EQ(w.decoder_type, "single_error_lut");
+  EXPECT_EQ(w.params.get<std::size_t>("lut_size"), 7u);
+  EXPECT_FALSE(w.node_params.contains("num_receives"));
+  EXPECT_EQ(p.edges, (std::vector<task_graph_edge>{
+                         {"measurements", "output", "P.ingest", "input"},
+                         {"P.W", "output", "output", "input"},
+                         {"P.ingest", "W", "P.W.pre", "input"},
+                         {"P.W.pre", "output", "P.W", "input"},
+                         {"P.W", "forward", "P.W.pre", "receive_0", -1}}));
+
+  const lowered_sliding_pattern q(spec, none, /*max_in_flight=*/4);
+  ASSERT_EQ(q.nodes.size(), 3u);
+  EXPECT_EQ(q.nodes[1].id, "P.W.pre");
+  EXPECT_EQ(q.nodes[1].max_in_flight, 4u);
+  EXPECT_FALSE(q.nodes[1].node_params.contains("num_receives"));
+  EXPECT_FALSE(q.nodes[1].node_params.contains("variants"));
+  EXPECT_EQ(q.nodes[2].max_in_flight, 4u);
+  EXPECT_EQ(q.edges, (std::vector<task_graph_edge>{
+                         {"measurements", "output", "P.ingest", "input"},
+                         {"P.W", "output", "output", "input"},
+                         {"P.ingest", "W", "P.W.pre", "input"},
+                         {"P.W.pre", "output", "P.W", "input"}}));
+  none.insert("predecoder_max_in_flight", std::size_t{2});
+  const lowered_sliding_pattern own(spec, none, /*max_in_flight=*/4);
+  EXPECT_EQ(own.nodes[1].max_in_flight, 2u);
+  EXPECT_EQ(own.nodes[2].max_in_flight, 4u);
+} // end - TEST(SlidingWindowLowering, LowersItsPredecoder)
+
+// A predecoder's parameters are checked as parallel_window's are, naming
+// this pattern. A forward hand-off's windows decode one at a time, so it
+// takes one copy of its predecoder, and the parameters of parallel_window's
+// two layers are not this pattern's.
+TEST(SlidingWindowLowering, ChecksItsPredecoderParameters) {
+  const auto spec = arbitrary_memory_spec(5);
+  // Lowering P with commit and buffer zones and @p extra.
+  const auto with =
+      [&](std::initializer_list<std::pair<const char *, std::string>> extra,
+          std::size_t predecoder_copies = 0) {
+        cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}}};
+        for (const auto &[key, value] : extra)
+          params.insert(key, value);
+        if (predecoder_copies != 0)
+          params.insert("predecoder_max_in_flight", predecoder_copies);
+        return [=] { lowered_sliding_pattern(spec, params); };
+      };
+  expect_lowering_error(with({{"predecoder", "single_error_lut"}}),
+                        "sliding_window_pattern: a predecoder must declare "
+                        "residual_from");
+  expect_lowering_error(with({{"residual_from", "parity_check"}}),
+                        "sliding_window_pattern: residual_from is for a "
+                        "predecoder; set predecoder");
+  expect_lowering_error(with({{"predecoder_variants", "bulk"}}),
+                        "sliding_window_pattern: predecoder_variants is for a "
+                        "predecoder; set predecoder");
+  expect_lowering_error(with({}, 1),
+                        "sliding_window_pattern: predecoder_max_in_flight is "
+                        "for a predecoder; set predecoder");
+  expect_lowering_error(
+      with({{"predecoder", "single_error_lut"}, {"residual_from", "guess"}}),
+      "sliding_window_pattern: residual_from must be 'parity_check'");
+  expect_lowering_error(with({{"predecoder", "single_error_lut"},
+                              {"residual_from", "parity_check"},
+                              {"predecoder_variants", "most"}}),
+                        "sliding_window_pattern: predecoder_variants must be "
+                        "all or bulk; got 'most'");
+  expect_lowering_error(with({{"predecoder", "single_error_lut"},
+                              {"residual_from", "parity_check"}},
+                             2),
+                        "sliding_window_pattern: predecoder_max_in_flight "
+                        "above 1 is for handoff: none");
+  EXPECT_NO_THROW(with(
+      {{"predecoder", "single_error_lut"}, {"residual_from", "parity_check"}},
+      1)());
+  EXPECT_NO_THROW(with({{"predecoder", "single_error_lut"},
+                        {"residual_from", "parity_check"},
+                        {"handoff", "none"}},
+                       2)());
+  for (const char *key : {"predecoder_reach", "predecoder_params_a"})
+    expect_lowering_error(with({{"predecoder", "single_error_lut"},
+                                {"residual_from", "parity_check"},
+                                {key, "window"}}),
+                          std::string("Unknown key '") + key + "'");
+} // end - TEST(SlidingWindowLowering, ChecksItsPredecoderParameters)
+
+// `output` is as parallel_window's: required with a readout map, and
+// corrections_and_logical only where the pattern can wire the graph's
+// logical output.
+TEST(SlidingWindowLowering, OutputChoosesTheLogicalOutput) {
+  auto spec = arbitrary_memory_spec(5, true);
+  spec.phases.back().spec.m2o_sparse = {0, -1};
+  const cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}}};
+  auto logical = params;
+  logical.insert("output", std::string("corrections_and_logical"));
+  expect_lowering_error([&] { lowered_sliding_pattern(spec, params); },
+                        "has a readout map (m2o_sparse), so it needs "
+                        "`output`");
+  expect_lowering_error(
+      [&] { lowered_sliding_pattern(arbitrary_memory_spec(5), logical); },
+      "no phase of its template has m2o_sparse");
+  auto plain = params;
+  plain.insert("output", std::string("corrections"));
+  EXPECT_EQ(lowered_sliding_pattern(spec, plain).nodes.size(), 2u);
+} // end - TEST(SlidingWindowLowering, OutputChoosesTheLogicalOutput)
+
+// The pattern is registered as one, with its window, and has no factory.
+TEST(SlidingWindowLowering, IsARegisteredPatternWithWindows) {
+  const auto *pattern = find_node_pattern("sliding_window_pattern");
+  ASSERT_NE(pattern, nullptr);
+  EXPECT_TRUE(pattern->lower);
+  ASSERT_TRUE(pattern->windows);
+  EXPECT_EQ(find_node_factory("sliding_window_pattern"), nullptr);
+  const auto layers = pattern->windows(
+      {{"commit_rounds", std::size_t{2}}, {"buffer_rounds", std::size_t{3}}},
+      experiment_template(arbitrary_memory_spec(5)));
+  EXPECT_EQ(layers, (node_pattern::window_layers{{"W", sliding(2, 5)}}));
+} // end - TEST(SlidingWindowLowering, IsARegisteredPatternWithWindows)
+
+// Either hand-off's lowered graph passes the builder's checks and streams.
+TEST(SlidingWindowLowering, BuildsAsTheHandWrittenGraphs) {
+  const auto spec = arbitrary_memory_spec(5);
+  for (const bool forward : {true, false}) {
+    SCOPED_TRACE(forward ? "forward" : "none");
+    std::vector<task_graph_node_config> nodes(1);
+    nodes[0].id = "P";
+    nodes[0].kind = "sliding_window_pattern";
+    nodes[0].dem = spec;
+    nodes[0].decoder_type = "single_error_lut";
+    nodes[0].node_params = {{"commit_rounds", std::size_t{2}},
+                            {"buffer_rounds", std::size_t{2}}};
+    if (!forward) {
+      nodes[0].node_params.insert("handoff", std::string("none"));
+      nodes[0].node_params.insert("boundary_prior", 0.01);
+    }
+    std::unique_ptr<decoding_task_graph> graph;
+    ASSERT_NO_THROW(
+        graph = decoding_task_graph::from_topology(
+            std::move(nodes), {{"measurements", "output", "P", "input"},
+                               {"P", "output", "output", "input"}}));
+    EXPECT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+  }
+} // end - TEST(SlidingWindowLowering, BuildsAsTheHandWrittenGraphs)
 
 // ---------------------------------------------------------------------------
 // Pattern kinds

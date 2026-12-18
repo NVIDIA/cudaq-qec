@@ -22,10 +22,15 @@ Node Kinds
    * - ``parallel_window``
      - Decodes streams of any length in windows that decode at the same time.
        See :doc:`/examples_rst/qec/task_graph_parallel_window`.
+   * - ``sliding_window_pattern``
+     - Decodes streams of any length in sliding windows, one after another
+       or at the same time. See
+       :doc:`/examples_rst/qec/task_graph_sliding_window`.
    * - ``ingest``, ``decode_window``, ``predecode_window``
-     - The nodes ``parallel_window`` builds: ``ingest`` cuts rounds into
-       windows and ``decode_window`` decodes them, after ``predecode_window``
-       when the pattern names a ``predecoder``.
+     - The nodes ``parallel_window`` and ``sliding_window_pattern`` build:
+       ``ingest`` cuts rounds into windows and ``decode_window`` decodes
+       them, after ``predecode_window`` when the pattern names a
+       ``predecoder``.
    * - ``xor``
      - XORs its inputs: ports ``a`` and ``b``, or ``in_0`` to ``in_{N-1}``
        with ``num_inputs: N``.
@@ -358,4 +363,6 @@ rounds, without padding.
 * Nodes combined into one output must all set it.
 
 ``run()`` still decodes a fixed-length shot. For streams of any length whose
-windows decode at the same time, see :doc:`/examples_rst/qec/task_graph_parallel_window`.
+windows decode at the same time, see :doc:`/examples_rst/qec/task_graph_parallel_window`;
+for sliding windows over rounds with different numbers of measurements, see
+:doc:`/examples_rst/qec/task_graph_sliding_window`.

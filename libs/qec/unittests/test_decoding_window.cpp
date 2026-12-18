@@ -9501,6 +9501,140 @@ TEST(WindowedGraph, StreamsASlidingWindowAsTheReference) {
   }
 } // end - TEST(WindowedGraph, StreamsASlidingWindowAsTheReference)
 
+namespace {
+
+// A sliding_window_pattern node P over wide_readout_spec() with @p params
+// and @p max_in_flight copies of its layer, decoding with @p decoder, built
+// by from_topology.
+std::unique_ptr<decoding_task_graph>
+sliding_pattern_topology(cudaqx::heterogeneous_map params,
+                         const task_graph_options &options,
+                         std::size_t max_in_flight = 1,
+                         const std::string &decoder = "single_error_lut") {
+  std::vector<task_graph_node_config> nodes(1);
+  params.insert("output", std::string("corrections"));
+  nodes[0].id = "P";
+  nodes[0].kind = "sliding_window_pattern";
+  nodes[0].dem = wide_readout_spec();
+  nodes[0].decoder_type = decoder;
+  nodes[0].node_params = std::move(params);
+  nodes[0].max_in_flight = max_in_flight;
+  return decoding_task_graph::from_topology(std::move(nodes), pattern_edges(),
+                                            options);
+} // end - sliding_pattern_topology()
+
+} // namespace
+
+// The sliding_window_pattern, lowered and built by from_topology, streams
+// as the reference decodes the hand-written layouts: a forward hand-off as
+// the sequential window, and no hand-off as the guard window, with one copy
+// of its layer or four, in records of a round or of 5 measurements.
+TEST(WindowedGraph, StreamsTheSlidingPatternAsTheReference) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const cudaqx::heterogeneous_map forward{{"commit_rounds", std::size_t{2}},
+                                          {"buffer_rounds", std::size_t{3}}};
+  const cudaqx::heterogeneous_map none{{"commit_rounds", std::size_t{2}},
+                                       {"buffer_rounds", std::size_t{1}},
+                                       {"handoff", std::string("none")},
+                                       {"boundary_prior", 0.01}};
+  for (const std::size_t record : {std::size_t{0}, std::size_t{5}}) {
+    SCOPED_TRACE("record " + std::to_string(record));
+    for (const auto &options : {task_graph_options{}, async}) {
+      SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+      expect_graph_streams(*sliding_pattern_topology(forward, options),
+                           sliding_graph(2, 5), record);
+      expect_graph_streams(*sliding_pattern_topology(none, options),
+                           guard_graph(2, 1, 1), record);
+    }
+    expect_graph_streams(*sliding_pattern_topology(none, async, 4),
+                         guard_graph(2, 1, 1), record);
+  } // end - for(record)
+} // end - TEST(WindowedGraph, StreamsTheSlidingPatternAsTheReference)
+
+// The sliding_window_pattern with a predecoder streams as the reference
+// decodes the hand-written layouts without one, under either hand-off,
+// whatever the predecoder leaves the inner decoder: the single faults a
+// lookup table finds, nothing, the windows that are not bulk, or what a
+// model predecoder may change. A forward hand-off's send feeds the
+// predecode_window node of the next window, and a guard window's two nodes
+// run as pools of their own sizes.
+TEST(WindowedGraph, StreamsTheSlidingPatternWithItsPredecoder) {
+  // A predecoder, the windows it runs on and what it returns.
+  struct predecoding {
+    std::string predecoder;
+    std::string variants;
+    std::string residual_from;
+  };
+  task_graph_options async;
+  async.async_streaming = true;
+  const cudaqx::heterogeneous_map forward{{"commit_rounds", std::size_t{2}},
+                                          {"buffer_rounds", std::size_t{3}}};
+  const cudaqx::heterogeneous_map none{{"commit_rounds", std::size_t{2}},
+                                       {"buffer_rounds", std::size_t{1}},
+                                       {"handoff", std::string("none")},
+                                       {"boundary_prior", 0.01}};
+  const std::vector<predecoding> cases{
+      {"single_error_lut", "all", "parity_check"},
+      {"blind_decoder", "all", "parity_check"},
+      {"single_error_lut", "bulk", "parity_check"},
+      {"whole_fault_oracle", "all", "model"}};
+  for (const auto &c : cases) {
+    // @p params with the case's predecoder.
+    const auto with = [&c](cudaqx::heterogeneous_map params) {
+      params.insert("predecoder", c.predecoder);
+      params.insert("residual_from", c.residual_from);
+      params.insert("predecoder_variants", c.variants);
+      return params;
+    };
+    auto pooled = with(none);
+    SCOPED_TRACE(c.predecoder + " " + c.variants);
+    for (const auto &options : {task_graph_options{}, async}) {
+      SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+      expect_graph_streams(*sliding_pattern_topology(with(forward), options),
+                           sliding_graph(2, 5), 0);
+      expect_graph_streams(*sliding_pattern_topology(with(none), options),
+                           guard_graph(2, 1, 1), 0);
+    }
+    // The pools do not depend on the predecoder: the first case runs them.
+    if (&c != &cases.front())
+      continue;
+    // Four copies of each node, then two predecoding for four decoding, in
+    // records that cut rounds anywhere.
+    expect_graph_streams(*sliding_pattern_topology(pooled, async, 4),
+                         guard_graph(2, 1, 1), 5);
+    pooled.insert("predecoder_max_in_flight", std::size_t{2});
+    expect_graph_streams(*sliding_pattern_topology(pooled, async, 4),
+                         guard_graph(2, 1, 1), 5);
+  } // end - for(cases)
+} // end - TEST(WindowedGraph, StreamsTheSlidingPatternWithItsPredecoder)
+
+// The predecoder runs on every window: with an inner decoder that finds no
+// fault, the pattern still streams as the reference decodes, so every
+// correction is the predecoder's.
+TEST(WindowedGraph, TheSlidingPatternsPredecoderDecodesEveryWindow) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const cudaqx::heterogeneous_map forward{
+      {"commit_rounds", std::size_t{2}},
+      {"buffer_rounds", std::size_t{3}},
+      {"predecoder", std::string("single_error_lut")},
+      {"residual_from", std::string("parity_check")}};
+  auto none = forward;
+  none.insert("buffer_rounds", std::size_t{1});
+  none.insert("handoff", std::string("none"));
+  none.insert("boundary_prior", 0.01);
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    expect_graph_streams(
+        *sliding_pattern_topology(forward, options, 1, "blind_decoder"),
+        sliding_graph(2, 5), 0);
+    expect_graph_streams(
+        *sliding_pattern_topology(none, options, 1, "blind_decoder"),
+        guard_graph(2, 1, 1), 0);
+  }
+} // end - TEST(WindowedGraph, TheSlidingPatternsPredecoderDecodesEveryWindow)
+
 // ---------------------------------------------------------------------------
 // Windowed graphs under concurrency, load and failure
 // ---------------------------------------------------------------------------

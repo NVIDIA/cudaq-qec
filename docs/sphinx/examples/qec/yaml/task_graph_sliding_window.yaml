@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# A sequential sliding window, written node by node: ingest cuts the shot
-# into windows of six rounds that start every three, and each window commits
-# its first three. W[k] decodes after W[k-1], whose forward send carries the
-# errors it committed across their seam. The model and syndrome mapping are
+# Sequential sliding-window decoding of a distance-5 repetition-code memory
+# experiment: each window corrects three rounds, reads the three after them,
+# and decodes after the window before it. Shots may have any number of
+# rounds. The model and syndrome mapping are
 # task_graph_parallel_window.yaml's.
 
 decoders:
@@ -62,34 +62,16 @@ decoders:
     task_graph:
       async_streaming: true
       nodes:
-        - id: ingest
-          type: ingest
-          windows:
-            W:
-              period: 3                # the window's step
-              zones: {commit: [0, 3], buffers: [[3, 6]]}
-              ports:
-                input: {disposition: closed}   # W[k-1]'s send closes it
-                output: {disposition: open}
-              sends: [{id: forward}]
-        - id: W
-          type: decode_window
-          num_receives: 1
+        - id: sw
+          type: sliding_window_pattern
+          commit_rounds: 3             # rounds each window corrects
+          buffer_rounds: 3             # rounds it reads after them
+          output: corrections_and_logical
           inner: {type: pymatching, merge_strategy: smallest_weight}
-        - id: readout                  # the raw logical value
-          type: logical_readout
-        - id: logical                  # corrections applied to it
-          type: xor
       edges:
-        - {from: measurements, to: ingest}
-        - {from: ingest.W, to: W}
-        - {from: W.forward, to: W.receive_0, index_offset: -1}  # W[k-1] to W[k]
-        - {from: measurements, to: readout}
-        - {from: W, to: output.corrections}
-        - {from: W, to: logical.a}
-        - {from: readout, to: logical.b}
-        - {from: logical, to: output.logical}
+        - {from: measurements, to: sw}
+        - {from: sw, to: output}
 
 syndrome_mapping:
   - {id: 0, type: bulk}
-  - {id: 1, type: final}
+  - {id: 1, type: final}               # tag each shot's last round with id 1

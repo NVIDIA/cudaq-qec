@@ -796,6 +796,102 @@ def test_parallel_window_decodes_surface_code_single_faults(distance, x_checks):
                 assert got == [0] * len(logicals), f"check {j} in round {r}"
 
 
+def _sliding_pattern(spec,
+                     distance,
+                     handoff,
+                     copies=1,
+                     async_streaming=False,
+                     predecoder=None):
+    """The sliding_window_pattern over spec with commit and buffer zones of
+    distance rounds, decoding with pymatching into corrections, after
+    predecoder, a decoder that returns the faults it finds, if one is
+    named."""
+    node = qec.TaskGraphNodeConfig()
+    node.id = "sw"
+    node.kind = "sliding_window_pattern"
+    node.dem = spec
+    node.decoder_type = "pymatching"
+    node.params = {"merge_strategy": "smallest_weight"}
+    node_params = {
+        "commit_rounds": distance,
+        "buffer_rounds": distance,
+        "handoff": handoff,
+        "output": "corrections",
+    }
+    if predecoder:
+        node_params["predecoder"] = predecoder
+        node_params["residual_from"] = "parity_check"
+    node.node_params = node_params
+    node.max_in_flight = copies
+    options = qec.TaskGraphOptions()
+    options.async_streaming = async_streaming
+    return qec.DecodingTaskGraph.from_topology([node], options=options)
+
+
+@pytest.mark.parametrize("handoff", ["forward", "none"])
+@pytest.mark.parametrize("x_checks", [False, True])
+def test_sliding_window_pattern_decodes_surface_code_single_faults(
+        handoff, x_checks):
+    """Under either hand-off, every single data-qubit flip and
+    check-measurement error, at the shot's start, middle and end, decodes
+    exactly, synchronously and asynchronously; without a hand-off, with four
+    copies of the layer."""
+    distance = 3
+    rounds = 8 * distance + 1
+    spec, checks, logicals = _surface_memory(distance, 0.01, x_checks)
+    num_qubits = max(max(qubits) for qubits in checks) + 1
+    copies = 1 if handoff == "forward" else 4
+    for graph in (_sliding_pattern(spec, distance, handoff),
+                  _sliding_pattern(spec, distance, handoff, copies, True)):
+        for r in (0, rounds // 2, rounds - 1):
+            for q in range(num_qubits):
+                want = [int(q in qubits) for qubits in logicals]
+                got = _stream_shot(graph,
+                                   _measurements(checks, rounds, data=(r, q)))
+                assert got == want, f"data qubit {q} in round {r}"
+        for r in (0, rounds // 2, rounds - 2):
+            for j in range(len(checks)):
+                got = _stream_shot(
+                    graph, _measurements(checks, rounds, measurement=(r, j)))
+                assert got == [0] * len(logicals), f"check {j} in round {r}"
+
+
+@pytest.mark.parametrize("handoff", ["forward", "none"])
+def test_sliding_window_pattern_decodes_with_a_predecoder(handoff):
+    """With a predecoder in front of every window, under either hand-off,
+    every single data-qubit flip at the shot's start, middle and end decodes
+    exactly, synchronously and asynchronously."""
+    distance = 3
+    rounds = 8 * distance + 1
+    spec, checks, logicals = _surface_memory(distance, 0.01, False)
+    num_qubits = max(max(qubits) for qubits in checks) + 1
+    copies = 1 if handoff == "forward" else 4
+    for graph in (_sliding_pattern(spec,
+                                   distance,
+                                   handoff,
+                                   predecoder="single_error_lut"),
+                  _sliding_pattern(spec,
+                                   distance,
+                                   handoff,
+                                   copies,
+                                   True,
+                                   predecoder="single_error_lut")):
+        for r in (0, rounds // 2, rounds - 1):
+            for q in range(num_qubits):
+                want = [int(q in qubits) for qubits in logicals]
+                got = _stream_shot(graph,
+                                   _measurements(checks, rounds, data=(r, q)))
+                assert got == want, f"data qubit {q} in round {r}"
+
+
+def test_sliding_window_pattern_forward_keeps_one_copy():
+    """A forward hand-off's windows decode one at a time, so a second copy
+    of its layer is refused."""
+    spec, _, _ = _surface_memory(3, 0.01, False)
+    with pytest.raises(Exception, match="max_in_flight must be 1"):
+        _sliding_pattern(spec, 3, "forward", copies=2)
+
+
 def test_parallel_window_surface_code_paths_agree():
     """On random surface-code shots, synchronous and asynchronous streaming
     and the one-shot run give the same corrections."""

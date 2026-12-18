@@ -1603,6 +1603,77 @@ def test_parallel_window_pattern_validates_against_the_schema():
         validator.validate(negative)
 
 
+def _sliding_pattern_yaml(lines, copies=False):
+    """_PATTERN_YAML with its node a sliding_window_pattern: commit and
+    buffer zones of 3 rounds, then `lines`. A forward hand-off keeps one copy
+    of its layer, so max_in_flight goes unless `copies`."""
+    text = _PATTERN_YAML.replace(
+        "          type: parallel_window\n"
+        "          commit_rounds: 3\n"
+        "          buffer_rounds: 3\n"
+        "          gap_rounds: 9\n", "          type: sliding_window_pattern\n"
+        "          commit_rounds: 3\n"
+        "          buffer_rounds: 3\n" + lines)
+    assert "sliding_window_pattern" in text
+    if not copies:
+        text = text.replace("          max_in_flight: 4\n", "")
+    return text
+
+
+_GUARD_PATTERN_LINES = ("          handoff: none\n"
+                        "          boundary_prior: 0.01\n")
+
+
+def test_sliding_window_pattern_round_trips_through_yaml():
+    forward = qec.multi_decoder_config.from_yaml_str(_sliding_pattern_yaml(""))
+    guard = qec.multi_decoder_config.from_yaml_str(
+        _sliding_pattern_yaml(_GUARD_PATTERN_LINES, copies=True))
+    for mdc in (forward, guard):
+        again = qec.multi_decoder_config.from_yaml_str(mdc.to_yaml_str())
+        assert again == mdc
+    node = forward.decoders[0].task_graph.nodes[0]
+    assert node.type == "sliding_window_pattern"
+    assert node.node_params["commit_rounds"] == 3
+    assert node.node_params["buffer_rounds"] == 3
+    assert node.max_in_flight == 1
+    node = guard.decoders[0].task_graph.nodes[0]
+    assert node.node_params["handoff"] == "none"
+    assert node.node_params["boundary_prior"] == 0.01
+    assert node.max_in_flight == 4
+
+
+def test_sliding_window_pattern_rejects_bad_parameters():
+    for lines, text in (
+        ("          handoff: sideways\n", "handoff must be forward or none"),
+        ("          lead_rounds: 2\n", "lead_rounds is for handoff: none"),
+        ("          boundary_prior: 0.01\n",
+         "boundary_prior is for handoff: none"),
+    ):
+        with pytest.raises(RuntimeError, match=text):
+            qec.multi_decoder_config.from_yaml_str(_sliding_pattern_yaml(lines))
+
+
+def test_sliding_window_pattern_validates_against_the_schema():
+    jsonschema = pytest.importorskip("jsonschema")
+    yaml = pytest.importorskip("yaml")
+    import json
+
+    validator = jsonschema.Draft202012Validator(
+        json.loads(qec.decoder_config_json_schema()))
+    validator.validate(yaml.safe_load(_sliding_pattern_yaml("")))
+    validator.validate(
+        yaml.safe_load(_sliding_pattern_yaml(_GUARD_PATTERN_LINES,
+                                             copies=True)))
+    missing = yaml.safe_load(_sliding_pattern_yaml(""))
+    del missing["decoders"][0]["task_graph"]["nodes"][0]["commit_rounds"]
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(missing)
+    # gap_rounds is parallel_window's.
+    unknown = yaml.safe_load(_sliding_pattern_yaml("          gap_rounds: 9\n"))
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(unknown)
+
+
 # A DEM whose detector coordinates carry the colour a colour-code decoder
 # needs. Those annotations have no home in detector_error_model, so a decoder
 # that reads them can only be built from the text -- which is what `stim_dem`

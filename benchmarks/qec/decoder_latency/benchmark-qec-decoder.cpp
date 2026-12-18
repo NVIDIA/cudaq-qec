@@ -45,8 +45,8 @@
 //
 // Values for --param are auto-typed: "true"/"false" -> bool,
 // digits -> uint64, decimal -> double, otherwise -> string. Values for
-// --pattern_param take the type the parallel_window pattern's schema declares
-// for them; a dotted path names a parameter inside a nested section.
+// --pattern_param take the type the row's pattern's schema declares for
+// them; a dotted path names a parameter inside a nested section.
 
 #include "benchmark_instance_pool.h"
 #include "stim.h"
@@ -58,6 +58,7 @@
 #include "cudaq/qec/sparse_binary_matrix.h"
 #include <algorithm>
 #include <any>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -227,10 +228,11 @@ struct options {
   // pattern's accuracy test streams with; only async rows use more than 1,
   // and not the sequential sliding-window ones.
   std::size_t max_in_flight = 4;
-  // A decoder that runs first on every parallel window; empty for none. It
-  // returns fault columns, and the window's decoder decodes what it leaves.
+  // A decoder that runs first on every window of a windowed row; empty for
+  // none. It returns fault columns, and the window's decoder decodes what
+  // it leaves.
   std::string predecoder;
-  // --pattern_param values, PATH -> text: parameters of the parallel_window
+  // --pattern_param values, PATH -> text: parameters of a windowed row's
   // pattern, applied after the layout options and --predecoder.
   std::map<std::string, std::string> pattern_params;
   // Result form every decoder is built with. Streaming reads observable
@@ -338,12 +340,13 @@ void print_usage(const char *argv0) {
       << "                             (default 4; async rows only, and\n"
       << "                             not the sequential sliding-window)\n"
       << "  --predecoder NAME          decoder that runs first on every\n"
-      << "                             parallel window, returning the faults\n"
-      << "                             it finds (default: none)\n"
-      << "  --pattern_param PATH=VALUE any parallel_window parameter, typed\n"
-      << "                             by the pattern's schema; a.b names b\n"
-      << "                             in section a (repeatable; overrides\n"
-      << "                             the layout options and --predecoder)\n"
+      << "                             window of a windowed row, returning\n"
+      << "                             the faults it finds (default: none)\n"
+      << "  --pattern_param PATH=VALUE any parameter of a windowed row's\n"
+      << "                             pattern, typed by its schema; a.b\n"
+      << "                             names b in section a (repeatable;\n"
+      << "                             overrides the layout options and\n"
+      << "                             --predecoder)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -1956,69 +1959,44 @@ graph_options_for(const options &opts, const sweep_point &point,
   return graph_options;
 }
 
-// A sequential sliding window over the per-round chunks, written out: ingest
-// cuts windows that commit c rounds and buffer b after them, one every c
-// rounds, and window k receives window k - 1's committed flips on its
-// first rounds, so the windows decode one after another. One copy of the
-// decoder serves them; more would sit unused and slow the graph.
-std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
-    const dem_matrices &matrices, const std::string &decoder_type,
-    const cudaqx::heterogeneous_map &params, std::size_t c, std::size_t b,
-    const cudaq::qec::task_graph_options &graph_options) {
-  namespace exp = cudaq::qec::experimental;
-  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
-  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
-  exp::window_request request;
-  request.period = rounds(c);
-  request.commit = exp::round_range{0, rounds(c)};
-  request.buffers = {{rounds(c), rounds(c + b)}};
-  request.input = {exp::port_disposition::closed, std::nullopt};
-  request.output = {exp::port_disposition::open, std::nullopt};
-  request.sends = {{"forward", std::nullopt, {}}};
-  nodes[0].id = "ingest";
-  nodes[0].kind = "ingest";
-  nodes[0].dem = *matrices.window_chunks;
-  nodes[0].windows = {{"W", request, ""}};
-  nodes[1].id = "W";
-  nodes[1].kind = "decode_window";
-  nodes[1].decoder_type = decoder_type;
-  nodes[1].params = params;
-  nodes[1].node_params.insert("num_receives", std::size_t{1});
-  nodes[1].max_in_flight = 1;
-  return cudaq::qec::decoding_task_graph::from_topology(
-      std::move(nodes),
-      {{"measurements", "output", "ingest", "input"},
-       {"ingest", "W", "W", "input"},
-       {"W", "forward", "W", "receive_0", -1},
-       {"W", "output", "output", "input"}},
-      graph_options);
-} // end - make_sliding_graph()
+// The pattern node a windowed row decodes through.
+const char *window_pattern_kind(execution_kind execution) {
+  return is_sliding(execution) || is_guard(execution) ? "sliding_window_pattern"
+                                                      : "parallel_window";
+}
 
-// The parallel_window node's parameters at distance @p d: the layout
-// options, where an unset one takes the app examples' d committed rounds,
-// d buffer rounds or gaps of 3d, then --predecoder, then --pattern_param,
-// which overrides both. The graph and the run summary both read them here.
+// The parameters of a windowed row's pattern node at distance @p d: the
+// layout options, where an unset one takes the app examples' d committed
+// rounds, d buffer rounds or gaps of 3d, a guard row's hand-off, then
+// --predecoder, then --pattern_param, which overrides them all. The graph
+// and the run summary both read them here; a guard row's default
+// boundary_prior comes from its model, in make_window_graph().
 // Throws std::invalid_argument for a --pattern_param the schema refuses.
-cudaqx::heterogeneous_map parallel_window_params(const options &opts,
-                                                 std::size_t d) {
+cudaqx::heterogeneous_map window_pattern_params(const options &opts,
+                                                std::size_t d,
+                                                execution_kind execution) {
   const auto or_default = [](std::size_t value, std::size_t fallback) {
     return value != 0 ? value : fallback;
   };
   cudaqx::heterogeneous_map params{
       {"commit_rounds", or_default(opts.commit_rounds, d)},
       {"buffer_rounds", or_default(opts.buffer_rounds, d)},
-      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
       {"output", std::string("corrections")}};
+  if (is_guard(execution))
+    params.insert("handoff", std::string("none"));
+  else if (!is_sliding(execution))
+    params.insert("gap_rounds", or_default(opts.gap_rounds, 3 * d));
   if (!opts.predecoder.empty()) {
     params.insert("predecoder", opts.predecoder);
     params.insert("residual_from", std::string("parity_check"));
   }
   // Last, so that they override the layout options and --predecoder.
   set_schema_params(
-      params, cudaq::qec::task_graph_node_params_schema("parallel_window"),
+      params,
+      cudaq::qec::task_graph_node_params_schema(window_pattern_kind(execution)),
       opts.pattern_params);
   return params;
-} // end - parallel_window_params()
+} // end - window_pattern_params()
 
 // @p params as KEY=VALUE pairs sorted by key, a section as KEY={...}, for
 // the run summary. A value of a type no parameter here takes prints as ?.
@@ -2052,61 +2030,20 @@ std::string describe_params(const cudaqx::heterogeneous_map &params) {
   return out;
 } // end - describe_params()
 
-// A guard sliding window over the per-round chunks, written out: windows
-// commit c rounds between b buffer rounds on each side, one every c rounds,
-// with an open input at @p prior and no sends, so they decode independently;
-// the first round of each commit zone has no finalizer, so the layer declares
-// unchecked seams.
-std::unique_ptr<cudaq::qec::decoding_task_graph>
-make_guard_graph(const dem_matrices &matrices, const std::string &decoder_type,
-                 const cudaqx::heterogeneous_map &params, std::size_t c,
-                 std::size_t b, double prior, std::size_t max_in_flight,
-                 const cudaq::qec::task_graph_options &graph_options) {
-  namespace exp = cudaq::qec::experimental;
-  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
-  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
-  exp::window_request request;
-  request.period = rounds(c);
-  request.commit = exp::round_range{0, rounds(c)};
-  request.buffers = {{-rounds(b), 0}, {rounds(c), rounds(c + b)}};
-  request.input = {exp::port_disposition::open, prior};
-  request.output = {exp::port_disposition::open, std::nullopt};
-  request.soundness = exp::soundness_class::unchecked_seams;
-  nodes[0].id = "ingest";
-  nodes[0].kind = "ingest";
-  nodes[0].dem = *matrices.window_chunks;
-  nodes[0].windows = {{"W", request, ""}};
-  nodes[1].id = "W";
-  nodes[1].kind = "decode_window";
-  nodes[1].decoder_type = decoder_type;
-  nodes[1].params = params;
-  nodes[1].max_in_flight = max_in_flight;
-  return cudaq::qec::decoding_task_graph::from_topology(
-      std::move(nodes),
-      {{"measurements", "output", "ingest", "input"},
-       {"ingest", "W", "W", "input"},
-       {"W", "output", "output", "input"}},
-      graph_options);
-} // end - make_guard_graph()
-
-// One parallel_window node over the per-round chunks, or the sliding window
-// a sliding-window or guard-window row names, decoding each window with the
-// point's decoder and reporting observable corrections. An unset layout
-// takes the app examples' d committed rounds, d buffer rounds, and gaps of
-// 3d; --pattern_param applies to the parallel_window node only.
+// One pattern node over the per-round chunks, decoding each window with the
+// point's decoder and reporting observable corrections: parallel_window, or
+// for a sliding-window or guard-window row the sliding_window_pattern with a
+// forward hand-off or none. An unset layout takes the app examples' d
+// committed rounds, d buffer rounds, and gaps of 3d.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
                   const sweep_point &point,
                   const cudaq::qec::task_graph_options &graph_options) {
-  const std::size_t d = point.distance;
-  const auto or_default = [](std::size_t value, std::size_t fallback) {
-    return value != 0 ? value : fallback;
-  };
   std::vector<cudaq::qec::task_graph_node_config> nodes(1);
   auto &node = nodes.front();
   node.id = "pw";
-  node.kind = "parallel_window";
+  node.kind = window_pattern_kind(point.execution);
   node.dem = *matrices.window_chunks;
   node.decoder_type = point.decoder_name;
   node.params = dec_params;
@@ -2120,23 +2057,26 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
     node.params.insert("merge_strategy", std::string("independent"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
   node.max_in_flight = is_async(point.execution) ? opts.max_in_flight : 1;
+  node.node_params =
+      window_pattern_params(opts, point.distance, point.execution);
+  // Sequential windows decode one after another, so the pattern takes one
+  // copy of its layer.
   if (is_sliding(point.execution))
-    return make_sliding_graph(matrices, node.decoder_type, node.params,
-                              or_default(opts.commit_rounds, d),
-                              or_default(opts.buffer_rounds, d), graph_options);
-  // The open input's prior: the model's largest, as the pattern's default
-  // takes the largest among the faults crossing a seam.
-  if (is_guard(point.execution)) {
+    node.max_in_flight = 1;
+  // A guard row's open input takes the model's largest prior for its
+  // boundary columns, unless a parameter gave one or truncated the input,
+  // which then has no boundary columns.
+  if (is_guard(point.execution) &&
+      !node.node_params.contains("boundary_prior") &&
+      node.node_params.get<std::string>("input_boundary", "columns") !=
+          "truncate") {
     if (matrices.priors.empty())
       throw std::runtime_error(
           "guard-window execution needs a model with at least one fault");
-    return make_guard_graph(
-        matrices, node.decoder_type, node.params,
-        or_default(opts.commit_rounds, d), or_default(opts.buffer_rounds, d),
-        *std::max_element(matrices.priors.begin(), matrices.priors.end()),
-        node.max_in_flight, graph_options);
+    node.node_params.insert(
+        "boundary_prior",
+        *std::max_element(matrices.priors.begin(), matrices.priors.end()));
   }
-  node.node_params = parallel_window_params(opts, d);
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},
@@ -2513,36 +2453,40 @@ int main(int argc, char **argv) {
               ? "chunks"
               : "matrices")
       << "\n";
-  // Windows as their graphs are built: a parallel window's parameters after
-  // --pattern_param, which a sliding or guard window does not take.
-  const auto rounds_or_d = [](std::size_t value) {
-    return value != 0 ? std::to_string(value) : std::string("d");
-  };
-  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_sliding))
-    std::cout << "sliding windows: commit=" << rounds_or_d(opts.commit_rounds)
-              << "  buffer=" << rounds_or_d(opts.buffer_rounds) << "\n";
-  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_guard))
-    std::cout << "guard windows: commit=" << rounds_or_d(opts.commit_rounds)
-              << "  buffer=" << rounds_or_d(opts.buffer_rounds)
-              << "  max_in_flight=" << opts.max_in_flight << " (async)\n";
-  if (std::any_of(opts.executions.begin(), opts.executions.end(),
-                  [](execution_kind e) {
-                    return is_windowed(e) && !is_sliding(e) && !is_guard(e);
-                  })) {
-    std::cout << "parallel windows: max_in_flight=" << opts.max_in_flight
-              << " (async)\n";
-    // Described before printing, so a refused --pattern_param fails the run
-    // here rather than partway through a line or the sweep.
+  // Windows as their graphs are built: each pattern's parameters after
+  // --pattern_param. Described before printing, so a refused
+  // --pattern_param fails the run here rather than partway through the
+  // sweep. Sequential sliding windows always build one copy.
+  const std::array<std::pair<const char *, execution_kind>, 3> window_rows{
+      {{"sliding windows", execution_kind::sliding_window},
+       {"guard windows", execution_kind::guard_window},
+       {"parallel windows", execution_kind::parallel_window}}};
+  for (const auto &[label, execution] : window_rows) {
+    const auto pattern = std::string(window_pattern_kind(execution));
+    const bool sliding = is_sliding(execution);
+    const bool guard = is_guard(execution);
+    std::vector<std::string> described;
+    if (std::none_of(opts.executions.begin(), opts.executions.end(),
+                     [&](execution_kind e) {
+                       return is_windowed(e) && is_sliding(e) == sliding &&
+                              is_guard(e) == guard;
+                     }))
+      continue;
     try {
-      for (const auto d : opts.distances) {
-        const auto described = describe_params(parallel_window_params(opts, d));
-        std::cout << "  d=" << d << ": " << described << "\n";
-      }
+      for (const auto d : opts.distances)
+        described.push_back(
+            describe_params(window_pattern_params(opts, d, execution)));
     } catch (const std::invalid_argument &e) {
       std::cerr << "error: " << e.what() << "\n";
       return 1;
     }
-  } // end - if(parallel windows)
+    std::cout << label << " (" << pattern << "):";
+    if (!sliding)
+      std::cout << " max_in_flight=" << opts.max_in_flight << " (async)";
+    std::cout << "\n";
+    for (std::size_t i = 0; i < described.size(); ++i)
+      std::cout << "  d=" << opts.distances[i] << ": " << described[i] << "\n";
+  } // end - for(window rows)
   std::cout << "instances: ";
   for (std::size_t i = 0; i < opts.instances_list.size(); ++i)
     std::cout << (i ? ", " : "") << opts.instances_list[i];
