@@ -99,6 +99,10 @@
           ``"keep_original"``, or ``"replace"``.
         - `enable_correlations` (bool): Run PyMatching's two-pass correlated
           matching. Defaults to ``false``. See the note below.
+        - `truncated_columns`, `virtual_columns` (lists of column indices):
+          How a windowed decoder describes its slice of the model to
+          correlated matching. Read only with ``enable_correlations``. See the
+          note below.
         - `O` (tensor, optional): A ``num_observables x block_size`` binary
           matrix used to project error frames into observable flips. Its
           presence does not select the result basis. Request observable output
@@ -112,53 +116,64 @@
 
     .. note::
       **Correlated matching.** With ``enable_correlations`` set, a column of
-      ``H`` with more than two set entries is accepted and treated as one
-      correlated error mechanism, for example a Y error that fires two X-type
-      and two Z-type detectors. The decoder splits each such column into
-      existing edges and, on every decode, matches once, lowers the weight of
-      the edges that the matched edges make likely, and matches again. Pass the
-      detector error model without decomposing it, since columns that have
-      already been split no longer say which edges fire together.
+      ``H`` with more than two set entries is one correlated error mechanism,
+      such as a Y error that fires two X-type and two Z-type detectors. The
+      decoder splits it into edges, and each decode matches, lowers the weights
+      that the matched edges imply, and matches again. Pass the detector error
+      model undecomposed: columns that are already split no longer say which
+      edges fire together.
 
-      - ``error_rate_vec`` and ``O`` are required, and ``merge_strategy`` must
-        be ``"independent"`` (the default when the option is set). ``O`` is
-        needed even for an error-frame result: a split is only trusted once
-        it reproduces the column's observables, and without them a logically
-        wrong split can decode worse than uncorrelated matching.
-      - Every part of a split must be an edge that some column of ``H`` with
-        one or two set entries already provides, and the parts' observables
-        must combine to the column's own. A column that cannot be split this
-        way, or that has more than 64 set entries, is rejected at construction
-        with ``std::invalid_argument`` (``ValueError`` in Python), as are
-        missing ``error_rate_vec`` or ``O`` and any other ``merge_strategy``.
-      - The search for a split is exponential in the number of edges that
-        join a column's own detectors. It is limited to one million steps per
-        column, enough for 12 detectors with every pair and boundary edge, and
-        a column that needs more is rejected in the same way.
-      - When several columns provide the same edge, the first one in ``H``
-        supplies its observables.
-      - An error-frame result names columns with one or two set entries only.
-      - Each decode runs two matching passes, and the first also traces the
-        matched edges, so a decode takes more than twice as long.
-      - The option is not supported for the inner decoder of
-        ``sliding_window`` or for the window decoders of a decoding task
-        graph. Those decoders are built without ``O``, so they are rejected at
-        construction, and a window boundary can cut a correlated column so
-        that it can no longer be split.
+      - **Requires** ``error_rate_vec``, ``O`` and ``merge_strategy``
+        ``"independent"``, which is the default with the option. ``O`` is
+        needed even for an error-frame result, because a split is checked
+        against the observables.
+      - **Split.** Each part must be an edge that a column with one or two set
+        entries provides, and the parts' observables must combine to the
+        column's. Of the valid splits the most probable is taken, scored by the
+        product of the edges' probabilities; ties follow the order of the last
+        pass of Stim's ``decompose_errors``. Where no split exists, one part
+        may be an edge that no column provides: the decoder adds it with the
+        observables that are left over, and columns that share such an edge
+        must agree on them.
+      - **Search limit.** The search for a split is exponential in the number
+        of edges that join a column's own detectors. It is limited to one
+        million steps per column, enough for 12 detectors with every pair and
+        boundary edge.
+      - **Rejected** at construction with ``std::invalid_argument``
+        (``ValueError`` in Python): a missing requirement, a column with no
+        split, with more than 64 set entries or whose search passes the limit,
+        and columns that disagree on an added edge.
+      - **Error frames** name columns with one or two set entries; for an edge
+        that several provide, the first in ``H``. An added edge is named as its
+        column together with the columns of that column's other parts.
+      - **Cost and accuracy.** A decode takes more than twice as long. The
+        two-pass rule is a heuristic: at distance 3 a few single errors are
+        decoded wrongly, so at low physical error rates the result can be less
+        accurate than uncorrelated matching. No such error was found at
+        distances 5 and 7.
+      - **Stim.** The split can differ from the decomposition Stim writes for
+        the same circuit. Stim decomposes each error within its noise channel,
+        which a matrix cannot express, splits some two-detector errors into two
+        boundary edges, and adds edges of its own more often.
 
-      When a column has more than one valid split, the one whose edges are
-      most probable on their own is taken: each edge has the combined
-      probability of the one- and two-entry columns that provide it, and a
-      split is scored by the product over its edges. Equally probable splits
-      are resolved in the order of the last pass of Stim's
-      ``decompose_errors``: the lowest detector is paired with each later one
-      in ascending order, then tried alone as a boundary edge, and the first
-      split found is kept.
+      **Windows.** The option works as the inner decoder of ``sliding_window``,
+      when the sliding window is given ``O``, and in every window node of a
+      decoding task graph. A window that decodes a slice of the model describes
+      it with two lists of column indices, which are read only with
+      ``enable_correlations`` and require an error-frame result.
 
-      The result can differ from the decomposition Stim writes for the same
-      circuit. Stim decomposes each error within its own noise channel, which a
-      matrix cannot express, and it also splits some two-detector errors into
-      two boundary edges, which this decoder keeps as one edge.
+      - ``truncated_columns``: columns the slice has cut. They carry the
+        observables of the whole mechanism, so their split is not checked
+        against them. An edge that only truncated columns provide can be part
+        of a truncated column's split only; where a whole column provides it
+        too, the first whole one stands for the edge in a split and in an error
+        frame. ``sliding_window`` supplies this list, and a task graph window
+        adds its crossing columns.
+      - ``virtual_columns``: columns with one or two set entries that are not
+        errors, such as the virtual-outcome columns of a task graph window.
+        They stay edges of the graph, but no split uses them, they add nothing
+        to an edge's probability, and an error frame names one only for an edge
+        that no error column provides.
 
       .. tab:: Python
 

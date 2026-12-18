@@ -127,6 +127,7 @@ Decoder Interfaces
 
 .. doxygenfunction:: cudaq::qec::register_decoder_native_model_source
 .. doxygenfunction:: cudaq::qec::decoder_needs_model_matrices
+.. doxygenfunction:: cudaq::qec::decoder_takes_window_columns
 
 .. doxygenfunction:: cudaq::qec::d_sparse(const cudaq::M2DSparseMatrix &)
 
@@ -144,6 +145,9 @@ Decoder Interfaces
     :protected-members:
 
 .. doxygenstruct:: cudaq::qec::decoder_result
+    :members:
+
+.. doxygenclass:: cudaq::qec::fired_column_provider
     :members:
 
 .. _decoding_task_graph_cpp_api:
