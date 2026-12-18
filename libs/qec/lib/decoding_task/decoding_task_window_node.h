@@ -225,6 +225,8 @@ private:
   std::vector<float_t> flush_scratch_; ///< masked copy of last_result_
   bool last_result_valid_ = false;
   bool flushed_ = false; ///< one commit per tail; see flush()
+  /// flush() ran, so clear_corrections() starts the next shot.
+  bool shot_ended_ = false;
   /// Landing buffer for a routed detection_events value: one whole window,
   /// d_->num_rows() floats, decoded on arrival (enqueue_edge_value path).
   std::vector<float_t> det_buf_;

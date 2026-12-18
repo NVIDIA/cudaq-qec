@@ -1508,7 +1508,7 @@ void decoding_task_graph::impl::consume_streaming_result() {
   // Consuming a complete shot starts the next one, whose closure and
   // coverage are its own: no node or output carries the consumed shot's
   // rounds into it, or a logical observable would be released early. A
-  // scheduled output's fire ordinals keep counting, as its nodes resume.
+  // scheduled output's fire ordinals start over too, as its nodes do.
   const bool shot_ended =
       result.status == task_graph_streaming_status::complete;
   if (shot_ended) {
@@ -1544,6 +1544,7 @@ void decoding_task_graph::impl::consume_streaming_result() {
     if (shot_ended) {
       output.coverage_begin_round = 0;
       output.coverage_end_round = 0;
+      streaming_output_fire_ordinals[k] = 0;
     }
     if (k >= num_correction_outputs)
       unrelease_logical();

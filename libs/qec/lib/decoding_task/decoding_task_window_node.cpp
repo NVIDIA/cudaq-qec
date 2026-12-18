@@ -262,13 +262,19 @@ bool window_node::projects_to_observables() const {
 const uint8_t *window_node::corrections() const { return corr_.data(); }
 
 void window_node::clear_corrections() {
-  std::fill(corr_.begin(), corr_.end(), uint8_t{0});
   // Re-opens a flushed node.  The double-commit hazard is a flushed tail and a
   // later overlapping fire coexisting in one accumulator; zeroing it dissolves
   // that, so streaming may resume.  This is the between-shots call on the wire
   // path -- get_corrections(reset=true) clears rather than resetting -- so
   // requiring reset_decoder() here would strand every session-backed caller.
-  flushed_ = false;
+  // As for every streaming node, clearing an ended shot starts the next one,
+  // so its first window does not hold this shot's last rounds.
+  // reset_streaming_state() clears shot_ended_ before it calls back here.
+  if (shot_ended_) {
+    reset_streaming_state();
+    return;
+  }
+  std::fill(corr_.begin(), corr_.end(), uint8_t{0});
 }
 
 void window_node::reset_streaming_state() {
@@ -281,6 +287,7 @@ void window_node::reset_streaming_state() {
                   "them",
                   ws_.end_guard);
   flushed_ = false;
+  shot_ended_ = false;
   last_result_valid_ = false;
   bytes_in_ = 0;
   std::fill(buf_.begin(), buf_.end(), uint8_t{0});
@@ -309,6 +316,8 @@ void window_node::reject_after_flush(const char *call) const {
 bool window_node::flush() {
   if (flushed_)
     return false;
+  // The shot has ended, whether or not there is a tail to commit below.
+  shot_ended_ = true;
 
   const std::size_t keep = (ws_.size - ws_.stride) * spr_;
   // Also what stops a snapshot cached before reset_decoder() from landing in
@@ -316,16 +325,14 @@ bool window_node::flush() {
   if (fires_since_reset_ == 0) {
     if (bytes_in_ > 0)
       CUDA_QEC_WARN("window_node: {} of {} syndrome bytes never filled a "
-                    "window and are not committed; they remain buffered, so "
-                    "reset_decoder() is required before the next shot",
+                    "window and are not committed",
                     bytes_in_, buf_.size());
     return false;
   }
   if (bytes_in_ > keep)
     CUDA_QEC_WARN(
         "window_node: {} syndrome bytes never reached a full window and are "
-        "not committed; they remain buffered, so reset_decoder() is required "
-        "before the next shot (send whole rounds so the round count satisfies "
+        "not committed (send whole rounds so the round count satisfies "
         "(rounds - window_size) % step_size == 0)",
         bytes_in_ - keep);
 
