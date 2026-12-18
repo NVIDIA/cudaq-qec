@@ -8707,12 +8707,10 @@ TEST(DecodingTaskGraph, RoundsAfterAFinalAreDroppedNotThrown) {
   EXPECT_GT(still_readable.generation, 0u);
   EXPECT_EQ(still_readable.status, task_graph_streaming_status::complete);
 
-  // clear_corrections() consumes the accumulator and re-opens the stream, but
-  // keeps overlap from the last window. One stride must therefore fire.
+  // clear_corrections() consumes the accumulator and re-opens the stream for
+  // the next shot, which starts on an empty window. A whole window must fire.
   graph->clear_corrections();
-  const std::size_t per_round = graph->get_num_msyn_per_round();
-  std::vector<uint8_t> stride(3 * per_round, 0);
-  EXPECT_TRUE(graph->enqueue_syndrome(stride.data(), stride.size()))
+  EXPECT_TRUE(graph->enqueue_syndrome(shot.data(), shot.size()))
       << "the graph stayed closed after clear_corrections()";
 }
 
@@ -8846,11 +8844,11 @@ TEST(DecodingTaskGraph, EnqueueAfterFlushIsRejected) {
   // clear_corrections() is the documented between-shots call, and the one the
   // wire path uses -- get_corrections(reset=true) clears rather than resetting.
   // It empties the accumulator the hazard lives in, so it re-opens the node.
-  // Break-it: clear flushed_ only in reset_streaming_state().
+  // Break-it: drop the shot_ended_ branch from clear_corrections().
   node->clear_corrections();
   EXPECT_NO_THROW(node->enqueue(&zero, 1, round_type::BULK));
 
-  // reset_decoder() also works, and additionally drops the buffered rounds.
+  // reset_decoder() also works.
   for (int i = 0; i < 3; ++i)
     node->enqueue(&zero, 1, round_type::BULK);
   ASSERT_TRUE(node->flush());
@@ -8863,11 +8861,6 @@ TEST(DecodingTaskGraph, TheWireShotLoopSurvivesAFlush) {
   // keep streaming -- no reset_decoder() anywhere, because
   // get_corrections(reset=true) clears rather than resetting. This must not
   // throw and must keep producing results.
-  //
-  // Note clear_corrections() zeroes the XOR accumulator, not the window
-  // buffer, so the window keeps sliding across the boundary; making shots
-  // independent needs reset_decoder(). That is pre-existing streaming
-  // behaviour, not something flush changed.
   auto node = make_guard_probe({4, 2, 1, 1}, 4);
   const uint8_t zero = 0;
   for (int i = 0; i < 4; ++i)
@@ -8880,6 +8873,50 @@ TEST(DecodingTaskGraph, TheWireShotLoopSurvivesAFlush) {
     fired_again |= node->enqueue(&zero, 1, round_type::BULK);
   EXPECT_TRUE(fired_again) << "the node stopped decoding after a flush";
   EXPECT_TRUE(node->flush()) << "the next shot has its own tail to commit";
+}
+
+TEST(DecodingTaskGraph, ClearAfterFlushStartsTheNextShotOnAnEmptyWindow) {
+  // flush() ends the shot even with no tail to commit, as on this
+  // start-guard-only window, so clear_corrections() then starts the next one:
+  // it needs a whole window to fire, and that fire commits its leading guard.
+  // Break-it: set shot_ended_ only where flush() sets flushed_.
+  auto node = make_guard_probe({4, 3, 1, 0}, 4);
+  for (int i = 0; i < 4; ++i)
+    fire_once(*node);
+  ASSERT_FALSE(node->flush());
+  node->clear_corrections();
+
+  for (int i = 0; i < 3; ++i)
+    EXPECT_TRUE(fire_once(*node).empty()) << "fired on the last shot's rounds";
+  EXPECT_EQ(fire_once(*node), (std::vector<uint8_t>{1, 1, 1, 1}));
+}
+
+TEST(DecodingTaskGraph, AShotStartedByClearIsDecodedOnItsOwn) {
+  // A shot with a flip in its last round, then a clean shot. Started by
+  // clear_corrections() after FINAL, the clean shot needs no correction, as
+  // when reset_decoder() starts it.
+  // Break-it: drop the shot_ended_ branch from clear_corrections().
+  const auto stream = [](decoding_task_graph &graph, bool flip) {
+    // 8 rounds: (8 - 5) % 3 == 0, so every round reaches a window.
+    const std::size_t per_round = graph.get_num_msyn_per_round();
+    std::vector<uint8_t> shot(8 * per_round, 0);
+    shot[7 * per_round] = flip;
+    for (std::size_t r = 0; r < 8; ++r)
+      (void)graph.enqueue_syndrome(shot.data() + r * per_round, per_round,
+                                   r == 7 ? round_type::FINAL
+                                          : round_type::BULK);
+    return std::vector<uint8_t>(graph.get_obs_corrections(),
+                                graph.get_obs_corrections() +
+                                    graph.get_num_observables());
+  };
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async ? "async" : "sync");
+    auto graph = make_guarded_graph(
+        {.async_streaming = async, .async_queue_capacity = 2});
+    ASSERT_EQ(stream(*graph, true), std::vector<uint8_t>{1});
+    graph->clear_corrections();
+    EXPECT_EQ(stream(*graph, false), std::vector<uint8_t>{0});
+  }
 }
 
 TEST(DecodingTaskGraph, CorrectionsAreUnchangedByARejectedResume) {
@@ -13663,12 +13700,13 @@ TEST(DecodingTaskGraph, FinalCoverageUsesTheLastGuardedWindowTail) {
   EXPECT_EQ(result.outputs[0].coverage_end_round, 8u);
   EXPECT_EQ(result.outputs[0].status, task_graph_streaming_status::complete);
 
+  // The next shot's first window covers its own rounds from 0.
   graph->clear_corrections();
-  ASSERT_TRUE(graph->enqueue_syndrome(stride.data(), stride.size()));
+  ASSERT_TRUE(graph->enqueue_syndrome(first.data(), first.size()));
   const auto &resumed = graph->streaming_result();
   EXPECT_EQ(resumed.outputs[0].generation, 4u);
-  EXPECT_EQ(resumed.outputs[0].coverage_begin_round, 7u);
-  EXPECT_EQ(resumed.outputs[0].coverage_end_round, 10u);
+  EXPECT_EQ(resumed.outputs[0].coverage_begin_round, 0u);
+  EXPECT_EQ(resumed.outputs[0].coverage_end_round, 4u);
 }
 
 TEST(DecodingTaskGraph, EmptyGuardedTailStillAdvancesPublication) {

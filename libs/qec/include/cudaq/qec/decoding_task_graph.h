@@ -541,7 +541,8 @@ public:
   ///
   /// This zeroes values and marks aggregate and output statuses `pending`, but
   /// preserves sliding-window overlap, coverage, and generation watermarks so
-  /// streaming can continue and the next publication can be detected. Use
+  /// streaming can continue and the next publication can be detected. After a
+  /// FINAL round the overlap is dropped too, starting the next shot. Use
   /// reset_decoder() instead to start a clean shot epoch. For an asynchronous
   /// graph, this first drains all accepted records without flushing guarded
   /// tails.

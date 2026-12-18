@@ -540,15 +540,34 @@ def test_a_final_round_is_a_noop_on_an_unguarded_window():
     assert graph.enqueue_syndrome(bytes(n), qec.round_type.BULK) is False
     assert bytes(graph.get_obs_corrections()) == before
 
-    # clear_corrections() is the between-shots call, so it re-opens.  Feed
-    # rounds rather than a whole shot: clear_corrections zeroes the
-    # accumulator, not the window buffer, so the window still holds carry-over.
+    # clear_corrections() is the between-shots call, so it re-opens.
     graph.clear_corrections()
     per_round = graph.get_num_msyn_per_round()
     fired = [
         graph.enqueue_syndrome(bytes(per_round)) for _ in range(n // per_round)
     ]
     assert any(fired), "the graph stayed closed after clear_corrections()"
+
+
+@pytest.mark.parametrize("async_streaming", [False, True])
+def test_clear_corrections_after_final_starts_the_next_shot(async_streaming):
+    # The next shot's first window must not hold the last shot's rounds, so a
+    # clean shot started by clear_corrections() needs no correction.
+    graph = _guarded_graph(async_streaming)
+    per_round = graph.get_num_msyn_per_round()
+
+    def shot(flip):  # 8 rounds, so every round reaches a window
+        for r in range(8):
+            record = bytearray(per_round)
+            record[0] = flip and r == 7
+            graph.enqueue_syndrome(
+                bytes(record),
+                qec.round_type.FINAL if r == 7 else qec.round_type.BULK)
+        return list(graph.get_obs_corrections())
+
+    assert shot(True) == [1]
+    graph.clear_corrections()
+    assert shot(False) == [0]
 
 
 def test_round_type_is_exposed():

@@ -390,7 +390,8 @@ void bindDecodingTaskGraph(nb::module_ &mod) {
       .def("clear_corrections", &decoding_task_graph::clear_corrections,
            nb::call_guard<nb::gil_scoped_release>(),
            "Consume published corrections while preserving sliding-window "
-           "overlap and publication generations.")
+           "overlap and publication generations. After a FINAL round the "
+           "overlap is dropped too, starting the next shot.")
       .def("reset_decoder", &decoding_task_graph::reset_decoder,
            nb::call_guard<nb::gil_scoped_release>(),
            "Reset all per-shot state on every node.")
