@@ -480,8 +480,10 @@ extended_dem extended_dem_from_css_matrices(const css_code_matrices &code,
   const uint32_t d = nz + nx;
   const uint32_t k = kz + kx;
 
-  check_rate_vector_size(noise.pm_per_check, static_cast<std::size_t>(d),
-                         "pm_per_check", "n_checks");
+  // pm_per_check holds the d checks, then the n data readouts. A chunk has
+  // no readout, so it uses only the first d entries.
+  check_rate_vector_size(noise.pm_per_check, static_cast<std::size_t>(d) + n,
+                         "pm_per_check", "n_measurements");
 
   const auto x_qubits = active_qubits(noise.px, noise.px_per_qubit, n);
   const auto z_qubits = active_qubits(noise.pz, noise.pz_per_qubit, n);
