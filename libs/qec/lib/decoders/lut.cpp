@@ -194,29 +194,28 @@ public:
 
     // Convert syndrome to a string
     std::string syndrome_str(syndrome.size(), '0');
-    int syndrome_weight = 0;
-    bool anyErrors = false;
+    int num_flipped = 0;
     for (std::size_t i = 0; i < syndrome_size; i++) {
       if (cudaq::qec::convert_soft_to_hard(syndrome[i])) {
         syndrome_str[i] = '1';
-        anyErrors = true;
-        syndrome_weight++;
+        num_flipped++;
       }
     }
 
-    if (!anyErrors) {
+    // An all-zero syndrome decodes to no error. It still falls through to the
+    // opt_results block below, so every shot carries the requested keys.
+    auto it = error_signatures.end();
+    if (num_flipped == 0) {
       result.converged = true;
-      finish(result);
-      return result;
-    }
-
-    auto it = error_signatures.find(syndrome_str);
-    if (it != error_signatures.end()) {
-      result.converged = true;
-      for (auto qErr : it->second.error_list)
-        result.result[qErr] = 1.0 - result.result[qErr];
     } else {
-      // Leave result.converged set to false.
+      it = error_signatures.find(syndrome_str);
+      if (it != error_signatures.end()) {
+        result.converged = true;
+        for (auto qErr : it->second.error_list)
+          result.result[qErr] = 1.0 - result.result[qErr];
+      } else {
+        // Leave result.converged set to false.
+      }
     }
 
     // Add opt_results if requested
@@ -232,13 +231,17 @@ public:
       result.opt_results =
           cudaqx::heterogeneous_map(); // Initialize the optional map
       if (error_probability) {
-        if (it != error_signatures.end())
+        // An entry's p is the product of its errors' rates, so the empty
+        // error list of a zero syndrome gets the empty product, 1.0.
+        if (num_flipped == 0)
+          result.opt_results->insert("error_probability", 1.0);
+        else if (it != error_signatures.end())
           result.opt_results->insert("error_probability", it->second.p);
         else
           result.opt_results->insert("error_probability", 0.0);
       }
       if (syndrome_weight) {
-        result.opt_results->insert("syndrome_weight", syndrome_weight);
+        result.opt_results->insert("syndrome_weight", num_flipped);
       }
       if (decoding_time) {
         auto t1 = std::chrono::high_resolution_clock::now();
