@@ -56,6 +56,22 @@ inline dem_chunks_spec rep5_spec(uint64_t num_rounds = 5) {
   return spec;
 } // end - rep5_spec()
 
+/// rep5_spec with a mid-circuit readout phase, a copy of bulk: bulk repeats
+/// and may hand over to readout and back any number of times before final.
+/// A phase graph rather than a chain, so it sets no num_rounds.
+inline dem_chunks_spec readout_graph_spec() {
+  const auto readout = phase_id::from_name("readout");
+  auto spec = rep5_spec();
+  spec.num_rounds.reset();
+  spec.phases.push_back({readout, spec.get_phase(phase_name::dem_bulk)});
+  spec.connections = {{phase_name::dem_init, phase_name::dem_bulk},
+                      {phase_name::dem_bulk, phase_name::dem_bulk},
+                      {phase_name::dem_bulk, readout},
+                      {readout, phase_name::dem_bulk},
+                      {phase_name::dem_bulk, phase_name::dem_final}};
+  return spec;
+}
+
 /// Four timelike faults per round, one per detector; fault 0 flips
 /// @p observable. With @p explicit_d, every phase carries D_sparse over 4
 /// measurements a round.
@@ -245,6 +261,25 @@ inline experimental::window_request sliding(std::int64_t step,
   w.input = {port_disposition::closed, std::nullopt};
   w.output = {port_disposition::open, std::nullopt};
   w.sends = {{"forward", std::nullopt, {}}};
+  return w;
+}
+
+/// A guard sliding window: commit step rounds between lead rounds before
+/// and trail rounds after, with open ports and no sends, so its windows are
+/// independent and the first rows of each commit zone have no finalizer.
+inline experimental::window_request guard(std::int64_t step, std::int64_t lead,
+                                          std::int64_t trail) {
+  using experimental::port_disposition;
+  experimental::window_request w;
+  w.period = step;
+  w.commit = experimental::round_range{0, step};
+  if (lead > 0)
+    w.buffers.push_back({-lead, 0});
+  if (trail > 0)
+    w.buffers.push_back({step, step + trail});
+  w.input = {port_disposition::open, 0.01};
+  w.output = {port_disposition::open, std::nullopt};
+  w.soundness = experimental::soundness_class::unchecked_seams;
   return w;
 }
 

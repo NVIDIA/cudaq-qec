@@ -818,6 +818,312 @@ def test_parallel_window_surface_code_paths_agree():
     assert ones > 0, "every shot corrected nothing"
 
 
+def _both_basis_surface_memory(distance, p, y_crosses_round=False):
+    """Phenomenological memory over both check types of the distance-d
+    surface code, with a Y fault on each data qubit beside its X and its Z
+    fault. A Y fault flips the qubit's Z checks and its X checks, so its
+    column touches up to four detectors. With y_crosses_round a Y fault of a
+    round before the readout strikes between the two kinds of check: the X
+    checks see it a round late, so its column crosses a round. Faults are X,
+    Z, Y, then one measurement fault per check; checks are the Z checks,
+    then the X checks; the observables are logical Z, then logical X.
+    Returns the spec, the checks, the number of Z checks and the two
+    logicals, as rows of qubits."""
+    css = qec.css_matrices_from_code(
+        qec.get_code("surface_code", distance=distance))
+    n = css.hz.shape[1]
+    z_checks = [[int(q) for q in np.nonzero(row)[0]] for row in css.hz]
+    x_checks = [[int(q) for q in np.nonzero(row)[0]] for row in css.hx]
+    checks = z_checks + x_checks
+    logicals = [[int(q) for q in np.nonzero(css.lz[0])[0]],
+                [int(q) for q in np.nonzero(css.lx[0])[0]]]
+    bulk_rows, next_rows, readout_rows, observables = [], [], [], []
+    for i, qubits in enumerate(checks):
+        first = 0 if i < len(z_checks) else n
+        single = [first + q for q in qubits]
+        y = [2 * n + q for q in qubits]
+        late = y_crosses_round and i >= len(z_checks)
+        bulk_rows += single + ([] if late else y) + [3 * n + i, -1]
+        next_rows += (y if late else []) + [3 * n + i, -1]
+        readout_rows += single + y + [-1]
+    for first, qubits in zip((0, n), logicals):
+        observables += [first + q for q in qubits]
+        observables += [2 * n + q for q in qubits] + [-1]
+    bulk = qec.DemChunkSpec()
+    bulk.num_faults = 3 * n + len(checks)
+    bulk.error_rates = [p] * bulk.num_faults
+    bulk.O_sparse = observables
+    bulk.seam_specs = [
+        _seam_entry(qec.seam_name.prev_round, bulk_rows),
+        _seam_entry(qec.seam_name.next_round, next_rows),
+    ]
+    readout = qec.DemChunkSpec()
+    readout.num_faults = 3 * n
+    readout.error_rates = [p] * readout.num_faults
+    readout.O_sparse = observables
+    readout.seam_specs = [_seam_entry(qec.seam_name.prev_round, readout_rows)]
+    seam = qec.SeamConnection()
+    seam.from_seam = qec.seam_name.next_round
+    seam.to_seam = qec.seam_name.prev_round
+    bulk_entry = qec.PhaseSpecEntry()
+    bulk_entry.id = qec.SeamId("bulk")
+    bulk_entry.spec = bulk
+    readout_entry = qec.PhaseSpecEntry()
+    readout_entry.id = qec.SeamId("final")
+    readout_entry.spec = readout
+    spec = qec.DemChunksSpec()
+    spec.phases = [bulk_entry, readout_entry]
+    spec.connections = [
+        _make_connection("bulk", "bulk"),
+        _make_connection("bulk", "final"),
+    ]
+    spec.seam = seam
+    return spec, checks, len(z_checks), logicals
+
+
+def _correlated_pattern(spec,
+                        distance,
+                        params,
+                        copies=1,
+                        async_streaming=False):
+    node = qec.TaskGraphNodeConfig()
+    node.id = "pw"
+    node.kind = "parallel_window"
+    node.dem = spec
+    node.decoder_type = "pymatching"
+    node.params = params
+    node.node_params = {
+        "commit_rounds": distance,
+        "buffer_rounds": distance,
+        "gap_rounds": 3 * distance,
+        "output": "corrections",
+    }
+    node.max_in_flight = copies
+    options = qec.TaskGraphOptions()
+    options.async_streaming = async_streaming
+    return qec.DecodingTaskGraph.from_topology([node], options=options)
+
+
+def _y_fault_measurements(checks, num_z, rounds, r, q, y_crosses_round):
+    """One measurement per check per round for a Y fault on qubit q in round
+    r: its Z checks read 1 from round r on, and its X checks from round r,
+    or with y_crosses_round and r before the readout, from round r + 1."""
+    late = y_crosses_round and r < rounds - 1
+    out = []
+    for t in range(rounds):
+        for i, qubits in enumerate(checks):
+            first = r + 1 if late and i >= num_z else r
+            out.append(int(q in qubits and t >= first))
+    return out
+
+
+@pytest.mark.parametrize("y_crosses_round", [False, True])
+def test_parallel_window_decodes_correlated_faults_with_correlated_matching(
+        y_crosses_round):
+    """A model whose Y faults are single columns over up to four detectors
+    is only accepted with correlated matching, to which each window names
+    its cut and its virtual columns. Every Y fault, at the shot's start,
+    middle and end, then decodes exactly, synchronously and asynchronously
+    with four copies of each layer: it corrects each logical that holds its
+    qubit. That holds when the Y faults cross a round too, where a window
+    that imports the next round's rows holds only half of what explains
+    such a fault."""
+    distance = 3
+    rounds = 8 * distance + 1
+    spec, checks, num_z, logicals = _both_basis_surface_memory(
+        distance, 0.01, y_crosses_round)
+    num_qubits = max(max(qubits) for qubits in checks) + 1
+
+    with pytest.raises(RuntimeError, match="Invalid column in H"):
+        _correlated_pattern(spec, distance, {"merge_strategy": "independent"})
+
+    params = {"enable_correlations": True}
+    for graph in (_correlated_pattern(spec, distance, params),
+                  _correlated_pattern(spec, distance, params, 4, True)):
+        for r in (0, rounds // 2, rounds - 2, rounds - 1):
+            for q in range(num_qubits):
+                want = [int(q in qubits) for qubits in logicals]
+                got = _stream_shot(
+                    graph,
+                    _y_fault_measurements(checks, num_z, rounds, r, q,
+                                          y_crosses_round))
+                assert got == want, f"Y fault on qubit {q} in round {r}"
+
+
+def _correlated_window_node(spec, kind, node_params=None):
+    """A graph of one window node of the given kind over spec, decoding with
+    correlated matching."""
+    node = qec.TaskGraphNodeConfig()
+    node.id = "window"
+    node.kind = kind
+    node.dem = spec
+    node.decoder_type = "pymatching"
+    node.params = {"enable_correlations": True}
+    if node_params:
+        node.node_params = node_params
+    return qec.DecodingTaskGraph.from_topology([node])
+
+
+def _closed_correlated_model(window_rounds, y_crosses_round):
+    """The both-basis surface-code model closed to a shot of window_rounds
+    rounds: its spec, the number of checks, and a standalone correlated
+    matching decoder over the closed matrices together with them."""
+    spec, checks, _, _ = _both_basis_surface_memory(3, 0.01, y_crosses_round)
+    spec.num_rounds = window_rounds
+    dem = qec.dem_close_all(qec.dem_chunks_from_spec(spec))
+    H = np.asarray(dem.detector_error_matrix)
+    O = np.asarray(dem.observables_flips_matrix)
+    rates = np.array(dem.error_rates)
+    assert H.sum(axis=0).max() > 2, "the model has no wide column"
+    decoder = qec.get_decoder("pymatching",
+                              H,
+                              O=O,
+                              error_rate_vec=rates,
+                              output="observables",
+                              enable_correlations=True)
+    return spec, len(checks), decoder, H, rates
+
+
+def _decoded(decoder, detectors):
+    """The observable flips a standalone decoder predicts, as a list."""
+    return np.round(decoder.decode(detectors).result).astype(int).tolist()
+
+
+@pytest.mark.parametrize("y_crosses_round", [False, True])
+@pytest.mark.parametrize("kind, sliding", [("single_window", False),
+                                           ("sliding_window", True)])
+def test_window_nodes_decode_correlated_faults_as_a_standalone_decoder(
+        kind, sliding, y_crosses_round):
+    """A single_window node, and a sliding_window node whose windows tile the
+    stream, give their decoder a window's whole model with its observables.
+    Each corrects sampled shots of a model with wide columns as a standalone
+    correlated decoder does, run at once and streamed."""
+    rounds = 5
+    spec, num_checks, reference, H, rates = _closed_correlated_model(
+        rounds, y_crosses_round)
+    node_params = {"window_size": rounds, "step_size": rounds}
+    graph = _correlated_window_node(spec, kind,
+                                    node_params if sliding else None)
+    record = graph.get_num_msyn_per_round()
+    syndromes, _ = qec.dem_sampling(H, 100, rates, seed=3)
+    corrected = 0
+    for detectors in np.asarray(syndromes, dtype=np.uint8):
+        want = _decoded(reference, detectors)
+        # A check's measurements are the running parity of its detectors.
+        bits = np.bitwise_xor.accumulate(detectors.reshape(rounds, num_checks),
+                                         axis=0).reshape(-1)
+        shot = qec.MeasurementResults()
+        shot.bits = [int(b) for b in bits]
+        assert list(graph.run(shot).bits) == want
+        graph.reset_decoder()
+        for at in range(0, len(bits), record):
+            graph.enqueue_syndrome(bytes(bits[at:at + record]))
+        assert list(graph.get_obs_corrections()) == want
+        graph.clear_corrections()
+        corrected += any(want)
+    assert corrected > 0, "no shot needed a correction"
+
+
+@pytest.mark.parametrize("y_crosses_round", [False, True])
+@pytest.mark.parametrize("step", [1, 2])
+def test_sliding_window_node_decodes_overlapping_correlated_windows(
+        step, y_crosses_round):
+    """A sliding_window node without guards decodes each window as a whole
+    shot. Every fire of overlapping windows corrects what a standalone
+    correlated decoder corrects for that window's measurements."""
+    window = 5
+    spec, num_checks, reference, _, _ = _closed_correlated_model(
+        window, y_crosses_round)
+    graph = _correlated_window_node(spec, "sliding_window", {
+        "window_size": window,
+        "step_size": step
+    })
+    rng = np.random.default_rng(11)
+    stream = (rng.random((40, num_checks)) < 0.03).astype(np.uint8)
+    graph.reset_decoder()
+    fires = corrected = 0
+    for r, measurements in enumerate(stream):
+        if not graph.enqueue_syndrome(bytes(measurements)):
+            continue
+        # The window's first round has no round before it to difference with.
+        detectors = stream[r - window + 1:r + 1].copy()
+        detectors[1:] ^= stream[r - window + 1:r]
+        want = _decoded(reference, detectors.reshape(-1))
+        assert list(graph.get_obs_corrections()) == want, f"round {r}"
+        graph.clear_corrections()
+        fires += 1
+        corrected += any(want)
+    assert fires == (len(stream) - window) // step + 1
+    assert corrected > 0, "no window needed a correction"
+
+
+_GUARDED_WINDOW = {
+    "window_size": 5,
+    "step_size": 3,
+    "start_guard": 1,
+    "end_guard": 1,
+}
+
+
+@pytest.mark.parametrize("y_crosses_round", [False, True])
+def test_guarded_sliding_window_node_decodes_correlated_faults(y_crosses_round):
+    """A sliding_window node with guard rounds asks for an error frame and
+    withholds the observables, which correlated matching is given all the
+    same. A shot of one window, run at once or streamed and ended, is
+    corrected as a single_window node corrects it."""
+    rounds = _GUARDED_WINDOW["window_size"]
+    spec, num_checks, _, H, rates = _closed_correlated_model(
+        rounds, y_crosses_round)
+    guarded = _correlated_window_node(spec, "sliding_window", _GUARDED_WINDOW)
+    whole = _correlated_window_node(spec, "single_window")
+    syndromes, _ = qec.dem_sampling(H, 100, rates, seed=3)
+    corrected = 0
+    for detectors in np.asarray(syndromes, dtype=np.uint8):
+        bits = np.bitwise_xor.accumulate(detectors.reshape(rounds, num_checks),
+                                         axis=0).reshape(-1)
+        shot = qec.MeasurementResults()
+        shot.bits = [int(b) for b in bits]
+        want = list(whole.run(shot).bits)
+        assert list(guarded.run(shot).bits) == want
+        assert _stream_shot(guarded, shot.bits) == want
+        corrected += any(want)
+    assert corrected > 0, "no shot needed a correction"
+
+
+@pytest.mark.parametrize("y_crosses_round", [False, True])
+def test_arbitrary_length_sliding_window_node_decodes_correlated_faults(
+        y_crosses_round):
+    """An arbitrary_length sliding_window node decodes in windows that cut the
+    faults reaching past their last round, and names those columns. Every Y
+    fault of shots of many lengths then decodes exactly."""
+    spec, checks, num_z, logicals = _both_basis_surface_memory(
+        3, 0.01, y_crosses_round)
+    # The node needs a first phase apart from the repeating one.
+    phases = spec.phases
+    initial = qec.PhaseSpecEntry()
+    initial.id = qec.SeamId("init")
+    initial.spec = phases[0].spec
+    spec.phases = [initial] + list(phases)
+    spec.connections = [
+        _make_connection("init", "bulk"),
+        _make_connection("bulk", "bulk"),
+        _make_connection("bulk", "final"),
+    ]
+    graph = _correlated_window_node(
+        spec, "sliding_window", dict(_GUARDED_WINDOW, arbitrary_length=True))
+    num_qubits = max(max(qubits) for qubits in checks) + 1
+    for rounds in (3, 4, 5, 6, 7, 8, 17):
+        for r in range(rounds):
+            for q in range(num_qubits):
+                want = [int(q in qubits) for qubits in logicals]
+                got = _stream_shot(
+                    graph,
+                    _y_fault_measurements(checks, num_z, rounds, r, q,
+                                          y_crosses_round))
+                assert got == want, (
+                    f"Y fault on qubit {q} in round {r} of {rounds}")
+
+
 def _with_readout(spec, rows):
     """spec with rows as its readout phase's m2o_sparse."""
     phases = spec.phases

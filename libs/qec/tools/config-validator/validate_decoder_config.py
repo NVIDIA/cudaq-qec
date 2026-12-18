@@ -27,14 +27,16 @@ and 2 for a usage or schema error.
 
 What is checked: key names and their placement, value types, which model
 form a decoder entry uses (flat ``H_sparse``/``O_sparse``/``D_sparse``
-matrices, ``dem_chunks``, or ``stim_dem_path``), the parameter names of each
+matrices, ``dem_chunks``, or ``stim_dem``/``stim_dem_path``), the parameter names of each
 decoder type, and the cross-field rules the server applies while parsing
 (required fields per form, ``H_sparse``/``D_sparse`` row counts against
 ``syndrome_size``, matrix entries below ``block_size``, fields a form
-derives and therefore forbids). What cannot be checked here: the per-decoder
-``validate`` hooks, DEM-chunk seam consistency, and anything that needs the
-constructed decoder. Those run only when the server loads the configuration,
-so a file that passes here may still be rejected at load.
+derives and therefore forbids, and the ``dem_chunks`` connection graph and
+the seam widths each connection joins). What cannot be checked here: the
+per-decoder ``validate`` hooks, the DEM-chunk seam checks made when the
+chunks are built, and anything that needs the constructed decoder. Those
+run only when the server loads the configuration, so a file that passes
+here may still be rejected at load.
 
 Task-graph configurations (a decoder entry with a ``task_graph`` block) are
 reported as invalid unless ``--allow-task-graph`` is given.
@@ -442,7 +444,8 @@ def unknown_type_locations(doc, known_types):
 # decoder entry, so they are part of parsing and the offline validator applies
 # them too. They are a transcription of that code and use its wording. Only
 # the per-decoder validate hooks and the checks that need the constructed
-# decoder (D row count against a Stim model, DEM chunk seams) stay server-only.
+# decoder (D row count against a Stim model, seams of built DEM chunks) stay
+# server-only.
 
 
 def _ints(value):
@@ -460,6 +463,27 @@ _MAX_SYNDROME_MAPPING_ROWS = 16
 def _is_int_list(value):
     return isinstance(value, list) and all(
         LlvmScalars.integer(v) is not None for v in value)
+
+
+def _args_rates(args, path="decoder_custom_args"):
+    """Every ``error_rate_vec`` in ``args`` and the parameter sections nested
+    in it, as ``(path, value)`` pairs in document order.
+
+    The parser takes rates from any section a registered schema nests (a
+    subschema or a discriminated parameter, such as ``sliding_window``'s
+    ``inner_decoder_params``) and moves them to the decoder. In arguments
+    that passed the schema every mapping is such a section, since no other
+    parameter kind holds one.
+    """
+    found = []
+    if not isinstance(args, dict):
+        return found
+    for key, value in args.items():
+        if key == "error_rate_vec":
+            found.append((f"{path}.{key}", value))
+        elif isinstance(value, dict):
+            found.extend(_args_rates(value, f"{path}.{key}"))
+    return found
 
 
 def _number_list(value):
@@ -580,7 +604,92 @@ def dem_chunks_checks(chunks, who, where):
                 return fail(f"Invalid dem_chunks for {who}: dem_chunks_spec: "
                             f"a connection names phase '{conn[key]}', which "
                             "has no spec")
+    message = _connection_problem(chunks["seam"], connections, phases)
+    if message:
+        return fail(f"Invalid dem_chunks for {who}: dem_chunks_spec: {message}")
     return problems
+
+
+def _reachable(seeds, adjacent):
+    """The phases reachable from ``seeds`` along ``adjacent``."""
+    seen = set(seeds)
+    queue = list(seeds)
+    while queue:
+        for name in adjacent[queue.pop()]:
+            if name not in seen:
+                seen.add(name)
+                queue.append(name)
+    return seen
+
+
+def _seam_rows(spec, seam):
+    """seam_rows() in extended_dem.cpp: the rows a phase puts in seam
+    ``seam``. Shorthand H_sparse rows fill every seam, else the seam's own
+    rows count; 0 without either."""
+    entries = spec.get("seam_specs")
+    if not isinstance(entries, list) or not entries:
+        return _ints(spec.get("H_sparse")).count(-1)
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("name") == seam:
+            inner = entry.get("spec")
+            if isinstance(inner, dict):
+                return _ints(inner.get("H_sparse")).count(-1)
+    return 0
+
+
+def _connection_problem(seam, connections, phases):
+    """validate_connections() in extended_dem.cpp, on connections whose
+    phases all have specs: the connection shape, read from the connections
+    directly, then the seam bands each connection joins. Returns the
+    message of the first violation, or None."""
+    order = []  # phases by first mention, as the server indexes them
+    succ, pred = {}, {}  # non-self successors and predecessors
+    listed = set()
+    for conn in connections:
+        edge = (conn["from"], conn["to"])
+        if edge in listed:
+            return f"connection '{edge[0]}' -> '{edge[1]}' is listed twice"
+        listed.add(edge)
+        for name in edge:
+            if name not in succ:
+                order.append(name)
+                succ[name], pred[name] = [], []
+        if edge[0] != edge[1]:
+            succ[edge[0]].append(edge[1])
+            pred[edge[1]].append(edge[0])
+
+    starts = [name for name in order if not pred[name]]
+    terminals = [name for name in order if not succ[name]]
+    if not starts:
+        return (f"no start phase; every phase, '{order[0]}' included, is "
+                "entered from another phase")
+    if len(starts) > 1:
+        return (f"phases '{starts[0]}' and '{starts[1]}' are both start "
+                "phases (entered from no other phase); a shot has one")
+    if not terminals:
+        return (f"no terminal phase; every phase, '{order[0]}' included, "
+                "leads to another phase")
+    reached = _reachable(starts, succ)
+    ending = _reachable(terminals, pred)
+    for name in order:
+        if name not in reached:
+            return (f"phase '{name}' is not reachable from start phase "
+                    f"'{starts[0]}'")
+    for name in order:
+        if name not in ending:
+            return (f"phase '{name}' cannot reach a terminal phase, so a "
+                    "shot that enters it never ends")
+
+    specs = {}
+    for phase in phases:
+        specs.setdefault(phase["name"], phase["spec"])
+    for conn in connections:
+        width_from = _seam_rows(specs[conn["from"]], seam["from"])
+        width_to = _seam_rows(specs[conn["to"]], seam["to"])
+        if width_from and width_to and width_from != width_to:
+            return (f"connection '{conn['from']}' -> '{conn['to']}': seam "
+                    f"width mismatch ({width_from} vs {width_to})")
+    return None
 
 
 def syndrome_mapping_checks(rows, where):
@@ -630,13 +739,23 @@ def server_checks_for_decoder(decoder, where):
     D = _ints(decoder.get("D_sparse"))
     block_size = LlvmScalars.integer(decoder.get("block_size", "0")) or 0
     syndrome_size = LlvmScalars.integer(decoder.get("syndrome_size", "0")) or 0
-    args = decoder.get("decoder_custom_args")
-    rates = decoder.get("error_rate_vec") or (
-        args.get("error_rate_vec") if isinstance(args, dict) else None) or []
+    args_rates = _args_rates(decoder.get("decoder_custom_args"))
+    if len(args_rates) > 1:
+        return fail("error_rate_vec is supplied more than once in "
+                    f"decoder_custom_args: '{args_rates[0][0]}' and "
+                    f"'{args_rates[1][0]}'. Supply model error rates in "
+                    "exactly one location.")
+    if "error_rate_vec" in decoder and args_rates:
+        return fail("error_rate_vec is supplied both at the decoder "
+                    f"configuration level and at '{args_rates[0][0]}'. "
+                    "Supply model error rates in exactly one location.")
+    rates = decoder.get("error_rate_vec") or (args_rates[0][1]
+                                              if args_rates else None) or []
     if _is_empty_sequence_scalar(rates):
         rates = []
     has_chunks = "dem_chunks" in decoder
-    from_dem = bool(decoder.get("stim_dem_path"))
+    from_dem = bool(decoder.get("stim_dem_path") or decoder.get("stim_dem"))
+    dem_key = "stim_dem_path" if decoder.get("stim_dem_path") else "stim_dem"
 
     if "task_graph" in decoder:
         if not has_chunks and not H:
@@ -645,8 +764,12 @@ def server_checks_for_decoder(decoder, where):
         if not H:
             return problems  # Chunk form carries its own DEM.
 
+    if decoder.get("stim_dem_path") and decoder.get("stim_dem"):
+        return fail(f"{who} sets both stim_dem and stim_dem_path; the model "
+                    "comes in exactly one form, inline or by file")
+
     if has_chunks and from_dem:
-        return fail(f"dem_chunks and stim_dem_path must not both be set for "
+        return fail(f"dem_chunks and {dem_key} must not both be set for "
                     f"{who}; each describes the whole DEM on its own.")
 
     def reject_derived(key, present, source):
@@ -673,14 +796,14 @@ def server_checks_for_decoder(decoder, where):
         if problems:
             return problems
     elif from_dem:
-        reject_derived("H_sparse", bool(H), "stim_dem_path")
-        reject_derived("O_sparse", bool(O), "stim_dem_path")
-        reject_derived("error_rate_vec", bool(rates), "stim_dem_path")
+        reject_derived("H_sparse", bool(H), dem_key)
+        reject_derived("O_sparse", bool(O), dem_key)
+        reject_derived("error_rate_vec", bool(rates), dem_key)
         if problems:
             return problems
         if not D:
             return fail(f"D_sparse is required for {who} alongside "
-                        "stim_dem_path, which describes the DEM but not the "
+                        f"{dem_key}, which describes the DEM but not the "
                         "detectors this decoder is sent.")
     else:
         missing = [
@@ -692,8 +815,9 @@ def server_checks_for_decoder(decoder, where):
                         f"{', '.join(missing)}. A flat DEM names block_size, "
                         "syndrome_size, H_sparse, O_sparse and D_sparse "
                         "together; use dem_chunks to describe the same DEM one "
-                        "round at a time, or stim_dem_path to name the model "
-                        "text itself, instead.")
+                        "round at a time, or stim_dem or stim_dem_path to "
+                        "give the model text itself, inline or by file, "
+                        "instead.")
         if not H and syndrome_size > 0:
             return fail(f"H_sparse is required for {who} unless dem_chunks is "
                         "present, which describes the same DEM one round at a "
@@ -737,6 +861,21 @@ def server_checks(doc):
     return problems
 
 
+def _model_form_problems(doc, error):
+    """The parser's message for a decoder entry that fits no model form.
+
+    The schema's oneOf over the model forms only says that the entry matches
+    none of them. When that is the only schema error, the parser's
+    cross-field checks name the rule the entry breaks, such as a Stim model
+    given both inline and by file. Returns [] for any other error.
+    """
+    path = list(error.absolute_path)
+    if error.validator != "oneOf" or len(path) != 2 or path[0] != "decoders":
+        return []
+    return server_checks_for_decoder(doc["decoders"][path[1]],
+                                     f"decoders/{path[1]}")
+
+
 def validate_document(doc, validator, allow_task_graph=False, known_types=None):
     """Return ``[(where, message), ...]`` for ``doc``; empty when it is valid."""
     if isinstance(doc, dict) and isinstance(doc.get("transport"), EmptyScalar):
@@ -770,6 +909,10 @@ def validate_document(doc, validator, allow_task_graph=False, known_types=None):
         best = jsonschema.exceptions.best_match([err])
         where = "/".join(str(p) for p in best.absolute_path) or "<root>"
         if any(where == p or where.startswith(p + "/") for p in skip_prefixes):
+            continue
+        form = _model_form_problems(doc, err)
+        if form:
+            problems.extend(form)
             continue
         problems.append((where, best.message))
     if not problems:

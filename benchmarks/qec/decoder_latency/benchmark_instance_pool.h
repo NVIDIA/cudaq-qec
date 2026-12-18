@@ -44,6 +44,9 @@ struct instance_result {
   std::vector<double> final_enqueue_us;
   /// @brief Correction-readout latency after FINAL enqueue returns.
   std::vector<double> correction_readout_us;
+  /// @brief reset_decoder() latency before the shot: for an asynchronous
+  /// graph, the wait for the previous shot's session to release the graph.
+  std::vector<double> reset_us;
   /// @brief Microseconds this instance spent in its own timed region, entering
   /// to leaving its run phase. Construction, warmup, thread spawn and teardown
   /// all fall outside it, as does the wait every other instance's stragglers
@@ -207,10 +210,11 @@ std::string pin_current_thread(const cpu_block &block);
 
 /// @brief Which sample vector of an instance_result to read.
 enum class instance_sample_kind {
-  shot,              ///< instance_result::shot_us
-  tail,              ///< instance_result::tail_us
-  final_enqueue,     ///< instance_result::final_enqueue_us
-  correction_readout ///< instance_result::correction_readout_us
+  shot,               ///< instance_result::shot_us
+  tail,               ///< instance_result::tail_us
+  final_enqueue,      ///< instance_result::final_enqueue_us
+  correction_readout, ///< instance_result::correction_readout_us
+  reset               ///< instance_result::reset_us
 };
 
 /// @brief Concatenate one sample vector from every instance, in order.

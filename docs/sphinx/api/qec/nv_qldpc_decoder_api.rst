@@ -162,7 +162,10 @@
       must set `clip_value` to a non-zero value to use this option. Setting
       this option to True makes it run approximately 5-10% slower, but you
       are guaranteed to get repeatable results, which is often useful for
-      both timing and detailed syndrome analysis. Introduced in 0.6.0.
+      both timing and detailed syndrome analysis. Repeatable means that
+      decoding the same syndromes again with the same CUDA-Q QEC version on
+      the same GPU gives identical results. Results can differ between
+      versions, GPU models, and builds. Introduced in 0.6.0.
     - `bp_seed` (int): Seed for random number generation used in `bp_method=3` or
       `bp_method=5` (disordered memory BP), or in `composition=1` (sequential relay).
       Optional parameter, defaults to 42 if not provided. Introduced in 0.5.0.

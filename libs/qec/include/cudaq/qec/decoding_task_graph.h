@@ -587,6 +587,11 @@ public:
   /// that run fires. Zero for a synchronous graph.
   std::size_t async_thread_count() const noexcept;
 
+  /// Rounds an asynchronous graph's producer may queue ahead: the
+  /// async_queue_capacity it was given, or the size it chose for 0. Zero for
+  /// a synchronous graph.
+  std::size_t async_queue_capacity() const noexcept;
+
   /// Empty when supports_streaming() is true; otherwise the first deterministic
   /// build-time reason streaming execution is unavailable.
   const std::string &streaming_incompatibility_reason() const noexcept;
@@ -727,8 +732,9 @@ namespace cudaq::qec::detail {
 /// several modules; the name stays until every registration is released.
 class __attribute__((visibility("default"))) edge_value_registration {
 public:
-  /// Registers T under `name`.  Throws std::invalid_argument if the name is
-  /// empty or already names another type.
+  /// Registers T under `name`, with the size edge_value_storage<T> reports.
+  /// Throws std::invalid_argument if the name is empty or already names
+  /// another type.
   template <typename T>
   edge_value_registration(std::string name, std::in_place_type_t<T>)
       : edge_value_registration(
@@ -738,6 +744,10 @@ public:
             },
             [](std::any &dst, std::any &src) {
               std::any_cast<T &>(dst) = std::move(std::any_cast<T &>(src));
+            },
+            [](const std::any &value) {
+              return edge_value_storage<T>::bytes(
+                  std::any_cast<const T &>(value));
             }) {
     static_assert(std::is_copy_assignable_v<T> && std::is_move_assignable_v<T>,
                   "an edge-value type must be copy- and move-assignable");
@@ -754,7 +764,8 @@ public:
 private:
   edge_value_registration(std::string name, edge_value_type type,
                           void (*copy_assign)(std::any &, const std::any &),
-                          void (*move_assign)(std::any &, std::any &));
+                          void (*move_assign)(std::any &, std::any &),
+                          std::size_t (*storage_bytes)(const std::any &));
   std::string name_;
 };
 

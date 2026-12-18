@@ -63,6 +63,10 @@ public:
   /// Id of the held type, or nullopt when empty.
   std::optional<edge_value_type> type() const;
 
+  /// The bytes a copy of the held payload takes, as its type's
+  /// edge_value_storage reports; 0 when empty.
+  std::size_t storage_bytes() const;
+
   template <typename T>
   const T *get_if() const noexcept {
     return std::any_cast<T>(&value_);

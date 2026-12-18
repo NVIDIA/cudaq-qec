@@ -76,6 +76,14 @@ To compare synchronous and asynchronous task-graph streaming with PyMatching:
   --mode stream
 ```
 
+To compare PyMatching with and without correlated matching on the same shots:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching,pymatching-correlated \
+  --distances 5,7,13
+```
+
 ## Workload and sweep behavior
 
 The benchmark generates a Stim `rotated_memory_z` circuit for every requested
@@ -92,11 +100,15 @@ The sweep is the Cartesian product of:
 - `--noise P` or `--noises P[,P,...]` (default: 0.001)
 - `--decoder_instances N[,N,...]` (default: 1)
 - `--executions E[,E,...]` (`decoder`, `task-graph`, `task-graph-async`,
-  `parallel-window`, or `parallel-window-async`; default: `decoder`)
+  `parallel-window`, `parallel-window-async`, `sliding-window`,
+  `sliding-window-async`, `guard-window`, or `guard-window-async`;
+  default: `decoder`)
 
 Option names accept either hyphens or underscores.
 
-`--async_queue_capacity N` controls the bounded queue used by each async instance: how many rounds the producer may run ahead of the graph. Its default is 32, matching `task_graph_options::async_queue_capacity`. A windowed graph that falls behind admits the rounds queued behind it together, up to one first-layer period (3d rounds by default) at a time, so a deep queue lets it catch up in batches; a shallow one caps those batches. A graph that falls behind returns FINAL's result only after draining its queue, so a deeper queue trades tail latency for throughput. Passing zero reserves one slot per detector round in the shot.
+`--async_queue_capacity N` controls the bounded queue used by each async instance: how many rounds the producer may run ahead of the graph. By default the graph sizes it, as `task_graph_options::async_queue_capacity` of 0 does: 32, or for windowed rows `max_in_flight + 1` window periods of a layer. A windowed graph that falls behind admits the rounds queued behind it together, up to one first-layer period (3d rounds by default) at a time, so a deep queue lets it catch up in batches; a shallow one caps those batches. A graph that falls behind returns FINAL's result only after draining its queue, so a deeper queue trades tail latency for throughput. Passing zero here differs from the library's 0: it reserves one slot per detector round in the shot.
+
+`--async_num_workers N` sets how many pool threads run an async graph's fires. The default, 0, lets the graph size its pool: for a windowed graph, every copy that may fire at once plus one.
 
 `--dedicate_async_coordinator` reserves the last CPU in each pinned instance
 block for the task graph's coordinator and removes it from the producer and
@@ -128,7 +140,40 @@ The window layout defaults to the app examples': each window commits `d` rounds 
 - `--commit_rounds N` (default: the distance)
 - `--buffer_rounds N` (default: the distance)
 - `--gap_rounds N` (default: three times the distance)
-- `--max_in_flight N`: copies of each window layer that may decode at once (default 4). A synchronous row decodes one window at a time whatever its value.
+- `--max_in_flight N`: copies of each window layer that may decode at once (default 4). Only async rows use it, and not the sequential sliding-window ones: a synchronous row decodes one window at a time whatever its value, and sequential sliding-window rows always build one copy.
+- `--predecoder NAME`: a decoder that runs first on every parallel window and returns the faults it finds; the row's decoder then decodes only what it leaves (default: none). Sliding-window and guard-window rows ignore it.
+- `--pattern_param PATH=VALUE` (repeatable): any parameter of the `parallel_window` pattern, typed as the pattern's schema declares it. A dotted path names a parameter inside a nested section, such as a predecoder's own parameters. It is applied last, so it overrides the layout options above and `--predecoder`; a parameter the schema does not have is refused before any row runs. Sliding-window and guard-window rows ignore it.
+
+The run summary prints, for each distance, the `parallel_window` parameters the rows are built with once these overrides are applied, predecoder and its parameters included, so a run's configuration can be read back from its output.
+
+`--predecoder NAME` is short for `--pattern_param predecoder=NAME --pattern_param residual_from=parity_check`. Everything else about a predecoder goes through `--pattern_param`. For example, pymatching as the predecoder needs a merge strategy of its own:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async \
+  --distances 7 --rounds 100 \
+  --mode stream --round_interval_us 1 \
+  --predecoder pymatching \
+  --pattern_param predecoder_params.merge_strategy=smallest_weight
+```
+
+A TensorRT engine that returns observables and residual detectors takes one input shape, so each layer names its own engine and only the windows of a shot's interior are predecoded:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async \
+  --distances 7 --rounds 100 \
+  --mode stream --round_interval_us 1 \
+  --pattern_param predecoder=trt_decoder \
+  --pattern_param residual_from=model \
+  --pattern_param predecoder_variants=bulk \
+  --pattern_param predecoder_params_a.onnx_load_path=layer_a.onnx \
+  --pattern_param predecoder_params_a.engine_output_format=observables_and_residual_detectors \
+  --pattern_param predecoder_params_b.onnx_load_path=layer_b.onnx \
+  --pattern_param predecoder_params_b.engine_output_format=observables_and_residual_detectors
+```
 
 For example, to compare windowed decoding with monolithic pymatching on long shots:
 
@@ -141,7 +186,32 @@ For example, to compare windowed decoding with monolithic pymatching on long sho
   --shots 1000 --csv
 ```
 
-A window decodes to error mechanisms, so pymatching in a window needs a merge strategy for parallel edges; windowed rows default it to `smallest_weight`, as the app examples do, unless `--param merge_strategy=...` is given. A window's decoder is built from that window's model alone. It is given no `detector_round`, and `--source chunks` is refused for windowed rows, since they always build from their own chunks. As with the other graph rows, `--output errors` is refused. The logical error rate should stay close to the monolithic row's at the same point; windows that commit too few rounds or buffer too few lose accuracy at their seams.
+A window decodes to error mechanisms, so pymatching in a window needs a merge strategy for parallel edges; windowed rows default it to `independent`, the strategy the monolithic row's observable output uses, unless `--param merge_strategy=...` is given, so the rows' logical error rates compare like for like. A window's decoder is built from that window's model alone. It is given no `detector_round`, and `--source chunks` is refused for windowed rows, since they always build from their own chunks. As with the other graph rows, `--output errors` is refused. The logical error rate should stay close to the monolithic row's at the same point; windows that commit too few rounds or buffer too few lose accuracy at their seams.
+
+## Sliding-window rows
+
+`sliding-window` and `sliding-window-async` decode each shot through a sequential sliding window over the same per-round chunks, written out as an `ingest` node and one `decode_window` node: each window commits `--commit_rounds` rounds (default: the distance), buffers `--buffer_rounds` after them (default: the distance), and receives the previous window's committed flips on its first rounds. The windows therefore decode one after another: to keep up, each must finish within `--commit_rounds` round intervals, which `--round_interval_us` paces. `--gap_rounds` and `--max_in_flight` do not apply: the window decoder has one copy, since a second could never run. Compare them with the parallel-window rows at the same layout:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions parallel-window-async,sliding-window-async \
+  --distances 5,11 --rounds 1000 \
+  --mode stream --round_interval_us 1 \
+  --shots 1000 --csv
+```
+
+`guard-window` and `guard-window-async` decode through a guard sliding window, also written out as `ingest` and one `decode_window` node: each window commits `--commit_rounds` rounds between `--buffer_rounds` on each side, with an open input at the model's largest prior and nothing passed between windows, so up to `--max_in_flight` windows decode at once. The first round of each commit zone has no finalizing window, so the layer declares `soundness_class: unchecked_seams`. Compare the layouts' logical error rates against the monolithic `decoder` row:
+
+```bash
+./benchmarks/qec/decoder_latency/benchmark-qec-decoder \
+  --decoders pymatching \
+  --executions decoder,parallel-window,sliding-window,guard-window \
+  --distances 3,5,7 --rounds 60 --noises 0.002,0.004,0.006 \
+  --buffer_rounds 3 --mode batch --shots 10000 --csv
+```
+
+The notes on merge strategy, `--source` and `--output` above apply to these rows too.
 
 ## Decoder options
 
@@ -215,6 +285,32 @@ CPUs for the instance thread so the decoder's worker pool does not contend
 with the thread driving its fork-join work. Explicit nonzero thread counts are
 forwarded unchanged.
 
+## Correlated matching
+
+`pymatching-correlated` is the one `--decoders` name that is not a plugin. It
+builds the `pymatching` plugin with `enable_correlations=true` and reports its
+rows under its own name and id, so listing it beside `pymatching` puts the two
+in one table.
+
+Every other decoder is built from the decomposed detector error model, in
+which Stim has split each error mechanism into graphlike components.
+Correlated matching needs the mechanisms whole, so `pymatching-correlated` is
+built from the same circuit's undecomposed model. Both models describe the same
+circuit and the two decoders are timed on the same sampled shots, so the
+latency and `LER` columns compare directly.
+
+- It works with every `--executions` value, both `--output` forms and both
+  `--source` forms.
+- A `--param merge_strategy=...` is not forwarded to it. Correlated matching
+  merges parallel edges independently and accepts no other strategy, so the
+  value applies to the `pymatching` rows only.
+- A correlated decode runs two matching passes, so expect its latency to be
+  more than twice that of `pymatching`.
+
+Passing `--param enable_correlations=true` to plain `pymatching` is not a
+substitute: on the decomposed model there is nothing left to correlate, so it
+pays for the second pass and decodes exactly as before.
+
 ## What is timed
 
 Select `--mode batch`, `--mode stream`, or `--mode both` (the default).
@@ -237,6 +333,9 @@ In streaming mode:
 - CSV output also reports the FINAL enqueue and correction-readout portions
   separately. Their sum is the end-to-end tail sample.
 - Pacing waits are excluded from decoder-work and tail-latency samples.
+- The `reset_decoder()` call before each shot is timed on its own and is in
+  neither sample. For an asynchronous graph it includes the wait for the
+  previous shot's session to release the graph.
 
 For task-graph executions, the final detector round is submitted as `FINAL`.
 Consequently, `task-graph-async` tail latency includes waiting for all queued
@@ -302,7 +401,8 @@ The human-readable report includes decoder, distance, rounds, instances,
 shots, noise, latency percentiles, detector rounds per second, and logical
 error rate. Streaming output has a separate table for final-round tail
 latency, followed by a decomposition table showing FINAL-enqueue and
-correction-readout p50/p99 values. Completed tables are printed after the
+correction-readout p50/p99 values and the reset's p50, p99 and maximum.
+Completed tables are printed after the
 requested point list finishes.
 While the sweep runs, progress for each point is printed immediately to
 standard error, including its ordinal, configuration, and elapsed wall time.
@@ -313,12 +413,19 @@ CSV columns are:
 
 ```text
 csv,mode,execution,round_interval_us,async_queue_capacity,coordinator_affinity,
-async_spin_pause_iters,id,decoder,d,rounds,det_rounds,instances,shots,
-total_shots,noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,
+async_spin_pause_iters,async_workers,id,decoder,d,rounds,det_rounds,instances,
+shots,total_shots,noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,
 tail_p99,tail_max,final_enqueue_min,final_enqueue_p50,final_enqueue_p99,
 final_enqueue_max,correction_readout_min,correction_readout_p50,
-correction_readout_p99,correction_readout_max,rounds_s,ler
+correction_readout_p99,correction_readout_max,rounds_s,ler,reset_p50,reset_p99,
+reset_max
 ```
+
+`async_queue_capacity` is the queue the row's graph used, as it sized it when
+`--async_queue_capacity` is not given; 0 for a row without an async graph.
+`async_workers` is likewise the pool threads that ran the graph's fires,
+without its coordinator, as it sized the pool when `--async_num_workers` is
+not given; 0 for a row without an async graph.
 
 Minimum and maximum samples are labeled ``min`` and ``max`` rather than p0 and
 p100. This distinguishes observed extrema from percentile estimates and makes
@@ -357,6 +464,8 @@ surface-code matrix input and flat parameter interface.
 The following decoders are supported directly:
 
 - `pymatching`: the default CPU comparison decoder.
+- `pymatching-correlated`: `pymatching` with `enable_correlations`. See
+  [Correlated matching](#correlated-matching).
 - `nv-fusion-decoder`: supports batch and native real-time streaming
   measurements. The CMake option `CUDAQ_QEC_BUILD_FUSION_DECODER` must be
   enabled.

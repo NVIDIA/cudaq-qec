@@ -44,8 +44,11 @@ struct measurement_results {
 };
 
 /// Marker carried by every node's implicit `done` output, which fires when the
-/// node has completed execution. It lets an edge
-/// express "after this node" without an explicit data dependence.
+/// node has completed execution. It lets an edge express "after this node"
+/// without an explicit data dependence. In streaming, indexed fires send
+/// completions at their instance index. A streaming `done` wire connects
+/// nodes that both join by index or both join by record, or an indexed node
+/// to a record-joined input that accepts unordered completions.
 struct completion {};
 
 /// Aggregated detection events: s = D * m (mod 2).
@@ -66,7 +69,8 @@ struct error_pattern {
 /// Whether a shot's window solutions were checked against their detectors
 /// and held: not_checked unless every window reaching the output checks its
 /// solution (verify_residual); else closed when every solution satisfied
-/// its window, and open when one did not.
+/// its window, and open when one did not. Each check is window-local, so
+/// closed covers no row that no window finalizes (soundness_class).
 enum class task_graph_closure { not_checked, closed, open };
 
 /// Final observable correction. The role (L_raw, L_flip, or L_obs) is carried
@@ -120,6 +124,35 @@ inline constexpr edge_value_type logical_outcome_type =
     edge_value_type::of<logical_outcome>();
 inline constexpr edge_value_type completion_type =
     edge_value_type::of<completion>();
+
+/// The bytes a copy of an edge-value payload of type `T` takes, itself and
+/// what it owns. A graph counts it for the copies it reserves before a shot.
+/// Specialize it, before registering `T`, for a type that owns heap storage;
+/// otherwise a copy counts as sizeof(T).
+template <typename T>
+struct edge_value_storage {
+  static std::size_t bytes(const T &) { return sizeof(T); }
+};
+
+/// The built-in payloads own their bits.
+template <>
+struct edge_value_storage<measurement_results> {
+  static std::size_t bytes(const measurement_results &value) {
+    return sizeof(value) + value.bits.size();
+  }
+};
+template <>
+struct edge_value_storage<detection_events> {
+  static std::size_t bytes(const detection_events &value) {
+    return sizeof(value) + value.bits.size() * sizeof(float_t);
+  }
+};
+template <>
+struct edge_value_storage<logical_outcome> {
+  static std::size_t bytes(const logical_outcome &value) {
+    return sizeof(value) + value.bits.size();
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Primitive task functions

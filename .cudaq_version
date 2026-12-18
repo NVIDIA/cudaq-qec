@@ -1,6 +1,6 @@
 {
   "cudaq": {
     "repository": "NVIDIA/cuda-quantum",
-    "ref": "e56e181e515b4818072617271e1593f995bc53ab"
+    "ref": "6b077b69ba57622646cff8357dc3feaa6b57654f"
   }
 }

@@ -12,6 +12,10 @@ extern "C" {
 __attribute__((visibility("default"))) void __cudaq_deviceCodeHolderAdd() {}
 __attribute__((visibility("default"))) void __cudaq_registerLinkableKernel() {}
 __attribute__((visibility("default"))) void __cudaq_registerRunnableKernel() {}
+__attribute__((visibility("default"))) void __cudaq_registerArgsCreator() {}
+__attribute__((visibility("default"))) void __cudaq_registerKernelName() {}
+// CUDAQ-COMPAT(cuda-quantum#5999): Old spellings, pre-rename of the runtime
+// C-API. Remove once all supported CUDA-Q versions use the new symbols.
 __attribute__((visibility("default"))) void cudaqRegisterArgsCreator() {}
 __attribute__((visibility("default"))) void cudaqRegisterKernelName() {}
 }

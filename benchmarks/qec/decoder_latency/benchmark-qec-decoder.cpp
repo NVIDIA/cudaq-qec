@@ -21,7 +21,11 @@
 //
 // Run with --help for the available knobs.
 //
-// Examples, where <decoder> is any name the plugin registry resolves:
+// Examples, where <decoder> is any name the plugin registry resolves, or
+// pymatching-correlated: pymatching with enable_correlations, on the model
+// with its correlated error mechanisms left whole. Listing it beside
+// pymatching compares the two on the same shots:
+//   benchmark-qec-decoder --decoders pymatching,pymatching-correlated
 //   benchmark-qec-decoder --decoders <decoder>,<decoder>
 //   benchmark-qec-decoder \
 //     --decoders <decoder>,<decoder> \
@@ -33,8 +37,16 @@
 //   benchmark-qec-decoder --decoders <decoder> --param num_threads=4 \
 //     --decoder_instances 4 --instance_core_base 8 --instance_core_width 4
 //
+//   benchmark-qec-decoder --decoders pymatching --mode stream \
+//     --executions parallel-window-async \
+//     --pattern_param predecoder=pymatching \
+//     --pattern_param residual_from=parity_check \
+//     --pattern_param predecoder_params.merge_strategy=smallest_weight
+//
 // Values for --param are auto-typed: "true"/"false" -> bool,
-// digits -> uint64, decimal -> double, otherwise -> string.
+// digits -> uint64, decimal -> double, otherwise -> string. Values for
+// --pattern_param take the type the parallel_window pattern's schema declares
+// for them; a dotted path names a parameter inside a nested section.
 
 #include "benchmark_instance_pool.h"
 #include "stim.h"
@@ -45,17 +57,20 @@
 #include "cudaq/qec/extended_dem.h"
 #include "cudaq/qec/sparse_binary_matrix.h"
 #include <algorithm>
+#include <any>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -88,7 +103,11 @@ enum class execution_kind {
   task_graph,
   task_graph_async,
   parallel_window,
-  parallel_window_async
+  parallel_window_async,
+  sliding_window,
+  sliding_window_async,
+  guard_window,
+  guard_window_async
 };
 
 // Render one execution selector in row names and configuration output.
@@ -104,6 +123,14 @@ std::string execution_name(execution_kind kind) {
     return "parallel-window";
   case execution_kind::parallel_window_async:
     return "parallel-window-async";
+  case execution_kind::sliding_window:
+    return "sliding-window";
+  case execution_kind::sliding_window_async:
+    return "sliding-window-async";
+  case execution_kind::guard_window:
+    return "guard-window";
+  case execution_kind::guard_window_async:
+    return "guard-window-async";
   }
   return "unknown";
 }
@@ -111,13 +138,47 @@ std::string execution_name(execution_kind kind) {
 // Whether @p kind runs its graph on the asynchronous executor.
 bool is_async(execution_kind kind) {
   return kind == execution_kind::task_graph_async ||
-         kind == execution_kind::parallel_window_async;
+         kind == execution_kind::parallel_window_async ||
+         kind == execution_kind::sliding_window_async ||
+         kind == execution_kind::guard_window_async;
 }
 
-// Whether @p kind decodes through a parallel_window node.
+// Whether @p kind decodes through a sequential sliding window.
+bool is_sliding(execution_kind kind) {
+  return kind == execution_kind::sliding_window ||
+         kind == execution_kind::sliding_window_async;
+}
+
+// Whether @p kind decodes through a guard sliding window.
+bool is_guard(execution_kind kind) {
+  return kind == execution_kind::guard_window ||
+         kind == execution_kind::guard_window_async;
+}
+
+// Whether @p kind decodes in windows over per-round chunks.
 bool is_windowed(execution_kind kind) {
   return kind == execution_kind::parallel_window ||
-         kind == execution_kind::parallel_window_async;
+         kind == execution_kind::parallel_window_async || is_sliding(kind) ||
+         is_guard(kind);
+}
+
+// A --decoders entry: the label its rows carry, the plugin that decodes them
+// and whether it runs correlated matching.
+struct decoder_entry {
+  std::string label;
+  std::string plugin;
+  bool correlated = false;
+};
+
+// The one --decoders label that is not a plugin name. It builds pymatching
+// with enable_correlations, which splits each error mechanism that fires more
+// than two detectors itself, so it is given the undecomposed model.
+const char *const correlated_pymatching = "pymatching-correlated";
+
+decoder_entry resolve_decoder(const std::string &label) {
+  if (label == correlated_pymatching)
+    return {label, "pymatching", true};
+  return {label, label, false};
 }
 
 // ── Options
@@ -149,18 +210,29 @@ struct options {
   bool run_batch = true;
   bool run_stream = true;
   std::vector<execution_kind> executions = {execution_kind::decoder};
-  // Zero selects one complete shot's detector-round count per sweep point.
-  std::size_t async_queue_capacity = 32;
+  // Zero selects one complete shot's detector-round count per sweep point;
+  // unset lets the graph size its queue.
+  std::optional<std::size_t> async_queue_capacity;
   bool dedicate_async_coordinator = false;
   std::size_t async_spin_pause_iters = 0;
-  // parallel_window layout. 0 = unset: d committed and d buffer rounds per
-  // window, in gaps of 3d rounds, as the realtime app examples use.
+  // Pool threads running an async graph's fires. 0 lets the graph size its
+  // pool (task_graph_options::async_num_workers unset).
+  std::size_t async_num_workers = 0;
+  // Window layout. 0 = unset: d committed and d buffer rounds per window,
+  // and parallel-window gaps of 3d rounds, as the realtime app examples use.
   std::size_t commit_rounds = 0;
   std::size_t buffer_rounds = 0;
   std::size_t gap_rounds = 0;
   // Copies of each window layer that may decode at once. 4, as the
-  // pattern's accuracy test streams with; only async rows use more than 1.
+  // pattern's accuracy test streams with; only async rows use more than 1,
+  // and not the sequential sliding-window ones.
   std::size_t max_in_flight = 4;
+  // A decoder that runs first on every parallel window; empty for none. It
+  // returns fault columns, and the window's decoder decodes what it leaves.
+  std::string predecoder;
+  // --pattern_param values, PATH -> text: parameters of the parallel_window
+  // pattern, applied after the layout options and --predecoder.
+  std::map<std::string, std::string> pattern_params;
   // Result form every decoder is built with. Streaming reads observable
   // corrections either way.
   cudaq::qec::decode_result_type output =
@@ -191,7 +263,10 @@ void print_usage(const char *argv0) {
   std::cout
       << "Usage: " << argv0 << " [options]\n"
       << "  --decoders NAME[,...]      plugins to compare (default: "
-         "pymatching)\n"
+         "pymatching).\n"
+      << "                             pymatching-correlated is pymatching\n"
+      << "                             with enable_correlations, on the\n"
+      << "                             undecomposed model\n"
       << "  --distance N               single distance (default 5)\n"
       << "  --distances N[,N,...]      distances to sweep\n"
       << "  --rounds N[,N,...]         round counts to sweep "
@@ -224,18 +299,24 @@ void print_usage(const char *argv0) {
       << "  --mode M                   batch, stream, or both (default both)\n"
       << "  --executions E[,...]       decoder, task-graph, "
          "task-graph-async,\n"
-      << "                             parallel-window, or\n"
-      << "                             parallel-window-async (default "
+      << "                             parallel-window,\n"
+      << "                             parallel-window-async, sliding-window,\n"
+      << "                             sliding-window-async, guard-window,\n"
+      << "                             or guard-window-async (default "
          "decoder)\n"
       << "  --async_queue_capacity N   rounds an async graph's producer may "
          "queue ahead\n"
-      << "                             (default: 32; 0 reserves one shot)\n"
+      << "                             (default: the graph sizes it; 0\n"
+      << "                             reserves one shot)\n"
       << "  --dedicate_async_coordinator\n"
       << "                             reserve the last CPU in each pinned "
          "instance block\n"
       << "  --async_spin_pause_iters N active coordinator pauses before "
          "parking "
          "(default 0)\n"
+      << "  --async_num_workers N      pool threads running an async graph's\n"
+      << "                             fires (default 0: the graph sizes "
+         "its pool)\n"
       << "  --output F                 observables or errors (default\n"
       << "                             observables). errors times decode()\n"
       << "                             returning H columns, scored by O*e;\n"
@@ -245,14 +326,24 @@ void print_usage(const char *argv0) {
       << "                             per-round DEM chunks of the same "
          "model,\n"
       << "                             padded to one detector width per round\n"
-      << "  --commit_rounds N          parallel-window rounds each window\n"
-      << "                             commits (default: distance)\n"
-      << "  --buffer_rounds N          parallel-window buffer rounds on each\n"
-      << "                             side (default: distance)\n"
+      << "  --commit_rounds N          rounds each window commits, and a\n"
+      << "                             sliding window's step (default:\n"
+      << "                             distance)\n"
+      << "  --buffer_rounds N          window buffer rounds: on each side of\n"
+      << "                             a parallel or guard window, after a\n"
+      << "                             sequential one (default: distance)\n"
       << "  --gap_rounds N             parallel-window rounds between A\n"
       << "                             windows (default: 3 * distance)\n"
-      << "  --max_in_flight N          parallel-window copies of each layer\n"
-      << "                             (default 4; async rows only)\n"
+      << "  --max_in_flight N          window copies of each layer\n"
+      << "                             (default 4; async rows only, and\n"
+      << "                             not the sequential sliding-window)\n"
+      << "  --predecoder NAME          decoder that runs first on every\n"
+      << "                             parallel window, returning the faults\n"
+      << "                             it finds (default: none)\n"
+      << "  --pattern_param PATH=VALUE any parallel_window parameter, typed\n"
+      << "                             by the pattern's schema; a.b names b\n"
+      << "                             in section a (repeatable; overrides\n"
+      << "                             the layout options and --predecoder)\n"
       << "  --param KEY=VALUE          extra param forwarded to all decoders\n"
       << "                             (repeatable; auto-typed)\n"
       << "  --csv                      emit machine-readable CSV rows\n"
@@ -306,10 +397,20 @@ std::vector<execution_kind> parse_executions(const std::string &text) {
       out.push_back(execution_kind::parallel_window);
     else if (value == "parallel-window-async")
       out.push_back(execution_kind::parallel_window_async);
+    else if (value == "sliding-window")
+      out.push_back(execution_kind::sliding_window);
+    else if (value == "sliding-window-async")
+      out.push_back(execution_kind::sliding_window_async);
+    else if (value == "guard-window")
+      out.push_back(execution_kind::guard_window);
+    else if (value == "guard-window-async")
+      out.push_back(execution_kind::guard_window_async);
     else
       throw std::invalid_argument(
           "--executions entries must be decoder, task-graph, "
-          "task-graph-async, parallel-window, or parallel-window-async");
+          "task-graph-async, parallel-window, parallel-window-async, "
+          "sliding-window, sliding-window-async, guard-window, "
+          "guard-window-async");
   }
   return out;
 }
@@ -413,6 +514,8 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
       opts.async_queue_capacity = std::stoull(val);
     } else if (arg == "--async_spin_pause_iters") {
       opts.async_spin_pause_iters = std::stoull(val);
+    } else if (arg == "--async_num_workers") {
+      opts.async_num_workers = std::stoull(val);
     } else if (arg == "--commit_rounds") {
       opts.commit_rounds = std::stoull(val);
     } else if (arg == "--buffer_rounds") {
@@ -421,6 +524,8 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
       opts.gap_rounds = std::stoull(val);
     } else if (arg == "--max_in_flight") {
       opts.max_in_flight = std::stoull(val);
+    } else if (arg == "--predecoder") {
+      opts.predecoder = val;
     } else if (arg == "--output") {
       if (val == "observables") {
         opts.output = cudaq::qec::decode_result_type::observables;
@@ -449,6 +554,20 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
         return false;
       }
       opts.extra_params.push_back({val.substr(0, eq), val.substr(eq + 1)});
+    } else if (arg == "--pattern_param") {
+      const auto eq = val.find('=');
+      if (eq == std::string::npos || eq == 0) {
+        std::cerr << "error: --pattern_param requires PATH=VALUE format\n";
+        exit_code = 1;
+        return false;
+      }
+      if (!opts.pattern_params.emplace(val.substr(0, eq), val.substr(eq + 1))
+               .second) {
+        std::cerr << "error: --pattern_param " << val.substr(0, eq)
+                  << " is given twice\n";
+        exit_code = 1;
+        return false;
+      }
     } else {
       std::cerr << "error: unknown option " << typed << "\n";
       print_usage(argv[0]);
@@ -502,7 +621,7 @@ bool parse_args(int argc, char **argv, options &opts, int &exit_code) {
   if (opts.source == cudaq::qec::decoder_model_source::dem_chunks &&
       std::any_of(opts.executions.begin(), opts.executions.end(),
                   is_windowed)) {
-    std::cerr << "error: --source chunks does not apply to parallel-window "
+    std::cerr << "error: --source chunks does not apply to windowed "
                  "executions, which build their windows from their own "
                  "per-round chunks\n";
     exit_code = 1;
@@ -670,6 +789,19 @@ measurements_per_round(const circuit_records &records,
   return widths;
 } // end - measurements_per_round()
 
+// The circuit's detector error model: with @p decompose_errors every error
+// mechanism split into graphlike components, as uncorrelated matching needs,
+// and without it each mechanism whole, as correlated matching needs.
+stim::DetectorErrorModel circuit_dem(const stim::Circuit &circuit,
+                                     bool decompose_errors) {
+  return stim::ErrorAnalyzer::circuit_to_detector_error_model(
+      circuit, decompose_errors, /*fold_loops=*/true,
+      /*allow_gauge_detectors=*/false,
+      /*approximate_disjoint_errors_threshold=*/0,
+      /*ignore_decomposition_failures=*/false,
+      /*block_decomposition_from_introducing_remnant_edges=*/false);
+}
+
 benchmark_data generate_data(const options &opts, std::size_t distance,
                              std::size_t rounds, double noise) {
   stim::CircuitGenParameters gen(rounds, distance, "rotated_memory_z");
@@ -731,12 +863,7 @@ benchmark_data generate_data(const options &opts, std::size_t distance,
       data.observable_masks[s] ^= uint64_t{1};
   }
 
-  data.dem = stim::ErrorAnalyzer::circuit_to_detector_error_model(
-      data.circuit, /*decompose_errors=*/true, /*fold_loops=*/true,
-      /*allow_gauge_detectors=*/false,
-      /*approximate_disjoint_errors_threshold=*/0,
-      /*ignore_decomposition_failures=*/false,
-      /*block_decomposition_from_introducing_remnant_edges=*/false);
+  data.dem = circuit_dem(data.circuit, /*decompose_errors=*/true);
   return data;
 } // end - generate_data()
 
@@ -750,14 +877,16 @@ struct dem_matrices {
   // The same model as per-round chunks, for --source chunks.
   std::optional<cudaq::qec::dem_chunks_spec> chunks;
   // The model as one chunk per measurement round, with its D, for
-  // parallel-window rows.
+  // windowed rows.
   std::optional<cudaq::qec::dem_chunks_spec> window_chunks;
 };
 
-// Extract H, O, and priors from the decomposed DEM without depending on
-// PyMatching internals.  Stim's decompose_errors=true splits hyperedges
-// into graphlike components separated by ^ (is_separator()) targets; each
-// component becomes one column of H with 1 or 2 non-zero rows.
+// Extract H, O, and priors from a DEM without depending on PyMatching
+// internals.  Stim's decompose_errors=true splits hyperedges into graphlike
+// components separated by ^ (is_separator()) targets; each component becomes
+// one column of H with 1 or 2 non-zero rows.  An undecomposed DEM has no
+// separators, so each error mechanism is one column, however many detectors
+// it fires.
 dem_matrices make_matrices(const stim::DetectorErrorModel &dem) {
   struct edge {
     double p = 0.0;
@@ -824,11 +953,11 @@ std::vector<int32_t> detector_round_map(const stim::Circuit &circuit) {
 }
 
 // Give every detector round the widest round's width, renumbering detector d
-// of round r to r * width + d, in the matrices, the sampled syndromes and @p
-// dr. Chunked models carry one detector width per round, and Stim's first and
-// last rounds hold fewer detectors than the bulk; the added detectors flip
-// with no fault, so they never fire.
-void pad_rounds(dem_matrices &m, benchmark_data &data,
+// of round r to r * width + d, in every model's matrices, the sampled
+// syndromes and @p dr. Chunked models carry one detector width per round, and
+// Stim's first and last rounds hold fewer detectors than the bulk; the added
+// detectors flip with no fault, so they never fire.
+void pad_rounds(const std::vector<dem_matrices *> &models, benchmark_data &data,
                 std::vector<int32_t> &dr) {
   if (!std::is_sorted(dr.begin(), dr.end()))
     throw std::runtime_error("--source chunks needs detectors numbered round "
@@ -848,13 +977,15 @@ void pad_rounds(dem_matrices &m, benchmark_data &data,
   }
   const std::size_t nd = num_rounds * width;
 
-  auto columns = m.H.to_nested_csc();
-  for (auto &column : columns)
-    for (auto &det : column)
-      det = padded[det];
-  m.H = cudaq::qec::sparse_binary_matrix::from_nested_csc(
-      static_cast<index_type>(nd), static_cast<index_type>(columns.size()),
-      columns);
+  for (auto *m : models) {
+    auto columns = m->H.to_nested_csc();
+    for (auto &column : columns)
+      for (auto &det : column)
+        det = padded[det];
+    m->H = cudaq::qec::sparse_binary_matrix::from_nested_csc(
+        static_cast<index_type>(nd), static_cast<index_type>(columns.size()),
+        columns);
+  }
   for (std::size_t s = 0; s < data.soft_syndromes.size(); ++s) {
     std::vector<cudaq::qec::float_t> soft(nd, 0.0);
     std::vector<uint8_t> hard(nd, 0);
@@ -1042,7 +1173,7 @@ void add_window_chunks(dem_matrices &m, const benchmark_data &data,
       static_cast<std::size_t>(data.circuit.count_measurements());
   std::vector<std::int64_t> h_sparse, d_sparse;
   if (total != rounds * per_round + num_data)
-    throw std::runtime_error("parallel-window execution expected " +
+    throw std::runtime_error("windowed execution expected " +
                              std::to_string(rounds * per_round + num_data) +
                              " measurements, d^2 - 1 per round and d^2 at "
                              "readout, but the circuit has " +
@@ -1106,6 +1237,126 @@ void insert_typed(cudaqx::heterogeneous_map &m, const std::string &key,
   m.insert(key, val);
 }
 
+// Refuse a --pattern_param value: @p path was given @p text where
+// @p expected is wanted.
+[[noreturn]] void reject_pattern_param(const std::string &path,
+                                       const std::string &text,
+                                       const std::string &expected) {
+  throw std::invalid_argument("--pattern_param " + path + "=" + text +
+                              ": expected " + expected);
+}
+
+// Insert @p text under @p spec's key in @p params as the kind stores it.
+// @p path names the parameter in a message.
+// Throws std::invalid_argument for text the kind cannot hold, for a list
+// kind, and for a section, which has no value of its own.
+void insert_as_kind(cudaqx::heterogeneous_map &params,
+                    const cudaq::qec::decoding::config::param_spec &spec,
+                    const std::string &path, const std::string &text) {
+  namespace cfg = cudaq::qec::decoding::config;
+  std::size_t used = 0;
+  switch (spec.kind) {
+  case cfg::param_kind::boolean:
+    if (text != "true" && text != "false")
+      reject_pattern_param(path, text, "true or false");
+    params.insert(spec.key, text == "true");
+    return;
+  case cfg::param_kind::string:
+    params.insert(spec.key, text);
+    return;
+  case cfg::param_kind::int32:
+  case cfg::param_kind::uint64:
+  case cfg::param_kind::f64:
+    break;
+  case cfg::param_kind::subschema:
+  case cfg::param_kind::discriminated:
+    reject_pattern_param(
+        path, text, "a parameter inside this section, as " + path + ".NAME");
+  default:
+    reject_pattern_param(path, text,
+                         "a single value; list parameters are not supported");
+  } // end - switch(kind)
+  // std::stoull would read a negative number as a large one.
+  if (spec.kind == cfg::param_kind::uint64 && text.starts_with('-'))
+    reject_pattern_param(path, text, "an unsigned integer");
+  try {
+    if (spec.kind == cfg::param_kind::int32)
+      params.insert(spec.key, std::stoi(text, &used));
+    else if (spec.kind == cfg::param_kind::uint64)
+      params.insert(spec.key,
+                    static_cast<std::size_t>(std::stoull(text, &used)));
+    else
+      params.insert(spec.key, std::stod(text, &used));
+  } catch (const std::logic_error &) {
+    // Not a number, or out of the kind's range.
+    used = text.size() + 1;
+  }
+  if (used != text.size())
+    reject_pattern_param(path, text, "a number");
+} // end - insert_as_kind()
+
+// Set @p leaves, PATH -> text, in @p params as @p schema types them. A path
+// a.b sets b in section a, whose own schema types it: the one its entry
+// names or, for a discriminated section, the one registered under the value
+// of its discriminator, which is read from @p params and so may be set by
+// another leaf or by the caller. A section replaces one already present.
+// With no schema, values are auto-typed as --param's are.
+// @p prefix is the path of @p params itself, for messages.
+// Throws std::invalid_argument for a parameter the schema does not have, a
+// section named as a value or a value as a section, and a discriminated
+// section whose discriminator is not set.
+void set_schema_params(
+    cudaqx::heterogeneous_map &params,
+    const cudaq::qec::decoding::config::decoder_schema *schema,
+    const std::map<std::string, std::string> &leaves,
+    const std::string &prefix = {}) {
+  namespace cfg = cudaq::qec::decoding::config;
+  std::map<std::string, std::map<std::string, std::string>> sections;
+  const auto spec_of = [schema, &prefix](const std::string &key) {
+    const auto found =
+        std::find_if(schema->params.begin(), schema->params.end(),
+                     [&key](const cfg::param_spec &s) { return s.key == key; });
+    if (found == schema->params.end())
+      throw std::invalid_argument("--pattern_param: " + schema->name +
+                                  " has no parameter '" + prefix + key + "'");
+    return *found;
+  };
+  // Values first, so a section may precede its discriminator on the command
+  // line.
+  for (const auto &[path, text] : leaves) {
+    const auto dot = path.find('.');
+    if (dot != std::string::npos)
+      sections[path.substr(0, dot)].emplace(path.substr(dot + 1), text);
+    else if (schema)
+      insert_as_kind(params, spec_of(path), prefix + path, text);
+    else
+      insert_typed(params, path, text);
+  }
+  for (const auto &[key, children] : sections) {
+    cudaqx::heterogeneous_map section;
+    std::string schema_name;
+    if (!schema)
+      throw std::invalid_argument("--pattern_param " + prefix + key +
+                                  ".*: no schema describes this section");
+    const auto spec = spec_of(key);
+    if (spec.kind == cfg::param_kind::subschema) {
+      schema_name = spec.subschema;
+    } else if (spec.kind == cfg::param_kind::discriminated) {
+      if (!params.contains(spec.discriminator))
+        throw std::invalid_argument("--pattern_param " + prefix + key +
+                                    ".* needs " + prefix + spec.discriminator);
+      schema_name = spec.discriminator_prefix +
+                    params.get<std::string>(spec.discriminator);
+    } else {
+      throw std::invalid_argument("--pattern_param " + prefix + key +
+                                  " is a value, not a section");
+    }
+    set_schema_params(section, cfg::find_decoder_schema(schema_name), children,
+                      prefix + key + ".");
+    params.insert(key, section);
+  } // end - for(section)
+} // end - set_schema_params()
+
 // True for a --param value that means numeric zero, the sentinel decoders use
 // for "size this yourself".
 bool spells_zero(const std::string &val) {
@@ -1165,11 +1416,17 @@ std::size_t auto_thread_share(const options &opts, std::size_t instances,
 //                 explicitly lists them.  This silently skips a knob for every
 //                 decoder that does not declare it, without warnings or
 //                 validation failures.
+//
+//   Correlated -- a pymatching-correlated row gets enable_correlations, and
+//                 not a merge_strategy typed for the uncorrelated rows:
+//                 correlated matching merges independently and refuses any
+//                 other strategy.
 cudaqx::heterogeneous_map build_decoder_params(
-    const std::string &name, const std::vector<int32_t> &dr,
+    const decoder_entry &entry, const std::vector<int32_t> &dr,
     std::size_t block_leaf,
     const std::vector<std::pair<std::string, std::string>> &extra,
     std::size_t auto_threads) {
+  const std::string &name = entry.plugin;
   const auto *schema = cudaq::qec::decoding::config::find_decoder_schema(name);
 
   auto in_schema = [&](const std::string &key) -> bool {
@@ -1218,7 +1475,7 @@ cudaqx::heterogeneous_map build_decoder_params(
       p.insert(key, static_cast<uint64_t>(std::stoull(val)));
       continue;
     }
-    if (!in_schema(key))
+    if (!in_schema(key) || (entry.correlated && key == "merge_strategy"))
       continue;
 
     bool inserted = false;
@@ -1255,6 +1512,8 @@ cudaqx::heterogeneous_map build_decoder_params(
       insert_typed(p, key, val);
   }
 
+  if (entry.correlated)
+    p.insert("enable_correlations", true);
   return p;
 } // end - build_decoder_params()
 
@@ -1304,7 +1563,9 @@ double elapsed_us(clock_type::time_point a, clock_type::time_point b) {
 // One point of the sweep: everything that identifies a row of the report.
 struct sweep_point {
   int decoder_id = 0;
+  // The plugin that decodes the row, and whether it runs correlated matching.
   std::string decoder_name;
+  bool correlated = false;
   std::string name;
   execution_kind execution = execution_kind::decoder;
   std::size_t distance = 0;
@@ -1339,10 +1600,18 @@ struct measurement {
   latency_stats tail;
   latency_stats final_enqueue;
   latency_stats correction_readout;
+  // reset_decoder() before each shot, outside the shot's latency.
+  latency_stats reset;
   // Detector rounds per second: the rate each instance of the point held over
   // its own timed window, summed.
   double throughput = 0.0;
   std::size_t logical_errors = 0;
+  // Rounds an async graph's producer may queue ahead, as the graph sized
+  // it; 0 for a row without an async graph.
+  std::size_t queue_capacity = 0;
+  // Pool threads running an async graph's fires, as the graph sized the
+  // pool; 0 for a row without an async graph.
+  std::size_t async_workers = 0;
 };
 
 uint64_t mask_from_result(const cudaq::qec::decoder_result &r) {
@@ -1430,6 +1699,18 @@ public:
                                    : cudaq::qec::round_type::BULK);
   }
 
+  // The async queue's capacity as the graph sized it; 0 without one.
+  std::size_t queue_capacity() const {
+    return graph_ ? graph_->async_queue_capacity() : 0;
+  }
+
+  // The async pool's workers as the graph sized it, without the
+  // coordinator; 0 without one.
+  std::size_t async_workers() const {
+    const std::size_t threads = graph_ ? graph_->async_thread_count() : 0;
+    return threads == 0 ? 0 : threads - 1;
+  }
+
   // Pack the target's current observable corrections for comparison.
   uint64_t corrections() const {
     if (decoder_)
@@ -1501,15 +1782,21 @@ uint64_t stream_shot(benchmark_target &target, const benchmark_data &data,
                      const std::vector<std::size_t> &round_widths,
                      std::size_t shot, double *shot_us, double *tail_us,
                      double *final_enqueue_us = nullptr,
-                     double *correction_readout_us = nullptr) {
+                     double *correction_readout_us = nullptr,
+                     double *reset_us = nullptr) {
   const std::vector<uint8_t> &syn = data.hard_measurements[shot];
   const bool scheduled_tail =
       opts.tail_from_schedule && opts.round_interval.count() > 0;
   double work = 0.0;
   std::size_t offset = 0;
 
+  // The reset stays outside the shot's latency, and is reported on its own:
+  // an asynchronous graph waits here for the last shot's session to end.
+  const auto reset_start = clock_type::now();
   target.reset();
   const auto shot_start = clock_type::now();
+  if (reset_us)
+    *reset_us = elapsed_us(reset_start, shot_start);
   const auto final_due =
       shot_start +
       static_cast<int64_t>(round_widths.size() - 1) * opts.round_interval;
@@ -1566,21 +1853,24 @@ void run_stream_instance(benchmark_target &target, const benchmark_data &data,
   double tail_us = 0.0;
   double final_enqueue_us = 0.0;
   double correction_readout_us = 0.0;
+  double reset_us = 0.0;
 
   out.shots = opts.shots;
   out.shot_us.reserve(opts.shots);
   out.tail_us.reserve(opts.shots);
   out.final_enqueue_us.reserve(opts.shots);
   out.correction_readout_us.reserve(opts.shots);
+  out.reset_us.reserve(opts.shots);
   for (std::size_t i = 0; i < opts.shots; ++i) {
     const std::size_t shot = timed_shot(opts, offset, i);
     const uint64_t predicted =
         stream_shot(target, data, opts, round_widths, shot, &shot_us, &tail_us,
-                    &final_enqueue_us, &correction_readout_us);
+                    &final_enqueue_us, &correction_readout_us, &reset_us);
     out.shot_us.push_back(shot_us);
     out.tail_us.push_back(tail_us);
     out.final_enqueue_us.push_back(final_enqueue_us);
     out.correction_readout_us.push_back(correction_readout_us);
+    out.reset_us.push_back(reset_us);
     if (predicted != data.observable_masks[shot])
       ++out.logical_errors;
   }
@@ -1602,6 +1892,8 @@ measurement pool_measurement(const instance_pool_result &pool,
       pool.instances, instance_sample_kind::final_enqueue);
   auto correction_readout_us = concat_instance_samples(
       pool.instances, instance_sample_kind::correction_readout);
+  auto reset_us =
+      concat_instance_samples(pool.instances, instance_sample_kind::reset);
 
   result.decoder_id = point.decoder_id;
   result.name = point.name;
@@ -1625,6 +1917,8 @@ measurement pool_measurement(const instance_pool_result &pool,
   result.correction_readout = correction_readout_us.empty()
                                   ? latency_stats{}
                                   : summarize(std::move(correction_readout_us));
+  result.reset =
+      reset_us.empty() ? latency_stats{} : summarize(std::move(reset_us));
   // Rounds retired per second, each instance rated over its own timed window
   // and the rates then summed.  Rating them separately is what keeps an
   // instance that finishes early from being charged for the time it spent
@@ -1651,18 +1945,155 @@ graph_options_for(const options &opts, const sweep_point &point,
                   int coordinator_cpu) {
   cudaq::qec::task_graph_options graph_options;
   graph_options.async_streaming = is_async(point.execution);
-  graph_options.async_queue_capacity = opts.async_queue_capacity == 0
-                                           ? round_widths.size()
-                                           : opts.async_queue_capacity;
+  if (opts.async_queue_capacity)
+    graph_options.async_queue_capacity = *opts.async_queue_capacity == 0
+                                             ? round_widths.size()
+                                             : *opts.async_queue_capacity;
   graph_options.async_coordinator_cpu = coordinator_cpu;
   graph_options.async_spin_pause_iters = opts.async_spin_pause_iters;
+  if (opts.async_num_workers != 0)
+    graph_options.async_num_workers = opts.async_num_workers;
   return graph_options;
 }
 
-// One parallel_window node over the per-round chunks, decoding each window
-// with the point's decoder and reporting observable corrections. An unset
-// layout takes the app examples' d committed rounds, d buffer rounds, and
-// gaps of 3d.
+// A sequential sliding window over the per-round chunks, written out: ingest
+// cuts windows that commit c rounds and buffer b after them, one every c
+// rounds, and window k receives window k - 1's committed flips on its
+// first rounds, so the windows decode one after another. One copy of the
+// decoder serves them; more would sit unused and slow the graph.
+std::unique_ptr<cudaq::qec::decoding_task_graph> make_sliding_graph(
+    const dem_matrices &matrices, const std::string &decoder_type,
+    const cudaqx::heterogeneous_map &params, std::size_t c, std::size_t b,
+    const cudaq::qec::task_graph_options &graph_options) {
+  namespace exp = cudaq::qec::experimental;
+  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
+  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
+  exp::window_request request;
+  request.period = rounds(c);
+  request.commit = exp::round_range{0, rounds(c)};
+  request.buffers = {{rounds(c), rounds(c + b)}};
+  request.input = {exp::port_disposition::closed, std::nullopt};
+  request.output = {exp::port_disposition::open, std::nullopt};
+  request.sends = {{"forward", std::nullopt, {}}};
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].dem = *matrices.window_chunks;
+  nodes[0].windows = {{"W", request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = decoder_type;
+  nodes[1].params = params;
+  nodes[1].node_params.insert("num_receives", std::size_t{1});
+  nodes[1].max_in_flight = 1;
+  return cudaq::qec::decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "ingest", "input"},
+       {"ingest", "W", "W", "input"},
+       {"W", "forward", "W", "receive_0", -1},
+       {"W", "output", "output", "input"}},
+      graph_options);
+} // end - make_sliding_graph()
+
+// The parallel_window node's parameters at distance @p d: the layout
+// options, where an unset one takes the app examples' d committed rounds,
+// d buffer rounds or gaps of 3d, then --predecoder, then --pattern_param,
+// which overrides both. The graph and the run summary both read them here.
+// Throws std::invalid_argument for a --pattern_param the schema refuses.
+cudaqx::heterogeneous_map parallel_window_params(const options &opts,
+                                                 std::size_t d) {
+  const auto or_default = [](std::size_t value, std::size_t fallback) {
+    return value != 0 ? value : fallback;
+  };
+  cudaqx::heterogeneous_map params{
+      {"commit_rounds", or_default(opts.commit_rounds, d)},
+      {"buffer_rounds", or_default(opts.buffer_rounds, d)},
+      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
+      {"output", std::string("corrections")}};
+  if (!opts.predecoder.empty()) {
+    params.insert("predecoder", opts.predecoder);
+    params.insert("residual_from", std::string("parity_check"));
+  }
+  // Last, so that they override the layout options and --predecoder.
+  set_schema_params(
+      params, cudaq::qec::task_graph_node_params_schema("parallel_window"),
+      opts.pattern_params);
+  return params;
+} // end - parallel_window_params()
+
+// @p params as KEY=VALUE pairs sorted by key, a section as KEY={...}, for
+// the run summary. A value of a type no parameter here takes prints as ?.
+std::string describe_params(const cudaqx::heterogeneous_map &params) {
+  std::vector<std::pair<std::string, const std::any *>> entries;
+  std::string out;
+  for (const auto &[key, value] : params)
+    entries.emplace_back(key, &value);
+  std::sort(entries.begin(), entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  for (const auto &[key, value] : entries) {
+    std::string text = "?";
+    if (const auto *s = std::any_cast<std::string>(value)) {
+      text = *s;
+    } else if (const auto *b = std::any_cast<bool>(value)) {
+      text = *b ? "true" : "false";
+    } else if (const auto *u = std::any_cast<std::size_t>(value)) {
+      text = std::to_string(*u);
+    } else if (const auto *i = std::any_cast<int>(value)) {
+      text = std::to_string(*i);
+    } else if (const auto *f = std::any_cast<double>(value)) {
+      std::ostringstream os;
+      os << *f;
+      text = os.str();
+    } else if (const auto *m =
+                   std::any_cast<cudaqx::heterogeneous_map>(value)) {
+      text = "{" + describe_params(*m) + "}";
+    }
+    out += (out.empty() ? "" : " ") + key + "=" + text;
+  } // end - for(entry)
+  return out;
+} // end - describe_params()
+
+// A guard sliding window over the per-round chunks, written out: windows
+// commit c rounds between b buffer rounds on each side, one every c rounds,
+// with an open input at @p prior and no sends, so they decode independently;
+// the first round of each commit zone has no finalizer, so the layer declares
+// unchecked seams.
+std::unique_ptr<cudaq::qec::decoding_task_graph>
+make_guard_graph(const dem_matrices &matrices, const std::string &decoder_type,
+                 const cudaqx::heterogeneous_map &params, std::size_t c,
+                 std::size_t b, double prior, std::size_t max_in_flight,
+                 const cudaq::qec::task_graph_options &graph_options) {
+  namespace exp = cudaq::qec::experimental;
+  const auto rounds = [](std::size_t n) { return static_cast<int64_t>(n); };
+  std::vector<cudaq::qec::task_graph_node_config> nodes(2);
+  exp::window_request request;
+  request.period = rounds(c);
+  request.commit = exp::round_range{0, rounds(c)};
+  request.buffers = {{-rounds(b), 0}, {rounds(c), rounds(c + b)}};
+  request.input = {exp::port_disposition::open, prior};
+  request.output = {exp::port_disposition::open, std::nullopt};
+  request.soundness = exp::soundness_class::unchecked_seams;
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].dem = *matrices.window_chunks;
+  nodes[0].windows = {{"W", request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = decoder_type;
+  nodes[1].params = params;
+  nodes[1].max_in_flight = max_in_flight;
+  return cudaq::qec::decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "ingest", "input"},
+       {"ingest", "W", "W", "input"},
+       {"W", "output", "output", "input"}},
+      graph_options);
+} // end - make_guard_graph()
+
+// One parallel_window node over the per-round chunks, or the sliding window
+// a sliding-window or guard-window row names, decoding each window with the
+// point's decoder and reporting observable corrections. An unset layout
+// takes the app examples' d committed rounds, d buffer rounds, and gaps of
+// 3d; --pattern_param applies to the parallel_window node only.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 make_window_graph(const options &opts, const dem_matrices &matrices,
                   const cudaqx::heterogeneous_map &dec_params,
@@ -1680,18 +2111,32 @@ make_window_graph(const options &opts, const dem_matrices &matrices,
   node.decoder_type = point.decoder_name;
   node.params = dec_params;
   // A window decodes to errors, whose columns pymatching's default
-  // `disallow` strategy rejects when two share a detector pair; the app
-  // examples keep the lighter of such edges.
+  // `disallow` strategy rejects when two share a detector pair. Merge them
+  // as `independent`, the monolithic row's default for observable output,
+  // so the rows' logical error rates compare like for like. It is also the
+  // only strategy correlated matching takes.
   if (point.decoder_name == "pymatching" &&
       !node.params.contains("merge_strategy"))
-    node.params.insert("merge_strategy", std::string("smallest_weight"));
+    node.params.insert("merge_strategy", std::string("independent"));
   // A synchronous graph builds one copy of each layer whatever it is asked.
   node.max_in_flight = is_async(point.execution) ? opts.max_in_flight : 1;
-  node.node_params = cudaqx::heterogeneous_map{
-      {"commit_rounds", or_default(opts.commit_rounds, d)},
-      {"buffer_rounds", or_default(opts.buffer_rounds, d)},
-      {"gap_rounds", or_default(opts.gap_rounds, 3 * d)},
-      {"output", std::string("corrections")}};
+  if (is_sliding(point.execution))
+    return make_sliding_graph(matrices, node.decoder_type, node.params,
+                              or_default(opts.commit_rounds, d),
+                              or_default(opts.buffer_rounds, d), graph_options);
+  // The open input's prior: the model's largest, as the pattern's default
+  // takes the largest among the faults crossing a seam.
+  if (is_guard(point.execution)) {
+    if (matrices.priors.empty())
+      throw std::runtime_error(
+          "guard-window execution needs a model with at least one fault");
+    return make_guard_graph(
+        matrices, node.decoder_type, node.params,
+        or_default(opts.commit_rounds, d), or_default(opts.buffer_rounds, d),
+        *std::max_element(matrices.priors.begin(), matrices.priors.end()),
+        node.max_in_flight, graph_options);
+  }
+  node.node_params = parallel_window_params(opts, d);
   return cudaq::qec::decoding_task_graph::from_topology(
       std::move(nodes),
       {{"measurements", "output", "pw", "input"},
@@ -1831,7 +2276,13 @@ measurement run_point(const options &opts, const benchmark_data &data,
   const std::string failure = first_instance_error(pool.instances);
   if (!failure.empty())
     throw std::runtime_error(failure);
-  return pool_measurement(pool, opts, point, round_widths.size());
+  measurement row = pool_measurement(pool, opts, point, round_widths.size());
+  // Every instance's graph is built alike, so the first one's queue and
+  // pool are theirs.
+  const bool built = !targets.empty() && targets[0];
+  row.queue_capacity = built ? targets[0]->queue_capacity() : 0;
+  row.async_workers = built ? targets[0]->async_workers() : 0;
+  return row;
 } // end - run_point()
 
 // ── Output
@@ -1955,7 +2406,7 @@ void print_table_row(const measurement &row, bool use_tail, int decoder_width) {
 void print_tail_decomposition(const std::vector<measurement> &rows,
                               int decoder_width) {
   constexpr int component_width = 18;
-  const int width = col_w_id + decoder_width + 2 + 4 * component_width;
+  const int width = col_w_id + decoder_width + 2 + 7 * component_width;
   std::cout << "\nstreaming tail decomposition -- microseconds, pooled over "
                "instances\n"
             << std::right << std::setw(col_w_id) << "id" << std::left
@@ -1964,6 +2415,9 @@ void print_tail_decomposition(const std::vector<measurement> &rows,
             << std::setw(component_width) << "FINAL enqueue p99"
             << std::setw(component_width) << "readout p50"
             << std::setw(component_width) << "readout p99"
+            << std::setw(component_width) << "reset p50"
+            << std::setw(component_width) << "reset p99"
+            << std::setw(component_width) << "reset max"
             << "\n"
             << std::string(width, '-') << "\n";
   for (const auto &row : rows)
@@ -1974,40 +2428,43 @@ void print_tail_decomposition(const std::vector<measurement> &rows,
               << std::setw(component_width) << row.final_enqueue.p99
               << std::setw(component_width) << row.correction_readout.p50
               << std::setw(component_width) << row.correction_readout.p99
-              << "\n";
+              << std::setw(component_width) << row.reset.p50
+              << std::setw(component_width) << row.reset.p99
+              << std::setw(component_width) << row.reset.max << "\n";
 }
 
 void print_csv_row(const options &opts, const std::string &mode,
                    const measurement &row) {
-  const auto queue_capacity = is_async(row.execution)
-                                  ? opts.async_queue_capacity == 0
-                                        ? row.rounds_per_shot
-                                        : opts.async_queue_capacity
-                                  : 0;
   const double round_interval_us =
       static_cast<double>(opts.round_interval.count()) / 1e3;
   const bool asynchronous = is_async(row.execution);
+  // The interval is whole nanoseconds: three decimals of a microsecond, set
+  // here so the column does not take the format the last output left.
   std::cout << "csv," << mode << "," << execution_name(row.execution) << ","
-            << round_interval_us << "," << queue_capacity << ","
+            << std::fixed << std::setprecision(3) << round_interval_us << ","
+            << row.queue_capacity << ","
             << (asynchronous ? opts.dedicate_async_coordinator ? "dedicated"
                                                                : "inherited"
                              : "none")
             << "," << (asynchronous ? opts.async_spin_pause_iters : 0) << ","
-            << row.decoder_id << "," << row.name << "," << row.distance << ","
-            << row.rounds << "," << row.rounds_per_shot << "," << row.instances
-            << "," << row.shots << "," << row.total_shots << ","
-            << std::scientific << std::setprecision(2) << row.noise << ","
-            << std::fixed << std::setprecision(3) << row.latency.min << ","
-            << row.latency.p50 << "," << row.latency.p90 << ","
-            << row.latency.p99 << "," << row.latency.max << "," << row.tail.min
-            << "," << row.tail.p50 << "," << row.tail.p99 << "," << row.tail.max
-            << "," << row.final_enqueue.min << "," << row.final_enqueue.p50
-            << "," << row.final_enqueue.p99 << "," << row.final_enqueue.max
-            << "," << row.correction_readout.min << ","
-            << row.correction_readout.p50 << "," << row.correction_readout.p99
-            << "," << row.correction_readout.max << "," << std::setprecision(1)
+            << row.async_workers << "," << row.decoder_id << "," << row.name
+            << "," << row.distance << "," << row.rounds << ","
+            << row.rounds_per_shot << "," << row.instances << "," << row.shots
+            << "," << row.total_shots << "," << std::scientific
+            << std::setprecision(2) << row.noise << "," << std::fixed
+            << std::setprecision(3) << row.latency.min << "," << row.latency.p50
+            << "," << row.latency.p90 << "," << row.latency.p99 << ","
+            << row.latency.max << "," << row.tail.min << "," << row.tail.p50
+            << "," << row.tail.p99 << "," << row.tail.max << ","
+            << row.final_enqueue.min << "," << row.final_enqueue.p50 << ","
+            << row.final_enqueue.p99 << "," << row.final_enqueue.max << ","
+            << row.correction_readout.min << "," << row.correction_readout.p50
+            << "," << row.correction_readout.p99 << ","
+            << row.correction_readout.max << "," << std::setprecision(1)
             << row.throughput << "," << std::setprecision(4)
-            << logical_error_rate(row) << "\n";
+            << logical_error_rate(row) << "," << std::setprecision(3)
+            << row.reset.p50 << "," << row.reset.p99 << "," << row.reset.max
+            << "\n";
 }
 
 } // namespace
@@ -2029,41 +2486,63 @@ int main(int argc, char **argv) {
   std::cout << "\nexecutions:";
   for (const auto execution : opts.executions)
     std::cout << " " << execution_name(execution);
-  std::cout << "\nasync queue="
-            << (opts.async_queue_capacity == 0
-                    ? std::string("one shot")
-                    : std::to_string(opts.async_queue_capacity) + " records")
-            << "  coordinator="
-            << (opts.dedicate_async_coordinator ? "dedicated CPU" : "inherited")
-            << "  coordinator spin=" << opts.async_spin_pause_iters << " pauses"
-            << "\n"
-            << "round pacing="
-            << (opts.round_interval.count() > 0
-                    ? std::to_string(
-                          static_cast<double>(opts.round_interval.count()) /
-                          1e3) +
-                          " us per round"
-                    : std::string("none"))
-            << "  output="
-            << (opts.output == cudaq::qec::decode_result_type::errors
-                    ? "errors"
-                    : "observables")
-            << "  source="
-            << (opts.source == cudaq::qec::decoder_model_source::dem_chunks
-                    ? "chunks"
-                    : "matrices")
-            << "\n";
-  if (std::any_of(opts.executions.begin(), opts.executions.end(),
-                  is_windowed)) {
-    const auto rounds_or_d = [](std::size_t value, const char *fallback) {
-      return value != 0 ? std::to_string(value) : std::string(fallback);
-    };
-    std::cout << "parallel window: commit="
-              << rounds_or_d(opts.commit_rounds, "d")
-              << "  buffer=" << rounds_or_d(opts.buffer_rounds, "d")
-              << "  gap=" << rounds_or_d(opts.gap_rounds, "3d")
+  std::cout
+      << "\nasync queue="
+      << (!opts.async_queue_capacity ? std::string("graph default")
+          : *opts.async_queue_capacity == 0
+              ? std::string("one shot")
+              : std::to_string(*opts.async_queue_capacity) + " records")
+      << "  coordinator="
+      << (opts.dedicate_async_coordinator ? "dedicated CPU" : "inherited")
+      << "  coordinator spin=" << opts.async_spin_pause_iters << " pauses"
+      << "  workers="
+      << (opts.async_num_workers == 0 ? std::string("graph default")
+                                      : std::to_string(opts.async_num_workers))
+      << "\n"
+      << "round pacing="
+      << (opts.round_interval.count() > 0
+              ? std::to_string(
+                    static_cast<double>(opts.round_interval.count()) / 1e3) +
+                    " us per round"
+              : std::string("none"))
+      << "  output="
+      << (opts.output == cudaq::qec::decode_result_type::errors ? "errors"
+                                                                : "observables")
+      << "  source="
+      << (opts.source == cudaq::qec::decoder_model_source::dem_chunks
+              ? "chunks"
+              : "matrices")
+      << "\n";
+  // Windows as their graphs are built: a parallel window's parameters after
+  // --pattern_param, which a sliding or guard window does not take.
+  const auto rounds_or_d = [](std::size_t value) {
+    return value != 0 ? std::to_string(value) : std::string("d");
+  };
+  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_sliding))
+    std::cout << "sliding windows: commit=" << rounds_or_d(opts.commit_rounds)
+              << "  buffer=" << rounds_or_d(opts.buffer_rounds) << "\n";
+  if (std::any_of(opts.executions.begin(), opts.executions.end(), is_guard))
+    std::cout << "guard windows: commit=" << rounds_or_d(opts.commit_rounds)
+              << "  buffer=" << rounds_or_d(opts.buffer_rounds)
               << "  max_in_flight=" << opts.max_in_flight << " (async)\n";
-  }
+  if (std::any_of(opts.executions.begin(), opts.executions.end(),
+                  [](execution_kind e) {
+                    return is_windowed(e) && !is_sliding(e) && !is_guard(e);
+                  })) {
+    std::cout << "parallel windows: max_in_flight=" << opts.max_in_flight
+              << " (async)\n";
+    // Described before printing, so a refused --pattern_param fails the run
+    // here rather than partway through a line or the sweep.
+    try {
+      for (const auto d : opts.distances) {
+        const auto described = describe_params(parallel_window_params(opts, d));
+        std::cout << "  d=" << d << ": " << described << "\n";
+      }
+    } catch (const std::invalid_argument &e) {
+      std::cerr << "error: " << e.what() << "\n";
+      return 1;
+    }
+  } // end - if(parallel windows)
   std::cout << "instances: ";
   for (std::size_t i = 0; i < opts.instances_list.size(); ++i)
     std::cout << (i ? ", " : "") << opts.instances_list[i];
@@ -2101,6 +2580,13 @@ int main(int argc, char **argv) {
     std::cerr << "warning: stride " << effective_stride(opts.cores)
               << " is narrower than width " << opts.cores.width
               << ", so instances share CPUs\n";
+
+  std::vector<decoder_entry> entries;
+  for (const auto &label : opts.decoders)
+    entries.push_back(resolve_decoder(label));
+  const bool any_correlated =
+      std::any_of(entries.begin(), entries.end(),
+                  [](const decoder_entry &entry) { return entry.correlated; });
 
   // Accumulate all rows first so each mode's table is printed contiguously.
   std::vector<measurement> batch_rows, stream_rows;
@@ -2153,29 +2639,45 @@ int main(int argc, char **argv) {
 
       for (const double noise : opts.noises) {
         auto data = generate_data(opts, distance, rounds, noise);
-        auto matrices = make_matrices(data.dem);
+        // The decomposed model, which every decoder but correlated matching
+        // decodes, and beside it the undecomposed one when a row needs it.
+        // Both describe the same circuit, so they share the sampled shots.
+        std::vector<dem_matrices> models;
+        models.push_back(make_matrices(data.dem));
+        if (any_correlated)
+          models.push_back(make_matrices(
+              circuit_dem(data.circuit, /*decompose_errors=*/false)));
         auto dr = detector_round_map(data.circuit);
         if (opts.source == cudaq::qec::decoder_model_source::dem_chunks) {
-          pad_rounds(matrices, data, dr);
-          add_chunks(matrices, dr);
+          std::vector<dem_matrices *> to_pad;
+          for (auto &model : models)
+            to_pad.push_back(&model);
+          pad_rounds(to_pad, data, dr);
+          for (auto &model : models)
+            add_chunks(model, dr);
         }
         // A model the chunker cannot split, such as a shot too short to
-        // repeat a round, skips this point's windowed rows only.
-        std::string window_error;
+        // repeat a round, skips its windowed rows only.
+        std::vector<std::string> window_errors(models.size());
         if (std::any_of(opts.executions.begin(), opts.executions.end(),
                         is_windowed)) {
-          try {
-            add_window_chunks(matrices, data, distance, rounds);
-          } catch (const std::exception &e) {
-            window_error = e.what();
+          for (std::size_t i = 0; i < models.size(); ++i) {
+            try {
+              add_window_chunks(models[i], data, distance, rounds);
+            } catch (const std::exception &e) {
+              window_errors[i] = e.what();
+            }
           }
         }
         const auto &round_widths = data.round_widths;
-        const std::vector<int32_t> param_dr =
-            matrices.chunks ? std::vector<int32_t>{} : dr;
 
-        for (int id = 0; id < static_cast<int>(opts.decoders.size()); ++id) {
-          const auto &name = opts.decoders[static_cast<std::size_t>(id)];
+        for (int id = 0; id < static_cast<int>(entries.size()); ++id) {
+          const auto &entry = entries[static_cast<std::size_t>(id)];
+          const auto &name = entry.label;
+          const auto &matrices = models[entry.correlated ? 1 : 0];
+          const auto &window_error = window_errors[entry.correlated ? 1 : 0];
+          const std::vector<int32_t> param_dr =
+              matrices.chunks ? std::vector<int32_t>{} : dr;
           try {
             for (const auto execution : opts.executions) {
               if (is_windowed(execution) && !window_error.empty()) {
@@ -2193,14 +2695,15 @@ int main(int argc, char **argv) {
                 // shot's detector rounds do not describe its model.
                 const cudaqx::heterogeneous_map dec_params =
                     build_decoder_params(
-                        name,
+                        entry,
                         is_windowed(execution) ? std::vector<int32_t>{}
                                                : param_dr,
                         block_leaf, opts.extra_params,
                         auto_thread_share(opts, instances, execution));
                 sweep_point point;
                 point.decoder_id = id;
-                point.decoder_name = name;
+                point.decoder_name = entry.plugin;
+                point.correlated = entry.correlated;
                 point.execution = execution;
                 point.name = execution == execution_kind::decoder
                                  ? name
@@ -2252,13 +2755,14 @@ int main(int argc, char **argv) {
   // CSV output (interleaved batch then stream to keep mode grouping).
   if (opts.emit_csv) {
     std::cout << "csv,mode,execution,round_interval_us,async_queue_capacity,"
-                 "coordinator_affinity,async_spin_pause_iters,id,decoder,d,"
-                 "rounds,det_rounds,instances,shots,total_shots,noise,"
-                 "latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,"
+                 "coordinator_affinity,async_spin_pause_iters,async_workers,id,"
+                 "decoder,d,rounds,det_rounds,instances,shots,total_shots,"
+                 "noise,latency_min,p50,p90,p99,latency_max,tail_min,tail_p50,"
                  "tail_p99,tail_max,final_enqueue_min,final_enqueue_p50,"
                  "final_enqueue_p99,final_enqueue_max,correction_readout_min,"
                  "correction_readout_p50,correction_readout_p99,"
-                 "correction_readout_max,rounds_s,ler\n";
+                 "correction_readout_max,rounds_s,ler,reset_p50,reset_p99,"
+                 "reset_max\n";
     for (const auto &row : batch_rows)
       print_csv_row(opts, "batch", row);
     for (const auto &row : stream_rows)

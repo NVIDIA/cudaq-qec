@@ -40,6 +40,9 @@ memory_window_node::memory_window_node(node_build_context &ctx,
   const auto sequence = spec_->phase_sequence();
   prefix_phases_.assign(sequence.begin(), sequence.begin() + span.prefix);
   bulk_phase_ = spec_->repeating_phase();
+  // minimum_rounds() builds and searches the phase graph, which allocates;
+  // flush() reads this copy.
+  minimum_rounds_ = spec_->minimum_rounds();
   final_phases_.assign(sequence.end() - span.suffix, sequence.end());
   // Until FINAL arrives, these records are indistinguishable from bulk.
   // Hold every possible terminal record beyond the regular inference window.
@@ -88,7 +91,7 @@ memory_window_node::memory_window_node(node_build_context &ctx,
       add(start, false, schedule_.size);
     add(start, true, schedule_.size);
   }
-  for (std::size_t n = spec_->minimum_rounds();
+  for (std::size_t n = minimum_rounds_;
        n <= static_cast<std::size_t>(schedule_.size) + tail_lookahead_; ++n)
     if (n != schedule_.size)
       add(0, true, n);
@@ -213,10 +216,32 @@ memory_window_node::compile_model(std::size_t start_phase, bool terminal,
     throw std::invalid_argument(
         "memory window: model and measurement/output layouts disagree");
   m.fault_offsets = dem_chunks_to_fault_offsets(chunks);
-  m.dec = get_decoder(
-      ctx.decoder_type,
-      decoder_init(m.h, std::nullopt, std::move(closed.error_rates), m.d),
-      decoder_output_request{decode_result_type::errors}, ctx.decoder_params);
+  // A decoder that asks (see decoder_takes_window_columns) is also given the
+  // observables and the columns the window cut: closing drops the last
+  // chunk's outgoing band, so unless the window ends with the shot, the last
+  // round's faults that reach into the next lose those detectors.
+  std::optional<sparse_binary_matrix> observables;
+  auto decoder_params = ctx.decoder_params;
+  if (decoder_takes_window_columns(ctx.decoder_type)) {
+    const auto &last = chunks.back();
+    std::vector<std::size_t> truncated;
+    if (!terminal && last.has_seam(spec_->seam.from_seam)) {
+      const auto &band = last.get_seam(spec_->seam.from_seam);
+      const auto columns = last.H.to_nested_csc();
+      for (std::size_t c = 0; c < columns.size(); ++c)
+        if (std::any_of(columns[c].begin(), columns[c].end(), [&](auto row) {
+              return row >= band.row_begin && row < band.row_end;
+            }))
+          truncated.push_back(m.fault_offsets[n - 1] + c);
+    }
+    observables = m.o;
+    decoder_params.insert("truncated_columns", truncated);
+  } // end - if(decoder_takes_window_columns)
+  m.dec = get_decoder(ctx.decoder_type,
+                      decoder_init(m.h, std::move(observables),
+                                   std::move(closed.error_rates), m.d),
+                      decoder_output_request{decode_result_type::errors},
+                      decoder_params);
   if (m.dec->get_result_type() == decode_result_type::observables ||
       m.dec->get_syndrome_size() != m.h.num_rows() ||
       m.dec->get_block_size() != m.fault_offsets.back() ||
@@ -386,7 +411,7 @@ bool memory_window_node::flush() {
     throw std::logic_error("memory window: reset required after failure");
   if (flushed_)
     return false;
-  if (partial_bytes_ || rounds_ < spec_->minimum_rounds()) {
+  if (partial_bytes_ || rounds_ < minimum_rounds_) {
     failed_ = true;
     throw std::invalid_argument(
         "memory window: flush requires a complete init/bulk/final shot");

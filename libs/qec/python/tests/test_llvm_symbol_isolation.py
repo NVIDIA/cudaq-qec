@@ -12,6 +12,7 @@ that.
 Each check runs in a fresh interpreter: the pytest process has already
 imported cudaq_qec, so its scope says nothing about a clean import.
 """
+
 import os
 import subprocess
 import sys
@@ -70,11 +71,16 @@ _CHILD = textwrap.dedent(f"""
 @pytest.mark.skipif(sys.platform != "linux",
                     reason="uses /proc/self/maps and ELF scope semantics")
 def test_import_does_not_expose_llvm_globally():
-    result = subprocess.run([sys.executable, "-c", _CHILD],
-                            capture_output=True,
-                            text=True,
-                            timeout=300,
-                            env=os.environ.copy())
+    result = subprocess.run(
+        [sys.executable, "-c", _CHILD],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=os.environ.copy(),
+    )
+    # CUDAQ-COMPAT(cuda-quantum#5804): expected failure on CUDA-Q versions
+    # that predate #5804. Remove once all supported versions pass the leakage
+    # test.
     if result.returncode == 75:
         # Old CUDA-Q on a developer machine: nothing to verify. In CI the pin
         # includes #5811, so a missing facade is a packaging bug, not a skip.

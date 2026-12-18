@@ -35,13 +35,15 @@ first_guaranteed_receive(const window_request &consumer,
 
 /// Joins its inputs by index: input 0 is the window, required, and input
 /// 1 + i is receive_i's send, absent where its producer instance does not
-/// exist. Its only state across fires is the shot's index offset, which
-/// every instance of a shot shares, so an executor may run copies of it at
-/// once, each with its own core and decoders. Not thread-safe: one thread
-/// at a time calls every member of a copy.
+/// exist. A window from a predecode_window node has its receives applied,
+/// so the node then has none. Its only state across fires is the shot's
+/// index offset, which every instance of a shot shares, so an executor may
+/// run copies of it at once, each with its own core and decoders. Not
+/// thread-safe: one thread at a time calls every member of a copy.
 class decode_window_node final : public task_graph_node,
                                  public streaming_task_graph_node,
-                                 public indexed_join_node {
+                                 public indexed_join_node,
+                                 public decoder_backed_task_graph_node {
 public:
   /// @param store The store holding every variant of @p request.
   /// @param context The experiment template.
@@ -76,7 +78,8 @@ public:
   /// Whether receive slot - 1 of instance @p k is guaranteed, from the
   /// first instance the build gave it, if any.
   bool input_guaranteed(std::size_t slot, std::int64_t k) const override;
-  /// Fire instance @p k: its window on inputs[0] and each receive's send,
+  /// Fire instance @p k: its window on inputs[0], as ingest hands it over
+  /// or as a predecode_window node received it, and each receive's send,
   /// or null. Publishes its frame update, commit zone and sends, and
   /// returns true; a solution verify_residual fail rejects publishes
   /// nothing and returns false, and fire_failure() says why.
@@ -115,12 +118,27 @@ public:
                           edge_value_type type) const override;
   streaming_task_graph_node *streaming() override { return this; }
   indexed_join_node *indexed_join() override { return this; }
+  decoder_backed_task_graph_node *decoder_backed() override { return this; }
+  const decoder_backed_task_graph_node *decoder_backed() const override {
+    return this;
+  }
+  /// A new shot, as reset_streaming_state() starts it.
+  void reset_decoder() override { reset_streaming_state(); }
+  /// The device the core's decoders are pinned to, which the graph's device
+  /// is resolved from; none when they are not pinned.
+  std::optional<int> cuda_device_id() const override {
+    return core_->cuda_device_id();
+  }
+  /// None: the node has a decoder for each variant and slot, not one.
+  decoder *inner_decoder() const override { return nullptr; }
 
   /// @throws std::logic_error: the node takes windows, not raw
   /// measurements.
   bool enqueue(const uint8_t *msyn, std::size_t len, round_type type) override;
   /// The last fire's frame update on `output`, or a send on its port.
   const edge_value *streaming_output(std::size_t slot) const override;
+  /// A copy buffer with room for the largest value on this streaming port.
+  edge_value streaming_output_buffer(std::size_t slot) const override;
   /// The last fire's commit zone: the rounds its frame update covers.
   std::optional<committed_coverage> streaming_coverage() const override;
   /// Every fire's frame update since the corrections were last cleared,

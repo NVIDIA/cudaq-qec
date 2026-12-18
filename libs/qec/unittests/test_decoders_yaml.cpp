@@ -3005,6 +3005,141 @@ TEST(DecoderDemChunksYAMLTest, ReadoutMapAndNamesAreCheckedWhenParsed) {
   rejects(named, "2 observable_names for 1 observables");
 } // end - TEST(..., ReadoutMapAndNamesAreCheckedWhenParsed)
 
+// dem_chunks_yaml as a phase graph: bulk may hand over to a mid-circuit
+// readout phase and back any number of times, so it sets no num_rounds.
+std::string dem_chunks_graph_yaml(const std::string &readout_extra = "") {
+  auto yaml = dem_chunks_yaml(3);
+  const std::string last = "        - {from: bulk, to: final}\n";
+  const std::string rounds = "      num_rounds: 3\n";
+  yaml.replace(yaml.find(last), last.size(),
+               "        - {from: bulk, to: readout}\n"
+               "        - {from: readout, to: bulk}\n" +
+                   last);
+  yaml.erase(yaml.find(rounds), rounds.size());
+  yaml += R"(        - name: readout
+          spec:
+            num_faults: 2
+            H_sparse: [0, 1, -1]
+            O_sparse: [0, -1]
+            error_rates: [0.01, 0.01]
+)" + readout_extra;
+  return yaml;
+}
+
+// A phase graph parses, validates and round-trips; building a decoder from
+// it is refused until round tags place its phases.
+TEST(DecoderDemChunksYAMLTest, PhaseGraphRoundTripsAndIsRefusedWhenBuilt) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string refusal = "a phase graph (phase 'bulk' leads to more "
+                              "than one phase) needs round tags";
+  auto parsed =
+      cfg::multi_decoder_config::from_yaml_str(dem_chunks_graph_yaml());
+  const auto emitted = parsed.to_yaml_str(200);
+  auto round_tripped = cfg::multi_decoder_config::from_yaml_str(emitted);
+  auto config = parsed.decoders.at(0);
+
+  ASSERT_TRUE(config.dem_chunks.has_value());
+  EXPECT_EQ(config.dem_chunks->connections.size(), 5u);
+  EXPECT_FALSE(config.dem_chunks->is_linear_chain());
+  EXPECT_EQ(round_tripped, parsed);
+  EXPECT_EQ(round_tripped.to_yaml_str(200), emitted);
+  try {
+    (void)cfg::expand_dem_chunks(config);
+    ADD_FAILURE() << "expansion must refuse a phase graph";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find(refusal), std::string::npos)
+        << e.what();
+  }
+  try {
+    (void)cfg::configure_decoders(parsed);
+    ADD_FAILURE() << "configuration must refuse a phase graph";
+  } catch (const std::exception &e) {
+    EXPECT_NE(std::string(e.what()).find(refusal), std::string::npos)
+        << e.what();
+  }
+  cfg::finalize_decoders();
+} // end - TEST(..., PhaseGraphRoundTripsAndIsRefusedWhenBuilt)
+
+// Parsing checks a phase graph's structure and its readout maps, also when a
+// windowed task-graph node reads the graph's minimum_rounds() while parsing.
+TEST(DecoderDemChunksYAMLTest, PhaseGraphIsCheckedWhenParsed) {
+  namespace cfg = cudaq::qec::decoding::config;
+  auto cycle = dem_chunks_graph_yaml("            m2o_sparse: [0, -1]\n");
+  auto dead_end = dem_chunks_graph_yaml();
+  const std::string exit = "        - {from: bulk, to: final}\n";
+  const std::string type = "    type: sample_decoder\n";
+  cycle.insert(cycle.find("      phases:"),
+               "      measurements_per_round: 1\n");
+  dead_end.erase(dead_end.find(exit), exit.size());
+  auto windowed = dead_end;
+  windowed.replace(windowed.find(type), type.size(), R"(    task_graph:
+      nodes:
+        - id: sw
+          type: SlidingWindow
+          window_size: 3
+          step_size: 1
+          inner:
+            type: single_error_lut
+)");
+  for (const auto &[yaml, text] :
+       {std::pair{cycle, std::string("phase 'readout' carries m2o_sparse, "
+                                     "which a phase on a cycle may not")},
+        std::pair{dead_end, std::string("no terminal phase")},
+        std::pair{windowed, std::string("no terminal phase")}}) {
+    try {
+      (void)cfg::multi_decoder_config::from_yaml_str(yaml);
+      ADD_FAILURE() << "expected: " << text;
+    } catch (const std::runtime_error &e) {
+      EXPECT_NE(std::string(e.what()).find(text), std::string::npos)
+          << e.what();
+    }
+  }
+} // end - TEST(..., PhaseGraphIsCheckedWhenParsed)
+
+// A node's own dem_chunks is validated when parsed, also on a node without a
+// window_size, so a mistake in it is not left for the decoder build to find.
+TEST(DecoderDemChunksYAMLTest, NodeDemIsCheckedWhenParsedWithoutAWindow) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string once = "              - {from: init, to: final}\n";
+  const std::string text = "Invalid dem_chunks for decoder 0: task_graph node "
+                           "'lut': dem_chunks_spec: connection 'init' -> "
+                           "'final' is listed twice";
+  const std::string yaml = R"(
+decoders:
+  - id: 0
+    task_graph:
+      nodes:
+        - id: lut
+          type: single_error_lut
+          dem_chunks:
+            seam: {from: next_round, to: prev_round}
+            connections:
+)" + once + R"(            phases:
+              - name: init
+                spec:
+                  num_faults: 2
+                  H_sparse: [0, 1, -1]
+                  O_sparse: [0, -1]
+                  error_rates: [0.01, 0.01]
+              - name: final
+                spec:
+                  num_faults: 2
+                  H_sparse: [0, 1, -1]
+                  O_sparse: [0, -1]
+                  error_rates: [0.01, 0.01]
+)";
+  auto twice = yaml;
+
+  twice.insert(twice.find(once), once);
+  EXPECT_NO_THROW((void)cfg::multi_decoder_config::from_yaml_str(yaml));
+  try {
+    (void)cfg::multi_decoder_config::from_yaml_str(twice);
+    ADD_FAILURE() << "expected: " << text;
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find(text), std::string::npos) << e.what();
+  }
+} // end - TEST(..., NodeDemIsCheckedWhenParsedWithoutAWindow)
+
 // ---------------------------------------------------------------------------
 // Window requests
 // ---------------------------------------------------------------------------
@@ -3037,6 +3172,30 @@ TEST(WindowRequestYAML, ParsesThePlansLayerA) {
   EXPECT_EQ(cudaq::qec::window_request_from_yaml_str(window_a_yaml()),
             window_a());
 }
+
+// soundness_class is exact unless set, is written only when it is not, and
+// takes exact or unchecked_seams.
+TEST(WindowRequestYAML, ReadsTheSoundnessClass) {
+  using namespace cudaq::qec;
+  auto unchecked = window_a();
+  unchecked.soundness = soundness_class::unchecked_seams;
+  EXPECT_EQ(window_request_from_yaml_str(window_a_yaml()).soundness,
+            soundness_class::exact);
+  EXPECT_EQ(window_request_from_yaml_str(window_a_yaml() +
+                                         "soundness_class: unchecked_seams\n"),
+            unchecked);
+  EXPECT_EQ(window_request_from_yaml_str(window_a_yaml() +
+                                         "soundness_class: exact\n"),
+            window_a());
+  EXPECT_EQ(window_request_to_yaml_str(window_a()).find("soundness_class"),
+            std::string::npos);
+  EXPECT_NE(window_request_to_yaml_str(unchecked).find(
+                "soundness_class: unchecked_seams"),
+            std::string::npos);
+  EXPECT_THROW(window_request_from_yaml_str(window_a_yaml() +
+                                            "soundness_class: strict\n"),
+               std::invalid_argument);
+} // end - TEST(WindowRequestYAML, ReadsTheSoundnessClass)
 
 // Every range may be written [b, e] or {rounds: [b, e]}, and both build the
 // same window.
@@ -3079,6 +3238,7 @@ TEST(WindowRequestYAML, RoundTrips) {
   full.sends.push_back({"wide", send_mode::delta, {{-3, 6}}});
   full.columns.merge_identical = true;
   full.columns.conflicting_parallel = parallel_resolution::most_likely;
+  full.soundness = soundness_class::unchecked_seams;
   closed.offset = -9;
   closed.input = {port_disposition::closed, std::nullopt};
   closed.output = {port_disposition::closed, round_range{6, 8}};
@@ -3150,8 +3310,6 @@ TEST(WindowRequestYAML, RejectsReservedShapes) {
           "spatial ports are not supported yet");
   rejects("period: 12", "period: 12\nresponsibility: [0]",
           "'responsibility' is reserved");
-  rejects("period: 12", "period: 12\nsoundness_class: strict",
-          "'soundness_class' is reserved");
   rejects("commit: [0, 3]", "commit: [0, 3, 5]",
           "a round range is [begin, end]");
   rejects("period: 12", "period: 12\nperiodd: 5", "unknown key 'periodd'");
@@ -5064,6 +5222,13 @@ TEST(TaskGraphPoolOptions, AreChecked) {
   expect_parse_error(
       pattern_yaml_with("async_num_workers: 4", "async_num_workers: 0"),
       "task_graph.async_num_workers must be at least 1");
+  expect_parse_error(
+      pattern_yaml_with("async_num_workers: 4", "async_num_workers: 1025"),
+      "task_graph.async_num_workers must be at most 1024");
+  EXPECT_NO_THROW(
+      (void)cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          pattern_yaml_with("async_num_workers: 4",
+                            "async_num_workers: 1024")));
   expect_parse_error(pattern_yaml_with("[4, 5, 6, 7]", "[4, -5]"),
                      "task_graph.async_worker_cpus has negative CPU -5");
   // Two workers on one CPU only warn.
@@ -6860,6 +7025,95 @@ TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering) {
         EXPECT_EQ(stream_rep5_shot(*by_hand, rounds, qubit, from), want);
       }
 } // end - TEST(DocsExamples, ParallelWindowYamlMatchesItsLowering)
+
+// The docs' parallel_window example with a predecoder decodes as the
+// example without one: every single data-qubit flip, at the start, middle
+// and end of shots of every length up to 40 rounds, gives the correction
+// the repetition code's observable needs, and the logical measurement
+// reads 0.
+TEST(DocsExamples, ParallelWindowPredecoderYamlDecodes) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  const auto config = cfg::multi_decoder_config::from_yaml_str(
+      docs_yaml("task_graph_parallel_window_predecoder.yaml"));
+  auto graph = build_task_graph(config.decoders.at(0));
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  for (std::size_t rounds = 3; rounds <= 40; ++rounds)
+    for (const std::size_t from : {std::size_t{0}, rounds / 2, rounds - 1})
+      for (std::size_t qubit = 0; qubit < 5; ++qubit) {
+        SCOPED_TRACE("rounds " + std::to_string(rounds) + ", qubit " +
+                     std::to_string(qubit) + " from " + std::to_string(from));
+        const std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>
+            want{{qubit == 0}, {0}};
+        EXPECT_EQ(stream_rep5_shot(*graph, rounds, qubit, from), want);
+      }
+} // end - TEST(DocsExamples, ParallelWindowPredecoderYamlDecodes)
+
+// The docs' parallel-window graph with a TensorRT predecoder parses, each
+// layer with its own engine. Its engines are not shipped, so it is not
+// built.
+TEST(DocsExamples, ParallelWindowTrtPredecoderYamlParses) {
+  namespace cfg = cudaq::qec::decoding::config;
+  if (!is_trt_decoder_schema_available())
+    GTEST_SKIP() << "trt_decoder plugin (and its parameter schema) not built";
+  const auto config = cfg::multi_decoder_config::from_yaml_str(
+      docs_yaml("task_graph_parallel_window_trt_predecoder.yaml"));
+  const auto &node = config.decoders.at(0).task_graph->nodes.at(0);
+  const auto &params = node.node_params.map();
+  EXPECT_EQ(node.type, "parallel_window");
+  EXPECT_EQ(params.get<std::string>("predecoder"), "trt_decoder");
+  EXPECT_EQ(params.get<std::string>("residual_from"), "model");
+  EXPECT_EQ(params.get<std::string>("predecoder_reach"), "window");
+  for (const auto &[key, onnx] :
+       {std::pair{"predecoder_params_a", "predecoder_a.onnx"},
+        std::pair{"predecoder_params_b", "predecoder_b.onnx"}}) {
+    const auto engine = params.get<cudaqx::heterogeneous_map>(key);
+    EXPECT_EQ(engine.get<std::string>("onnx_load_path"), onnx);
+    EXPECT_EQ(engine.get<std::string>("engine_output_format"),
+              "observables_and_residual_detectors");
+  }
+} // end - TEST(DocsExamples, ParallelWindowTrtPredecoderYamlParses)
+
+// The docs' hand-written sliding windows, sequential and guard, decode every
+// single data-qubit flip, at the start, middle and end of shots of every
+// length up to 40 rounds, as the parallel window does: synchronously with one
+// copy of the window, and asynchronously with four.
+TEST(DocsExamples, SlidingWindowYamlsCorrectEveryFlip) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  for (const auto *name :
+       {"task_graph_sliding_window.yaml", "task_graph_guard_window.yaml"}) {
+    SCOPED_TRACE(name);
+    const auto config =
+        cfg::multi_decoder_config::from_yaml_str(docs_yaml(name));
+    ASSERT_EQ(config.syndrome_mapping.size(), 2u);
+    EXPECT_EQ(config.syndrome_mapping.at(1).type, "final");
+    for (const bool async : {false, true}) {
+      SCOPED_TRACE(async ? "asynchronous, four copies" : "synchronous");
+      auto decoder = config.decoders.at(0);
+      ASSERT_TRUE(decoder.task_graph.has_value());
+      decoder.task_graph->options.async_streaming = async;
+      for (auto &node : decoder.task_graph->nodes)
+        if (node.id == "W")
+          node.max_in_flight = async ? 4 : 1;
+      auto graph = build_task_graph(decoder);
+      ASSERT_TRUE(graph->supports_streaming())
+          << graph->streaming_incompatibility_reason();
+      for (std::size_t rounds = 3; rounds <= 40; ++rounds)
+        for (const std::size_t from : {std::size_t{0}, rounds / 2, rounds - 1})
+          for (std::size_t qubit = 0; qubit < 5; ++qubit) {
+            SCOPED_TRACE("rounds " + std::to_string(rounds) + ", qubit " +
+                         std::to_string(qubit) + " from " +
+                         std::to_string(from));
+            const std::pair<std::vector<std::uint8_t>,
+                            std::vector<std::uint8_t>>
+                want{{qubit == 0}, {0}};
+            EXPECT_EQ(stream_rep5_shot(*graph, rounds, qubit, from), want);
+          }
+    } // end - for(async)
+  } // end - for(name)
+} // end - TEST(DocsExamples, SlidingWindowYamlsCorrectEveryFlip)
 
 // The docs' predecoder graph streams, and its corrections add the
 // predecoder's and the global decoder's: a data-qubit flip in a shot's last
