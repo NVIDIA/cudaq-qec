@@ -368,6 +368,17 @@ TEST(DecodingTaskGraph, RunRejectsShortMeasurementResults) {
   EXPECT_THROW(graph.run(m), std::out_of_range);
 }
 
+TEST(DecodingTaskGraph, OneShotCallsRejectLongMeasurementResults) {
+  const auto graph = make_rep3_inputs().graph();
+  measurement_results m;
+  m.bits.assign(graph.get_num_msyn_per_decode() + 1, 0);
+
+  EXPECT_THROW(graph.run(m), std::out_of_range);
+  EXPECT_THROW(graph.run_all(m), std::out_of_range);
+  EXPECT_THROW(graph.run_batch({m}), std::out_of_range);
+  EXPECT_THROW((void)graph.run_async(m), std::out_of_range);
+}
+
 // ---------------------------------------------------------------------------
 // decoding_task_graph — from_spec factory
 // ---------------------------------------------------------------------------
@@ -4597,10 +4608,11 @@ TEST(DecodingTaskGraph, CombineDefersDifferentWindowsToStreaming) {
   // nonzero data and compare with independently executed branches: merely
   // running a largest-streaming-window-sized zero shot would not prove that
   // the batch DAG routes each branch through its own D.
-  measurement_results shot;
+  measurement_results shot, left_shot;
   shot.bits = {1, 0, 1, 1};
+  left_shot.bits = {1, 0};
   const auto expected =
-      xor_logical(left_reference.run(shot), right_reference.run(shot));
+      xor_logical(left_reference.run(left_shot), right_reference.run(shot));
   const auto actual = combined->run(shot);
   EXPECT_EQ(actual.bits, expected.bits);
   EXPECT_EQ(actual.converged, expected.converged);
@@ -7617,7 +7629,8 @@ TEST(DecodingTaskGraph, StreamingRelayDoesNotDoubleCountItsProducer) {
   for (std::size_t fault = 0; fault < model.n_mech; ++fault) {
     auto candidate = model.measurements_for(model.syndrome_of({fault}));
     measurement_results shot;
-    shot.bits = candidate;
+    shot.bits.assign(candidate.begin(),
+                     candidate.begin() + graph->get_num_msyn_per_decode());
     if (graph->run(shot).bits[0] & 1u) {
       measurements = std::move(candidate);
       break;
@@ -9858,7 +9871,8 @@ TEST(DecodingTaskGraph, StreamingRepeatedSourceThroughXorCancels) {
   auto source = decoding_task_graph::from_topology(std::move(source_nodes));
 
   measurement_results shot;
-  shot.bits = measurements;
+  shot.bits.assign(measurements.begin(),
+                   measurements.begin() + source->get_num_msyn_per_decode());
   ASSERT_EQ(source->run(shot).bits[0] & 1u, 1u);
   EXPECT_EQ(repeated->run(shot).bits[0] & 1u, 0u);
   EXPECT_EQ(stream_shot(*repeated, measurements), 0u);
@@ -10401,13 +10415,13 @@ TEST(DecodingTaskGraph, RegisteredEdgeValueTypeWiresAndRuns) {
                          {"src", "output", "sink", "input"},
                          {"sink", "output", "output", "input"}});
   measurement_results m;
-  m.bits = {1, 0, 1, 1};
+  m.bits = {1};
   const auto lo = graph->run(m);
   ASSERT_EQ(lo.bits.size(), 1u);
   EXPECT_EQ(lo.bits[0], 1);
   // A second shot reuses the same buffers, so the in-place assignment paths
   // run too.
-  m.bits = {1, 1, 0, 0};
+  m.bits = {0};
   EXPECT_EQ(graph->run(m).bits[0], 0);
 }
 
@@ -10468,7 +10482,7 @@ TEST(DecodingTaskGraph, EdgeValueAliasesNameOneTypeAndWireTogether) {
                          {"src", "output", "sink", "input"},
                          {"sink", "output", "output", "input"}});
   measurement_results m;
-  m.bits = {1, 0, 1, 1};
+  m.bits = {1};
   EXPECT_EQ(graph->run(m).bits[0], 1);
 }
 
@@ -13842,9 +13856,10 @@ TEST(DecodingTaskGraph, FoldedWindowSizeMismatchIsStreamingOnly) {
   slow_nodes.push_back(flat_probe_node("slow_reference", 6, {{0}}));
   auto slow_reference =
       decoding_task_graph::from_topology(std::move(slow_nodes));
-  measurement_results shot;
+  measurement_results shot, fast_shot;
   shot.bits = {1, 0, 1, 0, 1, 0};
-  const auto fast = fast_reference->run(shot);
+  fast_shot.bits = {1, 0, 1};
+  const auto fast = fast_reference->run(fast_shot);
   const auto slow = slow_reference->run(shot);
   ASSERT_EQ(fast.bits, (std::vector<uint8_t>{1}));
   ASSERT_EQ(slow.bits, (std::vector<uint8_t>{1}));
