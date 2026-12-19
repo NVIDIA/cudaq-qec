@@ -186,9 +186,12 @@ sort_pcm_columns(const cudaqx::tensor<uint8_t> &pcm,
 /// @brief Simplify a PCM by removing duplicate columns and 0-weight columns,
 /// and combine the probability weight vectors accordingly.
 /// @param pcm The PCM to simplify.
-/// @param weights The probability weight vectors to combine.
+/// @param weights The probability weight vectors to combine. Must have one
+/// entry per PCM column.
 /// @param num_syndromes_per_round The number of syndromes per round. (Defaults
 /// to 0, which means that no secondary per-round sorting will occur.)
+/// @throws std::invalid_argument if weights.size() differs from the number of
+/// PCM columns.
 /// @return A new PCM with the columns sorted in topological order, and the
 /// probability weight vectors combined accordingly.
 std::pair<cudaqx::tensor<uint8_t>, std::vector<double>>

@@ -700,6 +700,27 @@ def test_simplify_pcm():
     assert not np.allclose(new_weights, new_weights[0])
 
 
+def test_simplify_pcm_non_contiguous_weights():
+    # Columns 0 and 2 are identical, as are columns 1 and 3.
+    pcm = np.array([[1, 0, 1, 0], [0, 1, 0, 1]], dtype=np.uint8)
+    buf = np.array([0.1, 99., 0.2, 99., 0.3, 99., 0.4, 99.])
+    strided = buf[::2]
+    assert not strided.flags['C_CONTIGUOUS']
+    _, w_contig = qec.simplify_pcm(pcm, np.ascontiguousarray(strided), 0)
+    _, w_strided = qec.simplify_pcm(pcm, strided, 0)
+    expected = [0.1 + 0.3 - 2 * 0.1 * 0.3, 0.2 + 0.4 - 2 * 0.2 * 0.4]
+    np.testing.assert_allclose(w_contig, expected)
+    np.testing.assert_allclose(w_strided, expected)
+
+
+def test_simplify_pcm_weights_size_mismatch():
+    pcm = np.array([[1, 1, 0], [0, 1, 1]], dtype=np.uint8)
+    with pytest.raises(ValueError, match="one entry per PCM column"):
+        qec.simplify_pcm(pcm, np.array([0.1]), 0)
+    with pytest.raises(ValueError, match="one entry per PCM column"):
+        qec.simplify_pcm(pcm, np.array([0.1, 0.2, 0.3, 0.4]), 0)
+
+
 def test_version():
     decoder = qec.get_decoder('example_byod', H)
     assert "CUDA-Q QEC Base Decoder" in decoder.get_version()

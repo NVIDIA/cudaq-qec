@@ -1735,6 +1735,22 @@ TEST(PCMUtilsTester, checkSimplifyPCMEdgeCases) {
   EXPECT_EQ(weights_new3.size(), 0);
 }
 
+TEST(PCMUtilsTester, checkSimplifyPCMWeightsSizeMismatch) {
+  std::vector<uint8_t> data = {
+      1, 1, 0, /* row 0 */
+      0, 1, 1  /* row 1 */
+  };
+  cudaqx::tensor<uint8_t> pcm(std::vector<std::size_t>{2, 3});
+  pcm.borrow(data.data());
+
+  std::vector<double> too_short = {0.1};
+  EXPECT_THROW(cudaq::qec::simplify_pcm(pcm, too_short), std::invalid_argument);
+  std::vector<double> too_long = {0.1, 0.2, 0.3, 0.4};
+  EXPECT_THROW(cudaq::qec::simplify_pcm(pcm, too_long), std::invalid_argument);
+  std::vector<double> empty;
+  EXPECT_THROW(cudaq::qec::simplify_pcm(pcm, empty), std::invalid_argument);
+}
+
 TEST(PCMUtilsTester, checkGetPCMForRoundsEdgeCases) {
   // Create a PCM with empty columns in specific rounds
   // 20 rows (4 rounds * 5 syndromes), 12 columns (4 rounds * 3 errors)
