@@ -110,7 +110,11 @@ inline heterogeneous_map hetMapFromKwargs(const nb::kwargs &kwargs) {
         auto insert_vector = [&](auto type_tag) {
           using T = decltype(type_tag);
           T *ptr = static_cast<T *>(np_array.data());
-          std::vector<T> vec(ptr, ptr + np_array.size());
+          // Strides count elements and may be negative; a 0-d array has none.
+          const int64_t step = np_array.ndim() == 1 ? np_array.stride(0) : 1;
+          std::vector<T> vec(np_array.size());
+          for (std::size_t i = 0; i < vec.size(); i++)
+            vec[i] = ptr[static_cast<int64_t>(i) * step];
           result.insert(key, std::move(vec));
         };
         if (dtype == nb::dtype<double>()) {

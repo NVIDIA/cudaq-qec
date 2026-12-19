@@ -396,6 +396,15 @@ def test_decoder_kwargs_accept_lists_and_2d_arrays():
     assert hasattr(decoder, 'decode')
 
 
+def test_opt_results_copies_strided_and_reversed_arrays():
+    base = np.arange(12.0)
+    res = qec.DecoderResult()
+    for view in (base[::2], base[::-1], base.reshape(3, 4)[:, 1],
+                 base.astype(np.int32)[::-3]):
+        res.opt_results = {"v": view}
+        np.testing.assert_array_equal(res.opt_results["v"], view)
+
+
 def test_decoder_plugin_result_structure():
     decoder = qec.get_decoder('single_error_lut_example', H)
     result = decoder.decode(create_test_syndrome())
