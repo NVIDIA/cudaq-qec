@@ -718,6 +718,25 @@ TEST(TensorTest, BorrowData) {
   EXPECT_EQ(t.at({1, 1}), std::complex<double>(1.0, 0.0));
 }
 
+TEST(TensorTest, TakeBorrowAndCopyFreeOnlyOwnedData) {
+  std::vector<std::size_t> shape = {2, 2};
+  std::vector<double> borrowed = {1.0, 2.0, 3.0, 4.0};
+  std::vector<double> copied = {5.0, 6.0, 7.0, 8.0};
+  cudaqx::tensor<double> t(shape);
+
+  // Taking the data the tensor already owns must not free it.
+  t.at({1, 1}) = 9.0;
+  t.take(t.data(), shape);
+  EXPECT_EQ(t.at({1, 1}), 9.0);
+
+  // Borrowing frees the owned data, and copying must not free borrowed data.
+  t.borrow(borrowed.data(), shape);
+  t.copy(copied.data(), shape);
+
+  EXPECT_EQ(t.at({1, 1}), 8.0);
+  EXPECT_EQ(borrowed[3], 4.0);
+}
+
 TEST(TensorTest, InvalidAccess) {
   std::vector<std::size_t> shape = {2, 2};
   cudaqx::tensor t(shape);

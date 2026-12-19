@@ -93,7 +93,7 @@ public:
   void copy(const Scalar *d, const std::vector<std::size_t> &shape) override {
     auto size = std::accumulate(shape.begin(), shape.end(), std::size_t{1},
                                 std::multiplies<size_t>());
-    if (m_data)
+    if (ownsData)
       delete[] m_data;
 
     m_data = new Scalar[size];
@@ -106,6 +106,8 @@ public:
   /// @param d Pointer to the source data
   /// @param shape The shape of the source data
   void take(const Scalar *d, const std::vector<std::size_t> &shape) override {
+    if (ownsData && m_data != d)
+      delete[] m_data;
     m_data = const_cast<Scalar *>(d);
     m_shape = shape;
     ownsData = true;
@@ -115,6 +117,8 @@ public:
   /// @param d Pointer to the source data
   /// @param shape The shape of the source data
   void borrow(const Scalar *d, const std::vector<std::size_t> &shape) override {
+    if (ownsData && m_data != d)
+      delete[] m_data;
     m_data = const_cast<Scalar *>(d);
     m_shape = shape;
     ownsData = false;
