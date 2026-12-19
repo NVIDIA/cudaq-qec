@@ -248,6 +248,21 @@ def test_run_batch_matches_sequential():
         assert all(b == 0 for b in lo.bits)
 
 
+def test_one_shot_calls_reject_a_shot_longer_than_the_graph():
+    # A sliding window's one-shot call decodes a single window.
+    for spec in (_rep5_spec(5), _streaming_spec()):
+        graph = qec.DecodingTaskGraph.from_spec(spec, "single_error_lut")
+        m = qec.MeasurementResults()
+        m.bits = [0] * (graph.get_num_msyn_per_decode() +
+                        graph.get_num_msyn_per_round())
+        with pytest.raises(IndexError, match="measurements"):
+            graph.run(m)
+        with pytest.raises(IndexError):
+            graph.run_all(m)
+        with pytest.raises(IndexError):
+            graph.run_batch([m])
+
+
 # ---------------------------------------------------------------------------
 # Streaming interface — enqueue_syndrome / corrections
 # ---------------------------------------------------------------------------

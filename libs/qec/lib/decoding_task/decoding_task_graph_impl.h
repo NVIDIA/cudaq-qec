@@ -402,6 +402,10 @@ struct decoding_task_graph::impl {
   /// choosing its single-node fast path.
   void require_single_output(const char *who) const;
 
+  /// Reject a one-shot walk's shot unless it has get_num_msyn_per_decode()
+  /// measurements, when the graph reports that count.
+  void require_shot_length(const measurement_results &m) const;
+
   void refresh_streaming_progress(bool final);
   void consume_streaming_result();
   void reset_streaming_progress();

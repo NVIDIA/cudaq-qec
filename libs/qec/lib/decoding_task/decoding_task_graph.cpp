@@ -2308,6 +2308,7 @@ logical_outcome decoding_task_graph::run(const measurement_results &m) const {
 // its contract permits independent ready nodes to overlap.
 void decoding_task_graph::impl::walk_dag(const measurement_results &m) {
   auto &g = *this;
+  g.require_shot_length(m);
 
   // Route the raw shot to every "measurements" source edge; each node applies
   // its own D.  Refilled in place, so a shot costs one vector copy and no
@@ -2338,6 +2339,16 @@ void decoding_task_graph::impl::require_single_output(const char *who) const {
         "decoding_task_graph: " + std::to_string(num_correction_outputs) +
         " edges reach output; " + who +
         "() returns a single outcome. Call run_all() instead, once per shot");
+}
+
+// Each node reads only the leading measurements its own D needs, so the rest
+// of a longer shot would go unread.
+void decoding_task_graph::impl::require_shot_length(
+    const measurement_results &m) const {
+  if (n_msyn != 0 && m.bits.size() != n_msyn)
+    throw std::out_of_range(
+        "decoding_task_graph: shot has " + std::to_string(m.bits.size()) +
+        " measurements, but this graph decodes " + std::to_string(n_msyn));
 }
 
 logical_outcome decoding_task_graph::impl::run_dag(const measurement_results &m,
@@ -2385,6 +2396,7 @@ decoding_task_graph::run_async(const measurement_results &m) const {
   if (impl_->one_shot_streams)
     return std::async(std::launch::async,
                       [this, m] { return run_streamed(m, "run_async").at(0); });
+  impl_->require_shot_length(m);
 
   // Held for the lifetime of the work, not of this call: the inner decode is
   // already on a worker thread by the time we return.
