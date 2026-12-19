@@ -35,9 +35,11 @@ public:
   /// @param context The experiment template.
   /// @param windows The layers, in port order: each one's port name and
   /// request.
+  /// @param declared_rounds The rounds every shot has, when declared.
   /// @throws std::invalid_argument as ingest_core's constructor does.
   ingest_node(std::shared_ptr<const experiment_template> context,
-              const std::vector<experimental::ingest_window> &windows);
+              const std::vector<experimental::ingest_window> &windows,
+              std::optional<std::size_t> declared_rounds = std::nullopt);
 
   /// Make the next waiting publication current; false when none waits,
   /// leaving the last one current until enqueue() or flush().

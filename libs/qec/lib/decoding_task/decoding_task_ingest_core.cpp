@@ -53,7 +53,8 @@ std::string rounds_text(std::size_t n) {
 // The ring holds one index's windows with their reach, a period for each
 // view a pool can have out and one more, a record, and the suffix.
 ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
-                         std::vector<ingest_layer> layers)
+                         std::vector<ingest_layer> layers,
+                         std::optional<std::size_t> declared_rounds)
     : context_(std::move(context)), layers_(std::move(layers)) {
   const auto reject = [](const std::string &what) {
     throw std::invalid_argument("ingest: " + what);
@@ -69,6 +70,17 @@ ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
   std::int64_t highest = std::numeric_limits<std::int64_t>::min();
   std::size_t max_views = 0;
 
+  if (declared_rounds && (repeats ? *declared_rounds < t.min_rounds()
+                                  : *declared_rounds != t.min_rounds()))
+    reject("the declared shot length is " + rounds_text(*declared_rounds) +
+           ", but the template's shots have " +
+           (repeats ? "at least " : "exactly ") +
+           std::to_string(t.min_rounds()));
+  if (declared_rounds || !repeats)
+    fixed_rounds_ = declared_rounds.value_or(t.min_rounds());
+  if (declared_rounds)
+    declared_hint_ = " (declared by the model's num_rounds; leave it unset "
+                     "for shots of any length)";
   for (std::size_t l = 0; l < layers_.size(); ++l) {
     const auto &request = layers_[l].request;
     experimental::check_window_request(request);
@@ -81,6 +93,7 @@ ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
     first_k_.push_back(window_instances(request, 0).begin);
     spans_.push_back(zone_span(request));
     bounds_.push_back(variant_bounds_of(*context_, request));
+    clearance_.push_back(fixed_rounds_ ? 0 : end_clearance(context_, request));
     lowest = std::min(lowest, request.offset + spans_.back().begin);
     highest = std::max(highest, request.offset + model_reach(t, request).end);
     max_views = std::max(max_views, layers_[l].max_views);
@@ -108,6 +121,15 @@ ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
       suffix_d_.push_back(d_of(r));
     }
   }
+  // A suffix round whose detectors form as a bulk round's do need not wait
+  // for the shot's length; the readout round, which may still be arriving,
+  // always does.
+  form_hold_ = suffix_rounds_;
+  for (std::size_t j = 0;
+       j + 1 < suffix_rounds_ && suffix_rows_[j] == bulk_rows_ &&
+       *suffix_d_[j] == *bulk_d_;
+       ++j)
+    --form_hold_;
   last_width_ = width_of(t, probe - 1, probe);
   min_width_ = std::min(last_width_, repeats ? bulk_width_ : last_width_);
   max_width_ = std::max(last_width_, bulk_width_);
@@ -128,8 +150,15 @@ ingest_core::ingest_core(std::shared_ptr<const experiment_template> context,
   min_forward_width_ = repeats ? bulk_width_ : last_width_;
   for (std::size_t r = 0; r + (repeats ? 0 : 1) < prefix_rounds_; ++r)
     min_forward_width_ = std::min(min_forward_width_, prefix_widths_[r]);
-  for (std::size_t r = 0; !repeats && r < prefix_rounds_; ++r)
-    fixed_measurements_ += prefix_widths_[r];
+  // A fixed shot's measurements, without walking its rounds: the prefix
+  // rounds before the last, the bulk-wide rounds after them, and the last.
+  if (fixed_rounds_) {
+    const auto before_last = *fixed_rounds_ - 1;
+    const auto prefix = std::min(prefix_rounds_, before_last);
+    for (std::size_t r = 0; r < prefix; ++r)
+      fixed_measurements_ += prefix_widths_[r];
+    fixed_measurements_ += (before_last - prefix) * bulk_width_ + last_width_;
+  }
 
   // Every round's D_sparse, as forming detectors will read it.
   for (auto R = t.min_rounds(); R <= probe; ++R)
@@ -225,13 +254,13 @@ bool ingest_core::has_room(std::size_t end) const {
          static_cast<std::int64_t>(ring_mask_ + 1);
 }
 
-// A shot that does not repeat ends at a known round, which is its readout
+// A shot of fixed length ends at a known round, which is its readout
 // round, so input before FINAL may fill it but never completes it.
 void ingest_core::cut(const std::uint8_t *data, std::size_t len) {
   while (len > 0) {
     const auto r = rounds_cut_;
     const bool readout =
-        !context_->repeats() && r + 1 == prefix_rounds_ && !shot_rounds_;
+        fixed_rounds_ && r + 1 == *fixed_rounds_ && !shot_rounds_;
     const auto width = readout ? last_width_ : forward_width(r);
     const auto take = std::min(len, width - partial_);
     std::copy_n(data, take,
@@ -244,7 +273,7 @@ void ingest_core::cut(const std::uint8_t *data, std::size_t len) {
     if (readout) {
       if (len > 0)
         fail("a record runs past the shot's last round, " +
-             rounds_text(prefix_rounds_) + " long");
+             rounds_text(*fixed_rounds_) + " long" + declared_hint_);
       return;
     }
     complete_round(width);
@@ -271,10 +300,8 @@ std::size_t ingest_core::least_shot_rounds() const {
   const auto earliest = received > last_width_ ? received - last_width_ : 0;
   auto first = rounds_cut_ + 1; // starts past what has arrived
   auto start = cut_bytes_;      // where the round before `first` starts
-  if (shot_rounds_)
-    return *shot_rounds_;
-  if (!context_->repeats())
-    return context_->min_rounds();
+  if (const auto known = known_rounds())
+    return *known;
   while (first > 0 && start >= earliest) {
     --first;
     if (first > 0)
@@ -283,12 +310,12 @@ std::size_t ingest_core::least_shot_rounds() const {
   return std::max(first + 1, context_->min_rounds());
 } // end - least_shot_rounds()
 
-// A round after the prefix is bulk once the shot is known to hold the
-// suffix after it.
+// A round after the prefix forms as a bulk round once the shot is known to
+// hold after it the suffix rounds that form otherwise.
 void ingest_core::form_known_rounds() {
   const auto least = least_shot_rounds();
-  while (formed_ < rounds_cut_ && (shot_rounds_ || formed_ < prefix_rounds_ ||
-                                   formed_ + suffix_rounds_ < least)) {
+  while (formed_ < rounds_cut_ && (known_rounds() || formed_ < prefix_rounds_ ||
+                                   formed_ + form_hold_ < least)) {
     form_detectors(formed_);
     ++formed_;
   }
@@ -313,8 +340,9 @@ void ingest_core::form_detectors(std::size_t r) {
   if (r < prefix_rounds_) {
     d = prefix_d_[r];
     rows = prefix_rows_[r];
-  } else if (shot_rounds_ && r + suffix_rounds_ >= *shot_rounds_) {
-    const auto j = r + suffix_rounds_ - *shot_rounds_;
+  } else if (const auto known = known_rounds();
+             known && r + suffix_rounds_ >= *known) {
+    const auto j = r + suffix_rounds_ - *known;
     d = suffix_d_[j];
     rows = suffix_rows_[j];
   }
@@ -356,10 +384,9 @@ ingest_status ingest_core::enqueue(const std::uint8_t *data, std::size_t len,
     fail("a record of " + std::to_string(len) + " measurements has no data");
   if (!final) {
     // Checked before any round is cut, so a rejected record forms none.
-    if (!context_->repeats() &&
-        cut_bytes_ + partial_ + len > fixed_measurements_)
+    if (fixed_rounds_ && cut_bytes_ + partial_ + len > fixed_measurements_)
       fail("a record runs past the shot's last round, " +
-           rounds_text(prefix_rounds_) + " long");
+           rounds_text(*fixed_rounds_) + " long" + declared_hint_);
     if (!has_room(rounds_cut_ + (partial_ + len) / min_forward_width_))
       return ingest_status::deferred;
     cut(data, len);
@@ -380,9 +407,9 @@ ingest_status ingest_core::enqueue(const std::uint8_t *data, std::size_t len,
   // must be: rounds before it are all prefix rounds, of known width.
   while (at < readout_start) {
     const auto width = forward_width(r);
-    if (!context_->repeats() && r + 1 >= prefix_rounds_)
+    if (fixed_rounds_ && r + 1 >= *fixed_rounds_)
       fail("the FINAL record runs past the shot's last round, " +
-           rounds_text(prefix_rounds_) + " long");
+           rounds_text(*fixed_rounds_) + " long" + declared_hint_);
     if (readout_start - at < width)
       fail("the FINAL record ends mid-round: round " + std::to_string(r) +
            " has " + std::to_string(readout_start - at) + " of its " +
@@ -398,12 +425,12 @@ ingest_status ingest_core::enqueue(const std::uint8_t *data, std::size_t len,
          std::to_string(forward_width(r)) +
          " measurements before the readout round");
   const auto R = r + 1;
-  if (context_->repeats() ? R < context_->min_rounds()
-                          : R != context_->min_rounds())
+  if (fixed_rounds_ ? R != *fixed_rounds_ : R < context_->min_rounds())
     fail("the FINAL record ends the shot at " + rounds_text(R) +
          ", but the template's shots have " +
-         (context_->repeats() ? "at least " : "exactly ") +
-         std::to_string(context_->min_rounds()));
+         (fixed_rounds_
+              ? "exactly " + std::to_string(*fixed_rounds_) + declared_hint_
+              : "at least " + std::to_string(context_->min_rounds())));
   if (r < formed_ && suffix_rounds_ > 0)
     fail("the FINAL record ends the shot at " + rounds_text(R) + ", but " +
          rounds_text(formed_) + " are already formed as bulk");
@@ -437,34 +464,50 @@ ingest_status ingest_core::enqueue(const std::uint8_t *data, std::size_t len,
     partial_ = 0;
     complete_round(last_width_);
   }
+  fix_instances(R);
+  return ingest_status::accepted;
+} // end - enqueue()
+
+// No index before the next one is handed over again.
+void ingest_core::fix_instances(std::size_t R) {
   index_end_ = next_index_;
   for (std::size_t l = 0; l < layers_.size(); ++l) {
     final_instances_[l] = window_instances(layers_[l].request, R);
     index_end_ = std::max(index_end_, final_instances_[l].end);
   }
-  return ingest_status::accepted;
-} // end - enqueue()
+}
 
-// Before FINAL a layer has a window at every index from its first; after
-// it, at the indices whose commit zone the shot holds, found at FINAL.
+// While the shot's length is unknown a layer has a window at every index
+// from its first; once known, at the indices whose commit zone the shot
+// holds.
 bool ingest_core::window_exists(std::size_t l, std::int64_t k) const {
-  if (!shot_rounds_)
+  if (!known_rounds())
     return k >= first_k_[l];
   return k >= final_instances_[l].begin && k < final_instances_[l].end;
 }
 
 // A window that is not terminal in the shortest shot the measurements allow
-// is terminal in no longer one; its rounds end before its reach, so once
-// they are formed it is complete.
+// is terminal in no longer one, and one that reads no prefix round is its
+// bulk problem once that shot ends its layer's clearance past its anchor;
+// either is complete once its rounds are formed. In a shot of fixed length
+// its variant is known, so it is complete once its rounds within the shot
+// are formed.
 bool ingest_core::window_complete(std::size_t l, std::int64_t k,
                                   std::size_t least) const {
   const auto &request = layers_[l].request;
+  const auto anchor = request.offset + k * period_;
+  const auto end = anchor + spans_[l].end;
+  const auto key = window_variant(bounds_[l], request, k, least);
   if (shot_rounds_)
     return true;
-  return !window_variant(bounds_[l], request, k, least).terminal &&
-         request.offset + k * period_ + spans_[l].end <=
-             static_cast<std::int64_t>(formed_);
-}
+  if (fixed_rounds_)
+    return std::min(end, static_cast<std::int64_t>(*fixed_rounds_)) <=
+           static_cast<std::int64_t>(formed_);
+  return (!key.terminal ||
+          (!key.position &&
+           static_cast<std::int64_t>(least) - anchor >= clearance_[l])) &&
+         end <= static_cast<std::int64_t>(formed_);
+} // end - window_complete()
 
 // Index by index, in order: an index waits for its last window and for a
 // view in every pool it needs. After FINAL an index with no window is
@@ -476,7 +519,7 @@ const ingest_publication *ingest_core::poll() {
   for (;;) {
     const auto k = next_index_;
     bool any = false;
-    if (shot_rounds_ && k >= index_end_)
+    if (known_rounds() && k >= index_end_)
       return nullptr;
     for (std::size_t l = 0; l < layers_.size(); ++l) {
       if (!window_exists(l, k))
@@ -494,8 +537,9 @@ const ingest_publication *ingest_core::poll() {
     for (std::size_t l = 0; l < layers_.size(); ++l) {
       const auto &request = layers_[l].request;
       const auto anchor = request.offset + k * period_;
-      const auto end = shot_rounds_ ? static_cast<std::int64_t>(*shot_rounds_)
-                                    : std::numeric_limits<std::int64_t>::max();
+      const auto known = known_rounds();
+      const auto end = known ? static_cast<std::int64_t>(*known)
+                             : std::numeric_limits<std::int64_t>::max();
       std::size_t s = 0;
       publication_.views[l] = nullptr;
       if (!window_exists(l, k))
@@ -507,6 +551,9 @@ const ingest_publication *ingest_core::poll() {
       view.k = k;
       view.rounds = clip_rounds(spans_[l], anchor, end);
       view.variant = window_variant(bounds_[l], request, k, least);
+      // Complete before the shot's length is known: clear of its end.
+      if (!known)
+        view.variant.terminal.reset();
       view.first_row =
           ring_first_row_[static_cast<std::size_t>(view.rounds.begin) &
                           ring_mask_];
@@ -581,6 +628,8 @@ void ingest_core::reset() {
   shot_rounds_.reset();
   next_index_ = first_index();
   index_end_ = 0;
+  if (fixed_rounds_)
+    fix_instances(*fixed_rounds_);
   failed_ = false;
 } // end - reset()
 

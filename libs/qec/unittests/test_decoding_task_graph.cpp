@@ -20555,6 +20555,7 @@ TEST(WindowKinds, RejectsOverlappingPatternOutputs) {
     p.id = id;
     p.kind = "parallel_window";
     p.dem = arbitrary_memory_spec(30, true);
+    p.dem->num_rounds.reset(); // shots of any length
     p.decoder_type = "single_error_lut";
     p.node_params = {{"commit_rounds", std::size_t{2}},
                      {"buffer_rounds", std::size_t{1}},
@@ -20681,9 +20682,16 @@ struct composed_window_partitions {
 
 TEST(WindowKinds, ComposesDisjointWindowSchedules) {
   auto spec = single_round_spec();
-  // A declared horizon does not cause enumeration: this template repeats.
-  spec.num_rounds = std::uint64_t{1} << 40;
+  auto declared = spec;
+  // A declared length does not cause enumeration: this template repeats.
+  declared.num_rounds = std::uint64_t{1} << 40;
+  spec.num_rounds.reset(); // shots of any length
   for (const bool async : {false, true}) {
+    composed_window_partitions long_shots;
+    long_shots.add("A", declared, 2, 0, {{0, 1}, {1, 2}}, {0});
+    long_shots.add("B", declared, 4, -4, {{0, 1}, {1, 2}, {2, 3}, {3, 4}},
+                   {1, 3});
+    ASSERT_TRUE(long_shots.build(async)->supports_streaming());
     composed_window_partitions p;
     p.add("A", spec, 2, 0, {{0, 1}, {1, 2}}, {0});
     p.add("B", spec, 4, -4, {{0, 1}, {1, 2}, {2, 3}, {3, 4}}, {1, 3});

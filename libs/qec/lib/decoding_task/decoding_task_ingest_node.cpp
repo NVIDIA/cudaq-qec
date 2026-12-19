@@ -34,8 +34,10 @@ core_layers(const std::vector<experimental::ingest_window> &windows) {
 // One output port per layer, named as its window entry is.
 ingest_node::ingest_node(
     std::shared_ptr<const experiment_template> context,
-    const std::vector<experimental::ingest_window> &windows)
-    : core_(context, core_layers(windows)), layers_(windows.size()) {
+    const std::vector<experimental::ingest_window> &windows,
+    std::optional<std::size_t> declared_rounds)
+    : core_(context, core_layers(windows), declared_rounds),
+      layers_(windows.size()) {
   for (const auto &window : windows)
     outputs_.push_back(window.layer);
   // Every publication a record can ready, each window buffer at its layer's
@@ -177,6 +179,16 @@ void ingest_node::clear_publications() {
 
 namespace {
 
+// A model that states its num_rounds declares the length of every shot;
+// one that does not takes every length it admits. A template that does not
+// repeat has one length already.
+std::optional<std::size_t> declared_rounds(const experiment_template &context) {
+  const auto &rounds = context.spec().num_rounds;
+  if (!context.repeats() || !rounds)
+    return std::nullopt;
+  return static_cast<std::size_t>(*rounds);
+}
+
 // It reads its template from the DEM and takes windows, a node field, not a
 // parameter; it takes no parameters and wraps no decoder.
 const bool registered = [] {
@@ -193,7 +205,8 @@ const bool registered = [] {
           throw std::logic_error("task graph node '" + ctx.id +
                                  "': an ingest node is built only within a "
                                  "windowed topology");
-        return std::make_unique<ingest_node>(ctx.context, ctx.windows);
+        return std::make_unique<ingest_node>(ctx.context, ctx.windows,
+                                             declared_rounds(*ctx.context));
       });
   return true;
 }();

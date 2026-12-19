@@ -180,12 +180,14 @@ dem_chunk_spec &phase_of(dem_chunks_spec &spec, phase_id id) {
 }
 
 // Explicit D, 4 measurements a round, and a 5-measurement readout round whose
-// map reads 3 of them.
+// map reads 3 of them. It states no num_rounds, so a graph on it takes shots
+// of any length.
 dem_chunks_spec wide_readout_spec() {
   auto spec = arbitrary_memory_spec(5, true);
   auto &last = phase_of(spec, phase_name::dem_final);
   last.num_measurements = 5;
   last.m2o_sparse = {0, 2, 4, -1};
+  spec.num_rounds.reset();
   return spec;
 }
 
@@ -517,6 +519,72 @@ TEST(DecodingWindow, CommitZonesTileEveryShot) {
     EXPECT_EQ(covered, std::vector<int>(R, 1)) << "R=" << R;
   } // end - for(R)
 }
+
+// A sliding window's commit zones tile the shot, so a window whose trailing
+// buffer reaches the shot's end commits through the end, with no buffer
+// after its commit zone, no output port and nothing to send, and no window
+// follows it. Every round is still committed exactly once.
+TEST(DecodingWindow, AWindowReachingTheShotsEndCommitsThroughIt) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  const auto request = sliding(2, 5);
+  // 10 rounds: W[2] reads rounds 4 to 8 and W[3] rounds 6 to 9.
+  auto instances = window_instances(request, 10);
+  auto w = window_from_dem_chunks(tmpl, request, 2, 10);
+  EXPECT_EQ(instances.begin, 0);
+  EXPECT_EQ(instances.end, 4);
+  EXPECT_EQ(w.commit, (round_range{4, 6}));
+  EXPECT_EQ(w.buffers, (std::vector<round_range>{{6, 9}}));
+  EXPECT_TRUE(w.output.exists);
+  EXPECT_EQ(w.sends.at(0).rounds, (std::vector<round_range>{{6, 7}}));
+  w = window_from_dem_chunks(tmpl, request, 3, 10);
+  EXPECT_EQ(w.rounds, (round_range{6, 10}));
+  EXPECT_EQ(w.commit, (round_range{6, 10}));
+  EXPECT_TRUE(w.buffers.empty());
+  EXPECT_FALSE(w.output.exists);
+  EXPECT_TRUE(w.sends.at(0).rounds.empty());
+  EXPECT_THROW(window_from_dem_chunks(tmpl, request, 4, 10),
+               std::invalid_argument);
+  // 9 rounds: W[2]'s buffer ends with the shot.
+  instances = window_instances(request, 9);
+  w = window_from_dem_chunks(tmpl, request, 2, 9);
+  EXPECT_EQ(instances.end, 3);
+  EXPECT_EQ(w.commit, (round_range{4, 9}));
+  EXPECT_TRUE(w.buffers.empty());
+
+  for (std::size_t R = tmpl->min_rounds(); R <= 30; ++R) {
+    for (const auto &tiling : {sliding(2, 5), sliding(1, 4), guard(2, 1, 3)}) {
+      std::vector<int> covered(R, 0);
+      instances = window_instances(tiling, R);
+      for (auto k = instances.begin; k < instances.end; ++k) {
+        w = window_from_dem_chunks(tmpl, tiling, k, R);
+        for (auto r = w.commit.begin; r < w.commit.end; ++r)
+          ++covered[r];
+      }
+      EXPECT_EQ(covered, std::vector<int>(R, 1)) << "R=" << R;
+    }
+  } // end - for(R)
+} // end - TEST(DecodingWindow, AWindowReachingTheShotsEndCommitsThroughIt)
+
+// A guard window keeps its lead buffer when it commits through the end.
+// Layers that do not tile the shot, or have no buffer after their commit
+// zone, keep a window for every commit zone the shot holds.
+TEST(DecodingWindow, OnlyATilingLayersLastWindowCommitsThroughTheEnd) {
+  const auto tmpl =
+      std::make_shared<const experiment_template>(arbitrary_memory_spec(5));
+  const auto layers = layered(2, 2, 3);
+  const auto w = window_from_dem_chunks(tmpl, guard(2, 1, 1), 9, 21);
+  EXPECT_EQ(w.commit, (round_range{18, 21}));
+  EXPECT_EQ(w.buffers, (std::vector<round_range>{{17, 18}}));
+  EXPECT_EQ(window_instances(guard(2, 1, 1), 21).end, 10);
+  // No trailing buffer: W[10] commits round 20.
+  EXPECT_EQ(window_instances(guard(2, 1, 0), 21).end, 11);
+  // A's period is 5 and its commit zone 2 rounds: A[2] commits rounds 10
+  // and 11 and keeps round 12 as its buffer.
+  const auto a = window_from_dem_chunks(tmpl, layers.a, 2, 13);
+  EXPECT_EQ(a.commit, (round_range{10, 12}));
+  EXPECT_EQ(a.buffers.back(), (round_range{12, 13}));
+} // end - TEST(DecodingWindow, OnlyATilingLayersLastWindowCommitsThroughTheEnd)
 
 // An open input adds one virtual-outcome column per seam detector, then one
 // logical-error column per observable, all with the port's prior and never
@@ -1691,11 +1759,29 @@ void validate(const dem_chunks_spec &spec, const window_graph &g) {
 
 // Whether window k of request has a commit round in an R-round shot,
 // computed from the anchor alone.
-bool has_commit(const window_request &request, std::int64_t k, std::int64_t R) {
+bool has_commit_round(const window_request &request, std::int64_t k,
+                      std::int64_t R) {
   const auto anchor = request.offset + k * request.period;
   return std::max<std::int64_t>(0, anchor + request.commit->begin) <
          std::min<std::int64_t>(R, anchor + request.commit->end);
 }
+
+// Whether window k of request exists in an R-round shot: it has a commit
+// round, and the window before it does not commit through the shot's end,
+// as one of a layer whose commit zones tile the shot does when the buffer
+// after its commit zone reaches the end.
+bool has_commit(const window_request &request, std::int64_t k, std::int64_t R) {
+  const auto before = request.offset + (k - 1) * request.period;
+  if (!has_commit_round(request, k, R))
+    return false;
+  if (request.period != request.commit->end - request.commit->begin ||
+      !has_commit_round(request, k - 1, R))
+    return true;
+  for (const auto &buffer : request.buffers)
+    if (buffer.begin == request.commit->end && before + buffer.end >= R)
+      return false;
+  return true;
+} // end - has_commit()
 
 // For every shot length, the schedule lists exactly the windows with a
 // commit round, by layer then k, with the built window's zones, ports and
@@ -3197,6 +3283,68 @@ TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList) {
   expect_alike(detectors_of({c2}));
 } // end - TEST(DecodingWindow, ADecoderThatListsItsColumnsIsAskedForTheList)
 
+// What a decode reads of a window, without its place in the shot.
+auto decode_problem(const decoding_window &w) {
+  return std::tuple{w.model.h.to_nested_csc(),
+                    w.model.o.to_nested_csc(),
+                    w.model.priors,
+                    w.m2d.matrix.to_nested_csr(),
+                    w.m2d.offset,
+                    w.rounds,
+                    w.commit,
+                    w.input,
+                    w.output,
+                    w.sends,
+                    w.commit_columns,
+                    w.fault_column_sources};
+}
+
+// A window that reads no prefix round is its bulk problem in every shot
+// that ends at least its layer's end clearance past its anchor, and not in
+// one that ends a round sooner. The clearance is past the window's span and
+// no more than where its key stops being terminal: a round less on a memory
+// model, whose last syndrome round's faults leave the window before it
+// unchanged, two less where a suffix phase repeats the bulk, and one less
+// where two of three suffix phases differ from it.
+TEST(DecodingWindow, AWindowIsItsBulkFromItsEndClearance) {
+  struct model {
+    dem_chunks_spec spec;
+    std::int64_t below_terminal = 0; // rounds the clearance saves
+  };
+  for (const auto &[spec, below_terminal] :
+       {model{arbitrary_memory_spec(5, true), 1},
+        model{surface_memory_spec(3, 0.01), 1}, model{narrow_readout_spec(), 2},
+        model{multi_terminal_memory_spec(5, 3), 1}}) {
+    const auto context = std::make_shared<const experiment_template>(spec);
+    for (const auto &request : {sliding(1, 4), sliding(2, 5), guard(2, 1, 3)}) {
+      const auto bounds = variant_bounds_of(*context, request);
+      const auto terminal_end = bounds.reach.end + bounds.end_rounds;
+      const auto clearance = end_clearance(context, request);
+      const std::int64_t k = 6; // reads no prefix round
+      const auto anchor = request.offset + k * request.period;
+      const auto window = [&](std::int64_t terminal) {
+        return window_from_dem_chunks(
+            context, request, k, static_cast<std::size_t>(anchor + terminal));
+      };
+      const auto bulk = decode_problem(window(terminal_end));
+      SCOPED_TRACE("period " + std::to_string(request.period) + ", " +
+                   std::to_string(context->suffix_rounds()) + " suffix rounds");
+      ASSERT_TRUE(
+          window_variant(*context, request, k,
+                         static_cast<std::size_t>(anchor + terminal_end))
+              .bulk());
+      EXPECT_EQ(clearance, terminal_end - below_terminal);
+      EXPECT_GT(clearance, zone_span(request).end);
+      for (auto terminal = clearance; terminal < terminal_end; ++terminal)
+        EXPECT_TRUE(decode_problem(window(terminal)) == bulk)
+            << "ending " << terminal << " rounds past its anchor";
+      if (clearance - 1 > zone_span(request).end)
+        EXPECT_FALSE(decode_problem(window(clearance - 1)) == bulk);
+    } // end - for(request)
+  } // end - for(model)
+  EXPECT_THROW(end_clearance(nullptr, sliding(1, 4)), std::invalid_argument);
+} // end - TEST(DecodingWindow, AWindowIsItsBulkFromItsEndClearance)
+
 // ---------------------------------------------------------------------------
 // Ingest core
 // ---------------------------------------------------------------------------
@@ -3277,6 +3425,21 @@ std::vector<ingest_layer> layers_of(const std::vector<window_request> &reqs) {
   return out;
 }
 
+// The key is window k's in the shot, or its bulk key where that one is
+// terminal but the shot ends at least the layer's end clearance past the
+// window's anchor: ingest hands such a window over before FINAL.
+void expect_variant(const shot &s, const window_request &request,
+                    std::int64_t k, const variant_key &key) {
+  const auto exact = window_variant(*s.context, request, k, s.R);
+  if (key == exact)
+    return;
+  EXPECT_TRUE(key.bulk());
+  EXPECT_FALSE(exact.position);
+  EXPECT_GE(static_cast<std::int64_t>(s.R) - request.offset -
+                k * request.period,
+            end_clearance(s.context, request));
+}
+
 // The view is the shot's window k of its layer, rows and variant alike.
 void expect_view(const ingest_core &core, const shot &s,
                  const std::vector<window_request> &requests,
@@ -3290,7 +3453,7 @@ void expect_view(const ingest_core &core, const shot &s,
       view.first_row,
       s.context->row_offset(static_cast<std::size_t>(view.rounds.begin), s.R));
   EXPECT_EQ(view.source, &core);
-  EXPECT_TRUE(view.variant == window_variant(*s.context, request, view.k, s.R));
+  expect_variant(s, request, view.k, view.variant);
   for (auto r = view.rounds.begin; r < view.rounds.end; ++r) {
     const auto got = core.detectors(r);
     EXPECT_EQ(std::vector<std::uint8_t>(got.begin(), got.end()), s.round(r))
@@ -3493,6 +3656,167 @@ TEST(IngestCore, StreamsAShotOfFixedLength) {
                                   "ingest: round 0's detectors are not in "
                                   "the ring");
 } // end - TEST(IngestCore, StreamsAShotOfFixedLength)
+
+// The indices handed over once rounds [0, rounds) of shot s have arrived,
+// one record a round, with every view released; the FINAL record carries
+// the readout round.
+std::vector<std::int64_t> indices_after(ingest_core &core, const shot &s,
+                                        std::size_t rounds) {
+  std::vector<std::int64_t> out;
+  core.reset();
+  for (std::size_t r = 0; r < rounds; ++r) {
+    const auto begin = s.context->measurement_offset(r, s.R);
+    const auto end = s.context->measurement_offset(r + 1, s.R);
+    EXPECT_EQ(
+        core.enqueue(s.measurements.data() + begin, end - begin, r + 1 == s.R),
+        ingest_status::accepted);
+    while (const auto *p = core.poll()) {
+      if (r + 1 == rounds)
+        out.push_back(p->k);
+      for (const auto *view : p->views)
+        if (view)
+          core.release(*view);
+    }
+  }
+  return out;
+} // end - indices_after()
+
+// With a declared shot length, a window is handed over on the round that
+// completes it, whatever its place in the shot, so the FINAL record readies
+// only the windows that hold the readout round. Without one, a window waits
+// until the shot is known to go on past its reach, and FINAL readies every
+// window still held.
+TEST(IngestCore, ADeclaredLengthHandsAWindowOverOnItsLastRound) {
+  const auto spec = arbitrary_memory_spec(5, true);
+  const auto context = std::make_shared<const experiment_template>(spec);
+  constexpr std::size_t R = 20;
+  // W[k] reads rounds k to k + 3 and commits round k.
+  const std::vector<window_request> requests{sliding(1, 4)};
+  std::mt19937 rng(23);
+  const shot s(spec, R, rng);
+  ingest_core any(context, layers_of(requests));
+  ingest_core fixed(context, layers_of(requests), R);
+  for (std::size_t rounds = 4; rounds < R; ++rounds)
+    EXPECT_EQ(indices_after(fixed, s, rounds),
+              std::vector<std::int64_t>{static_cast<std::int64_t>(rounds) - 4})
+        << rounds << " rounds";
+  // W[16] reads rounds 16 to 19 and commits them all.
+  EXPECT_EQ(indices_after(fixed, s, R), std::vector<std::int64_t>{16});
+  EXPECT_EQ(fixed.shot_rounds(), R);
+  EXPECT_TRUE(fixed.done());
+  EXPECT_GT(indices_after(any, s, R).size(), 1u);
+} // end - TEST(IngestCore, ADeclaredLengthHandsAWindowOverOnItsLastRound)
+
+// Before FINAL a window waits only for the rounds that can change it. One
+// record a round: on a memory model the round just taken may yet prove to
+// be the readout round, so W[k], which reads rounds k to k + 3, is handed
+// over a round after its last. A readout round narrower than a bulk round
+// is never taken for one, so there a window is handed over on its last
+// round; and where the suffix phases differ from the bulk, it waits for the
+// shot to pass them.
+TEST(IngestCore, AWindowWaitsOnlyForTheRoundsThatCanChangeIt) {
+  struct model {
+    dem_chunks_spec spec;
+    std::size_t held = 0;     // rounds a window waits past its last
+    std::size_t at_final = 0; // windows the FINAL record readies
+  };
+  constexpr std::size_t R = 20;
+  const std::vector<window_request> requests{sliding(1, 4)};
+  for (const auto &[spec, held, at_final] :
+       {model{arbitrary_memory_spec(5, true), 1, 2},
+        model{narrow_readout_spec(), 0, 1},
+        model{multi_terminal_memory_spec(5, 3), 3, 4}}) {
+    const auto context = std::make_shared<const experiment_template>(spec);
+    std::mt19937 rng(31);
+    const shot s(spec, R, rng);
+    ingest_core core(context, layers_of(requests));
+    SCOPED_TRACE(std::to_string(context->suffix_rounds()) + " suffix rounds");
+    // From the first window that reads no prefix round.
+    for (std::size_t rounds = 10; rounds < R; ++rounds)
+      EXPECT_EQ(indices_after(core, s, rounds),
+                std::vector<std::int64_t>{
+                    static_cast<std::int64_t>(rounds - 4 - held)})
+          << rounds << " rounds";
+    EXPECT_EQ(indices_after(core, s, R).size(), at_final);
+    EXPECT_TRUE(core.done());
+  } // end - for(model)
+} // end - TEST(IngestCore, AWindowWaitsOnlyForTheRoundsThatCanChangeIt)
+
+// Shots of a declared length stream as any other's, cut into records at
+// random, on every spec and layout: every view holds the rows the whole
+// shot's D forms, with its suffix rounds' detectors formed before FINAL.
+TEST(IngestCore, StreamsShotsOfADeclaredLength) {
+  std::mt19937 rng(29);
+  for (const auto &spec :
+       {arbitrary_memory_spec(5, true), rep5_spec(),
+        multi_terminal_memory_spec(5, 3), distinct_suffix_spec(),
+        wide_readout_spec(), narrow_readout_spec(),
+        one_measurement_readout_spec(), repeating_only_spec(),
+        widening_spec(true)}) {
+    const auto context = std::make_shared<const experiment_template>(spec);
+    for (const auto &requests : ingest_layouts()) {
+      for (auto R = context->min_rounds(); R <= 24; ++R) {
+        SCOPED_TRACE("R=" + std::to_string(R) + ", " +
+                     std::to_string(requests.size()) + " layers");
+        ingest_core core(context, layers_of(requests), R);
+        for (int i = 0; i < 2; ++i) {
+          const shot s(spec, R, rng);
+          std::size_t early = 0;
+          expect_streams(core, s, requests, rng, early);
+          if (HasFatalFailure())
+            return;
+          core.reset();
+        }
+      } // end - for(R)
+    } // end - for(requests)
+  } // end - for(spec)
+} // end - TEST(IngestCore, StreamsShotsOfADeclaredLength)
+
+// A shot of another length than the declared one is refused, whether it
+// ends early or runs on, and so is a length the template has no shot of.
+TEST(IngestCore, ADeclaredLengthRefusesShotsOfAnother) {
+  const auto spec = arbitrary_memory_spec(5, true);
+  const auto context = std::make_shared<const experiment_template>(spec);
+  const std::vector<window_request> requests{sliding(2, 5)};
+  const std::vector<std::uint8_t> record(8, 0);
+  ingest_core core(context, layers_of(requests), 9);
+  // 8 rounds of 4 measurements, then the readout round's 4.
+  ASSERT_EQ(core.enqueue(record.data(), 8, false), ingest_status::accepted);
+  expect_throw<std::invalid_argument>(
+      [&] { core.enqueue(record.data(), 4, true); },
+      "ingest: the FINAL record ends the shot at 3 rounds, but the "
+      "template's shots have exactly 9 (declared by the model's num_rounds; "
+      "leave it unset for shots of any length)");
+  core.reset();
+  for (int i = 0; i < 4; ++i)
+    ASSERT_EQ(core.enqueue(record.data(), 8, false), ingest_status::accepted);
+  ASSERT_EQ(core.enqueue(record.data(), 4, false), ingest_status::accepted);
+  expect_throw<std::invalid_argument>(
+      [&] { core.enqueue(record.data(), 1, false); },
+      "ingest: a record runs past the shot's last round, 9 rounds long "
+      "(declared by the model's num_rounds; leave it unset for shots of any "
+      "length)");
+  core.reset();
+  for (int i = 0; i < 4; ++i)
+    ASSERT_EQ(core.enqueue(record.data(), 8, false), ingest_status::accepted);
+  expect_throw<std::invalid_argument>(
+      [&] { core.enqueue(record.data(), 8, true); },
+      "ingest: the FINAL record runs past the shot's last round, 9 rounds "
+      "long");
+  expect_throw<std::invalid_argument>(
+      [&] { ingest_core(context, layers_of(requests), 1); },
+      "the declared shot length is 1 round, but the template's shots have "
+      "at least " +
+          std::to_string(context->min_rounds()));
+  expect_throw<std::invalid_argument>(
+      [&] {
+        ingest_core(
+            std::make_shared<const experiment_template>(fixed_length_spec()),
+            layers_of(requests), 4);
+      },
+      "the declared shot length is 4 rounds, but the template's shots have "
+      "exactly 3");
+} // end - TEST(IngestCore, ADeclaredLengthRefusesShotsOfAnother)
 
 // The readout round may arrive before FINAL, in part or whole: a record
 // longer than the rounds before it, then a FINAL record with the rest, or
@@ -5867,7 +6191,7 @@ void expect_window_rows(const shot &s, const window_request &request,
   EXPECT_EQ(rows.first_row,
             s.context->row_offset(static_cast<std::size_t>(placed.rounds.begin),
                                   s.R));
-  EXPECT_TRUE(rows.variant == window_variant(*s.context, request, k, s.R));
+  expect_variant(s, request, k, rows.variant);
   EXPECT_EQ(rows.detectors, want);
 }
 
@@ -7169,40 +7493,47 @@ logical_measurements(const decoding_task_graph &graph) {
 }
 
 // The graph @p graph, of layout @p g over wide_readout_spec(), streams
-// single faults in records of @p record measurements (the graph's round
-// for 0) as the reference decodes them, at every shot length up to
-// @p longest: its corrections match the reference's frame, and its logical
-// measurements, if any, that frame applied to the raw logical value.
-void expect_graph_streams(decoding_task_graph &graph, const window_graph &g,
-                          std::size_t record, std::size_t longest = 60) {
+// single faults of @p R round shots in records of @p record measurements
+// (the graph's round for 0) as the reference decodes them: its corrections
+// match the reference's frame, and its logical measurements, if any, that
+// frame applied to the raw logical value. @p flipped counts the shots whose
+// expected value is not zero.
+void expect_length_streams(decoding_task_graph &graph, const window_graph &g,
+                           std::size_t R, std::size_t record,
+                           std::size_t &flipped) {
   const auto spec = wide_readout_spec();
   const experiment_template tmpl(spec);
-  std::size_t flipped = 0; // shots whose expected value is not zero
+  parallel_window_reference reference(spec, g, R, "single_error_lut");
+  const auto &s = reference.model();
+  SCOPED_TRACE("R=" + std::to_string(R));
   ASSERT_TRUE(graph.supports_streaming())
       << graph.streaming_incompatibility_reason();
   if (record == 0)
     record = graph.get_num_msyn_per_round();
-  for (auto R = tmpl.min_rounds(); R <= longest; ++R) {
-    SCOPED_TRACE("R=" + std::to_string(R));
-    parallel_window_reference reference(spec, g, R, "single_error_lut");
-    const auto &s = reference.model();
-    for (std::size_t c = R % 7; c < s.h.size(); c += 7) {
-      const auto detectors = detectors_of(s, c);
-      const auto measurements = memory_measurements(tmpl, R, detectors);
-      const auto want = reference.decode(detectors).frame;
-      auto logical = raw_logical(tmpl, R, measurements);
-      for (std::size_t j = 0; j < want.size(); ++j)
-        logical.at(j) ^= want[j];
-      flipped += std::count(want.begin(), want.end(), 1) != 0;
-      EXPECT_EQ(stream_shot(graph, measurements, record), want)
-          << "column " << c;
-      if (graph.get_num_logical_measurements() != 0)
-        EXPECT_EQ(logical_measurements(graph), logical) << "column " << c;
-    }
-  } // end - for(R)
+  for (std::size_t c = R % 7; c < s.h.size(); c += 7) {
+    const auto detectors = detectors_of(s, c);
+    const auto measurements = memory_measurements(tmpl, R, detectors);
+    const auto want = reference.decode(detectors).frame;
+    auto logical = raw_logical(tmpl, R, measurements);
+    for (std::size_t j = 0; j < want.size(); ++j)
+      logical.at(j) ^= want[j];
+    flipped += std::count(want.begin(), want.end(), 1) != 0;
+    EXPECT_EQ(stream_shot(graph, measurements, record), want) << "column " << c;
+    if (graph.get_num_logical_measurements() != 0)
+      EXPECT_EQ(logical_measurements(graph), logical) << "column " << c;
+  }
+} // end - expect_length_streams()
+
+// expect_length_streams() at every shot length up to @p longest.
+void expect_graph_streams(decoding_task_graph &graph, const window_graph &g,
+                          std::size_t record, std::size_t longest = 60) {
+  const experiment_template tmpl(wide_readout_spec());
+  std::size_t flipped = 0;
+  for (auto R = tmpl.min_rounds(); R <= longest; ++R)
+    expect_length_streams(graph, g, R, record, flipped);
   // A graph that published nothing would match only zero values.
   EXPECT_GT(flipped, 0u);
-} // end - expect_graph_streams()
+}
 
 // The pattern over wide_readout_spec() (so with a logical output), built
 // with @p options and @p max_in_flight copies of each layer, streams as the
@@ -8195,6 +8526,66 @@ TEST(WindowedGraph, RejectsAMisplacedPredecodeWindow) {
   }
 } // end - TEST(WindowedGraph, RejectsAMisplacedPredecodeWindow)
 
+// A model that states its num_rounds declares the length of every shot: a
+// graph built on it streams shots of that length as the reference decodes
+// them, the pattern and a sliding window written by hand, synchronously and
+// with four copies of a layer decoding at once, and refuses a shot of
+// another length.
+TEST(WindowedGraph, StreamsShotsOfAFixedLengthAsTheReference) {
+  task_graph_options async;
+  async.async_streaming = true;
+  const cudaqx::heterogeneous_map params{{"commit_rounds", std::size_t{2}},
+                                         {"buffer_rounds", std::size_t{1}},
+                                         {"gap_rounds", std::size_t{3}}};
+  const auto sliding_nodes = [](const dem_chunks_spec &spec,
+                                std::size_t copies) {
+    std::vector<task_graph_node_config> nodes(2);
+    nodes[0].id = "ingest";
+    nodes[0].kind = "ingest";
+    nodes[0].dem = spec;
+    nodes[0].windows = {{"W", sliding(2, 5), ""}};
+    nodes[1].id = "W";
+    nodes[1].kind = "decode_window";
+    nodes[1].decoder_type = "single_error_lut";
+    nodes[1].node_params.insert("num_receives", std::size_t{1});
+    nodes[1].max_in_flight = copies;
+    return nodes;
+  };
+  const std::vector<task_graph_edge> sliding_edges{
+      {"measurements", "output", "ingest", "input"},
+      {"ingest", "W", "W", "input"},
+      {"W", "forward", "W", "receive_0", -1},
+      {"W", "output", "output", "input"}};
+  std::size_t flipped = 0;
+  for (const std::size_t R : {4, 5, 9, 20, 21, 33}) {
+    auto spec = wide_readout_spec();
+    spec.num_rounds = R;
+    for (const auto &[options, copies] :
+         {std::pair{task_graph_options{}, std::size_t{1}},
+          std::pair{async, std::size_t{4}}}) {
+      SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+      std::vector<task_graph_node_config> nodes;
+      nodes.push_back(pattern_node(spec, params, copies));
+      expect_length_streams(*decoding_task_graph::from_topology(
+                                std::move(nodes), pattern_edges(), options),
+                            lowered_graph(spec, params), R, 0, flipped);
+      expect_length_streams(*decoding_task_graph::from_topology(
+                                sliding_nodes(spec, 1), sliding_edges, options),
+                            sliding_graph(2, 5), R, 0, flipped);
+    }
+  } // end - for(R)
+  EXPECT_GT(flipped, 0u);
+
+  auto spec = wide_readout_spec();
+  spec.num_rounds = 9;
+  auto graph =
+      decoding_task_graph::from_topology(sliding_nodes(spec, 1), sliding_edges);
+  const experiment_template tmpl(spec);
+  const auto shot = memory_measurements(
+      tmpl, 12, std::vector<std::uint8_t>(tmpl.row_offset(12, 12), 0));
+  EXPECT_ANY_THROW(stream_shot(*graph, shot, graph->get_num_msyn_per_round()));
+} // end - TEST(WindowedGraph, StreamsShotsOfAFixedLengthAsTheReference)
+
 // The pattern's corrections, which get_obs_corrections() returns, never
 // include the logical value; get_logical_measurements() returns the
 // corrected logical value, null until FINAL and again once the shot is
@@ -9094,13 +9485,14 @@ TEST(WindowedGraph, BuildsAGuardLayoutOnlyWithUncheckedSeams) {
 
 // The schedule lists the rows no window finalizes: every row of the first
 // round of each commit zone but W[0]'s, where W[k-1]'s trailing buffer and
-// W[k]'s lead buffer meet.
+// W[k]'s lead buffer meet. A shot's last round is no seam: the window whose
+// trailing buffer would hold it commits it.
 TEST(WindowedGraph, DescribesTheRowsItLeavesUnfinalized) {
   const experiment_template tmpl(wide_readout_spec());
   for (auto R = tmpl.min_rounds(); R <= 20; ++R) {
     SCOPED_TRACE("R=" + std::to_string(R));
     std::vector<std::size_t> expected;
-    for (std::size_t q = 2; q < R; q += 2)
+    for (std::size_t q = 2; q + 1 < R; q += 2)
       for (auto row = tmpl.row_offset(q, R); row < tmpl.row_offset(q + 1, R);
            ++row)
         expected.push_back(row);
@@ -9114,7 +9506,7 @@ TEST(WindowedGraph, DescribesTheRowsItLeavesUnfinalized) {
 
 // Building a graph with an unchecked layer warns, naming its ingest node and
 // layer, how many rows of its longest probe shot no window finalizes: the
-// rows of rounds 2, 4, ..., 12 of 13 rounds, 4 rows a round. A graph with
+// rows of rounds 2, 4, ..., 10 of 13 rounds, 4 rows a round. A graph with
 // only exact layers does not warn.
 TEST(WindowedGraph, WarnsOfTheRowsItLeavesUnchecked) {
   std::vector<task_graph_node_config> exact;
@@ -9125,7 +9517,7 @@ TEST(WindowedGraph, WarnsOfTheRowsItLeavesUnchecked) {
   EXPECT_EQ(
       unchecked_seam_warnings(guard_nodes(guard(2, 1, 1)), guard_edges()),
       std::vector<std::string>{
-          "task graph: ingest node 'ingest', unchecked_seams layers 'W': 24 "
+          "task graph: ingest node 'ingest', unchecked_seams layers 'W': 20 "
           "of the 52 detector rows of the 13-round probe shot have no "
           "finalizer, so verify_residual does not cover the committed "
           "correction there"});
@@ -9138,7 +9530,7 @@ TEST(WindowedGraph, WarnsOfTheRowsItLeavesUnchecked) {
 // decoding at once, in records of a round or of 5 measurements. Its open
 // input takes boundary columns, or truncates the previous round's crossing
 // faults, with no prior. Every shot's last window is cut short; an odd
-// length cuts its commit zone too.
+// length's commits the round its trailing buffer would hold.
 TEST(WindowedGraph, StreamsAGuardWindowAsTheReference) {
   task_graph_options async;
   async.async_streaming = true;
@@ -9147,8 +9539,8 @@ TEST(WindowedGraph, StreamsAGuardWindowAsTheReference) {
           std::make_shared<const experiment_template>(wide_readout_spec()),
           guard_graph(2, 1, 1).layers, {}, 21)
           .windows.back();
-  EXPECT_EQ(last.rounds, (round_range{19, 21}));
-  EXPECT_EQ(last.commit, (round_range{20, 21}));
+  EXPECT_EQ(last.rounds, (round_range{17, 21}));
+  EXPECT_EQ(last.commit, (round_range{18, 21}));
   for (const bool truncate : {false, true}) {
     SCOPED_TRACE(truncate ? "truncate" : "columns");
     auto g = guard_graph(2, 1, 1);

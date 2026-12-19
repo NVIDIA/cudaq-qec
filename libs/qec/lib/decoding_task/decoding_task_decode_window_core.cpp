@@ -352,6 +352,9 @@ decode_window_core::decode(std::size_t slot, std::size_t v, std::int64_t k,
   out.checked = verify_ != verify_residual_mode::none;
   out.commit = {std::max(rounds.begin, anchor + request_.commit->begin),
                 std::min(rounds.end, anchor + request_.commit->end)};
+  if (variant.key.terminal)
+    out.commit.end =
+        commit_rounds(request_, anchor, anchor + *variant.key.terminal).end;
   out.detectors = d;
   out.solution = &ws.solution;
   for (std::size_t s = 0; s < out.sends.size(); ++s)

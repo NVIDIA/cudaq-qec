@@ -65,6 +65,13 @@ const round_range *trailing_buffer(const window_request &request) {
   return nullptr;
 }
 
+// Whether the request's windows tile the shot with a buffer after each:
+// the next window's commit zone starts where this one's ends.
+bool tiles_with_trailing_buffer(const window_request &request) {
+  return trailing_buffer(request) &&
+         request.period == request.commit->end - request.commit->begin;
+}
+
 // Every zone of the request, sorted by first round.
 std::vector<round_range> sorted_zones(const window_request &request) {
   std::vector<round_range> zones = request.buffers;
@@ -575,8 +582,21 @@ round_range model_reach(const experiment_template &t,
   return {span.begin - 1, std::max(span.end + m, imports_end)};
 }
 
+// A window of a tiling layer whose trailing buffer reaches the shot's end
+// commits through the end: the windows after it would decode those rounds
+// again.
+round_range commit_rounds(const window_request &request, std::int64_t anchor,
+                          std::int64_t end) {
+  auto commit = clip_rounds(*request.commit, anchor, end);
+  if (!commit.empty() && tiles_with_trailing_buffer(request) &&
+      anchor + trailing_buffer(request)->end >= end)
+    commit.end = end;
+  return commit;
+}
+
 // The first k whose clipped commit zone ends after round 0, to the first
-// whose commit zone starts at or past R.
+// whose commit zone starts at or past R, or for a tiling layer the one
+// after the first window that commits through the shot's end.
 index_range window_instances(const window_request &request,
                              std::size_t num_rounds) {
   check_anchor(request);
@@ -587,6 +607,12 @@ index_range window_instances(const window_request &request,
   out.begin = floor_div(-request.offset - commit.end, period) + 1;
   out.end = floor_div(R - request.offset - commit.begin + period - 1, period);
   out.end = std::max(out.end, out.begin);
+  if (R > 0 && tiles_with_trailing_buffer(request)) {
+    const auto last = floor_div(R - request.offset -
+                                    trailing_buffer(request)->end + period - 1,
+                                period);
+    out.end = std::min(out.end, std::max(last, out.begin) + 1);
+  }
   return out;
 }
 
@@ -611,15 +637,19 @@ decoding_window place_window(std::shared_ptr<const experiment_template> context,
   w.context = context;
   w.k = k;
   w.shot_rounds = num_rounds;
-  w.commit = clip(*request.commit);
-  if (w.commit.empty())
+  w.commit = commit_rounds(request, anchor, R);
+  const bool to_end = w.commit.end > anchor + request.commit->end;
+  // A window after one that commits through the end has commit rounds in
+  // the shot, but is not one of the layer's.
+  if (const auto instances = window_instances(request, num_rounds);
+      k < instances.begin || k >= instances.end)
     throw std::invalid_argument("place_window: window " + std::to_string(k) +
                                 " has no commit round in a " +
                                 std::to_string(R) + "-round shot");
   w.rounds = w.commit;
   for (const auto &buffer : request.buffers) {
     const auto clipped = clip(buffer);
-    if (clipped.empty())
+    if (clipped.empty() || (to_end && clipped.begin >= w.commit.begin))
       continue;
     w.buffers.push_back(clipped);
     w.rounds.begin = std::min(w.rounds.begin, clipped.begin);
@@ -664,7 +694,9 @@ decoding_window place_window(std::shared_ptr<const experiment_template> context,
               });
     for (const auto &relative : rounds) {
       const auto clipped = clip(relative);
-      if (clipped.empty())
+      // No window follows one that commits through the end.
+      if (clipped.empty() ||
+          (to_end && clipped.begin >= anchor + request.commit->end))
         continue;
       send.rounds.push_back(clipped);
       for (auto i = row(clipped.begin); i < row(clipped.end); ++i)
@@ -872,6 +904,68 @@ variant_key window_variant(const variant_bounds &bounds,
     key.terminal = R - anchor;
   return key;
 }
+
+namespace {
+
+// Whether two instances of one window index are the same decode problem:
+// everything a decode reads of them but the shot's length.
+bool same_problem(const decoding_window &a, const decoding_window &b) {
+  const auto same_matrix = [](const sparse_binary_matrix &x,
+                              const sparse_binary_matrix &y) {
+    return x.layout() == y.layout() && x.num_rows() == y.num_rows() &&
+           x.num_cols() == y.num_cols() && x.ptr() == y.ptr() &&
+           x.indices() == y.indices();
+  };
+  const auto same_map = [&](const affine_map &x, const affine_map &y) {
+    return same_matrix(x.matrix, y.matrix) && x.offset == y.offset &&
+           x.input_sizes == y.input_sizes && x.output_sizes == y.output_sizes;
+  };
+  return a.rounds == b.rounds && a.commit == b.commit &&
+         a.buffers == b.buffers && a.input == b.input && a.output == b.output &&
+         a.sends == b.sends && same_matrix(a.model.h, b.model.h) &&
+         same_matrix(a.model.o, b.model.o) &&
+         a.model.priors == b.model.priors && a.num_own_rows == b.num_own_rows &&
+         a.num_fault_columns == b.num_fault_columns &&
+         a.num_virtual_outcome_columns == b.num_virtual_outcome_columns &&
+         a.num_crossing_columns == b.num_crossing_columns &&
+         a.num_logical_error_columns == b.num_logical_error_columns &&
+         a.commit_columns == b.commit_columns &&
+         a.parallel_conflicts == b.parallel_conflicts &&
+         a.fault_column_sources == b.fault_column_sources &&
+         same_map(a.m2d, b.m2d) &&
+         a.num_virtual_outcomes == b.num_virtual_outcomes &&
+         a.num_measurements == b.num_measurements;
+} // end - same_problem()
+
+} // namespace
+
+// The window compared reads no prefix round and lies far enough in that
+// every shot it is built for is one the template admits. A window the
+// shot's end clips or closes is never the bulk, so the walk stops there.
+std::int64_t end_clearance(std::shared_ptr<const experiment_template> context,
+                           const window_request &request) {
+  if (!context)
+    throw std::invalid_argument("end_clearance: no template");
+  const auto bounds = variant_bounds_of(*context, request);
+  const auto span = zone_span(request);
+  auto clearance = bounds.reach.end + bounds.end_rounds;
+  if (!context->repeats())
+    return clearance;
+  const auto k =
+      std::max(first_bulk_index(*context, request),
+               ceil_div(static_cast<std::int64_t>(context->min_rounds()) -
+                            request.offset - span.end - 1,
+                        request.period));
+  const auto anchor = request.offset + k * request.period;
+  const auto window = [&](std::int64_t terminal) {
+    return window_from_dem_chunks(context, request, k,
+                                  static_cast<std::size_t>(anchor + terminal));
+  };
+  const auto bulk = window(clearance);
+  while (clearance - 1 > span.end && same_problem(window(clearance - 1), bulk))
+    --clearance;
+  return clearance;
+} // end - end_clearance()
 
 // Every prefix key has k below k_bulk and every terminal key R - anchor
 // below the reach's end plus end_rounds(), so the shots up to one period

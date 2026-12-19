@@ -1531,9 +1531,10 @@ TEST(SessionRegistryLoad, TaskGraphInnerDecoderGetsTheConfiguredId) {
 // Measurements a round of arbitrary_memory_spec(5, true) carries.
 constexpr std::size_t windowed_round_bits = 4;
 
-// The parallel_window pattern over arbitrary_memory_spec(5, true), decoding
-// with a lookup table into its corrections; with @p readout, the readout
-// round's first measurement is read, giving a logical output.
+// The parallel_window pattern over arbitrary_memory_spec(5, true) with no
+// num_rounds, so shots of any length, decoding with a lookup table into its
+// corrections; with @p readout, the readout round's first measurement is
+// read, giving a logical output.
 std::unique_ptr<cudaq::qec::decoding_task_graph>
 windowed_graph(bool async, bool readout = false) {
   using namespace cudaq::qec;
@@ -1543,6 +1544,7 @@ windowed_graph(bool async, bool readout = false) {
   node.id = "P";
   node.kind = "parallel_window";
   node.dem = arbitrary_memory_spec(5, true);
+  node.dem->num_rounds.reset();
   node.decoder_type = "single_error_lut";
   node.node_params = {{"commit_rounds", std::size_t{2}},
                       {"buffer_rounds", std::size_t{1}},

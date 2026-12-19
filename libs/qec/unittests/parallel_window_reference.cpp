@@ -47,9 +47,31 @@ round_range clip(const window_request &request, std::int64_t k, std::int64_t R,
           std::min<std::int64_t>(R, anchor + z.end)};
 }
 
-// A window exists while its clipped commit zone holds a round.
+// The end of the buffer that follows the commit zone of a layer whose commit
+// zones tile the shot, relative to the anchor; -1 for any other layer.
+std::int64_t tiling_buffer_end(const window_request &request) {
+  if (request.period != request.commit->end - request.commit->begin)
+    return -1;
+  for (const auto &buffer : request.buffers)
+    if (buffer.begin == request.commit->end)
+      return buffer.end;
+  return -1;
+}
+
+// Whether window k of a tiling layer reads through the shot's end, and so
+// commits through it.
+bool reaches_end(const window_request &request, std::int64_t k,
+                 std::int64_t R) {
+  const auto buffer_end = tiling_buffer_end(request);
+  return buffer_end >= 0 && !clip(request, k, R, *request.commit).empty() &&
+         request.offset + k * request.period + buffer_end >= R;
+}
+
+// A window exists while its clipped commit zone holds a round, unless the
+// window before it commits through the shot's end.
 bool exists(const window_request &request, std::int64_t k, std::int64_t R) {
-  return !clip(request, k, R, *request.commit).empty();
+  return !clip(request, k, R, *request.commit).empty() &&
+         !reaches_end(request, k - 1, R);
 }
 
 // The index of shot row r among the window's rows, or -1.
@@ -76,12 +98,18 @@ reference_window slice(const shot &s, const window_graph &graph,
   std::int64_t relative_end = q.commit->end;
   w.node = layer.node;
   w.k = k;
+  const bool to_end = reaches_end(q, k, R);
+  const auto commit_end = clip(q, k, R, *q.commit).end;
   w.commit = clip(q, k, R, *q.commit);
+  if (to_end)
+    w.commit.end = R;
   w.rounds = w.commit;
   for (const auto &buffer : q.buffers) {
     const auto clipped = clip(q, k, R, buffer);
     relative_end = std::max(relative_end, buffer.end);
-    if (clipped.empty())
+    // Committed through the end, the rounds after the commit zone are no
+    // buffer.
+    if (clipped.empty() || (to_end && clipped.begin >= commit_end))
       continue;
     w.buffers.push_back(clipped);
     w.rounds = {std::min(w.rounds.begin, clipped.begin),
@@ -114,7 +142,8 @@ reference_window slice(const shot &s, const window_graph &graph,
               [](round_range a, round_range b) { return a.begin < b.begin; });
     for (const auto &relative : rounds) {
       const auto clipped = clip(q, k, R, relative);
-      if (clipped.empty())
+      // No window follows one that commits through the end.
+      if (clipped.empty() || (to_end && clipped.begin >= commit_end))
         continue;
       out.rounds.push_back(clipped);
       add_rows(s, clipped, out.rows);

@@ -176,6 +176,13 @@ inline round_range clip_rounds(round_range zone, std::int64_t anchor,
           std::min(end, anchor + zone.end)};
 }
 
+/// The rounds the window of @p request anchored at @p anchor commits in a
+/// shot of @p end rounds: its commit zone, clipped, and through the shot's
+/// end when its trailing buffer reaches it and the layer's commit zones
+/// tile the shot.
+round_range commit_rounds(const window_request &request, std::int64_t anchor,
+                          std::int64_t end);
+
 /// The rounds the model of a window of @p request reads, relative to its
 /// anchor: from the round before its first, whose measurements give v_in,
 /// to the end of the chunks it stitches. A window whose reach meets the
@@ -254,6 +261,14 @@ variant_bounds variant_bounds_of(const experiment_template &context,
 variant_key window_variant(const variant_bounds &bounds,
                            const window_request &request, std::int64_t k,
                            std::size_t num_rounds);
+
+/// The least R - anchor from which a window of @p request that reads no
+/// prefix round is its bulk problem in every shot: where window_variant()
+/// stops keying it terminal, or less when the end rounds its reach meets
+/// leave it unchanged. Builds each window it compares.
+/// @throws std::invalid_argument as window_from_dem_chunks().
+std::int64_t end_clearance(std::shared_ptr<const experiment_template> context,
+                           const window_request &request);
 
 /// One window of a layer, as ingest hands it over by value: which window it
 /// is, its rounds and model, where its first row lies in the shot, and its
