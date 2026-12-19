@@ -7,6 +7,7 @@
 #include "decode_target.h"
 #include "stim_dem_forms.h"
 #include "../decoding_task/decoding_task_data_artifacts.h"
+#include "../decoding_task/decoding_task_experiment_template.h"
 #include "../decoding_task/decoding_task_graph_utils.h"
 #include "../decoding_task/decoding_task_node_kind_registry.h"
 #include "cudaq/qec/decoder.h"
@@ -450,20 +451,38 @@ namespace {
 // The template a task-graph node's DEM is built from: none for a node with
 // matrices of its own, else its own dem_chunks, else its decoder's while the
 // decoder has no flat matrices. expand_dem_chunks() leaves H_sparse beside
-// dem_chunks, and the flat matrices then outrank it. Shared by
+// dem_chunks, and the flat matrices then outrank it, so such a node has no
+// template. A decoder described by flat matrices alone gives a node with
+// layers the one phase holding the whole shot, the model from_topology()
+// gives such a node; its priors are one for each of block_size's faults, as
+// resolve_decoder_init() requires of a plain flat decoder. Shared by
 // translate_task_graph_node() and fill_data_artifact_store(), so a node's
 // windows are built on the template it runs on.
-const cudaq::qec::dem_chunks_spec *
+std::optional<cudaq::qec::dem_chunks_spec>
 node_template(const config::decoder_config &cfg,
-              const config::decoder_config::task_graph_spec::node_spec &ns) {
+              const config::decoder_config::task_graph_spec::node_spec &ns,
+              const std::string &where) {
+  std::vector<double> rates;
   if (!ns.D_sparse.empty())
-    return nullptr;
+    return std::nullopt;
   if (ns.dem_chunks)
-    return &*ns.dem_chunks;
-  if (cfg.dem_chunks && cfg.H_sparse.empty())
-    return &*cfg.dem_chunks;
-  return nullptr;
-}
+    return ns.dem_chunks;
+  if (cfg.dem_chunks)
+    return cfg.H_sparse.empty() ? cfg.dem_chunks : std::nullopt;
+  if (cfg.H_sparse.empty() || ns.windows.empty())
+    return std::nullopt;
+  // The template counts its faults by the priors, so fewer would pass as a
+  // smaller model. None at all is the template's own refusal.
+  rates = cfg.effective_error_rate_vec();
+  if (!rates.empty() && rates.size() != cfg.block_size)
+    throw std::runtime_error(fmt::format(
+        "{}: error_rate_vec size is not equal to block_size: {} != {}", where,
+        rates.size(), cfg.block_size));
+  return cudaq::qec::whole_shot_spec_from_flat(
+      parse_flat_sparse_rows(cfg.D_sparse, "D_sparse"),
+      parse_flat_sparse_rows(cfg.O_sparse, "O_sparse"),
+      parse_flat_sparse_rows(cfg.H_sparse, "H_sparse"), rates, where);
+} // end - node_template()
 
 } // namespace
 
@@ -525,8 +544,8 @@ cudaq::qec::task_graph_node_config translate_task_graph_node(
       node.o_sparse = parse_flat_sparse_rows(ns.O_sparse, "O_sparse");
       if (!ns.H_sparse.empty())
         node.h_sparse = parse_flat_sparse_rows(ns.H_sparse, "H_sparse");
-    } else if (const auto *tmpl = node_template(cfg, ns))
-      node.dem = *tmpl;
+    } else if (auto tmpl = node_template(cfg, ns, where))
+      node.dem = std::move(*tmpl);
     else if (flat) {
       if (cfg.D_sparse.empty() || cfg.O_sparse.empty())
         throw std::runtime_error(
@@ -1183,8 +1202,11 @@ fill_data_artifact_store(const config::multi_decoder_config &config,
     if (!decoder.task_graph)
       continue;
     for_each_node(decoder.task_graph->nodes, [&](const node_spec &node) {
-      const auto *spec = node_template(decoder, node);
-      const bool own = node.dem_chunks && spec == &*node.dem_chunks;
+      const auto spec = node_template(
+          decoder, node, decoder_name(decoder) + ", node '" + node.id + "'");
+      // node_template() gives a node its own dem_chunks ahead of its
+      // decoder's, unless it has matrices of its own.
+      const bool own = node.dem_chunks && node.D_sparse.empty();
       if ((node.windows.empty() && !declares_windows(node)) || !spec)
         return;
       at(own ? decoder_name(decoder) + ", node '" + node.id + "'"
@@ -1231,7 +1253,7 @@ fill_data_artifact_store(const config::multi_decoder_config &config,
       continue;
     for_each_node(decoder.task_graph->nodes, [&](const node_spec &node) {
       const auto where = decoder_name(decoder) + ", node '" + node.id + "'";
-      const auto *spec = node_template(decoder, node);
+      const auto spec = node_template(decoder, node, where);
       // Expanded chunks keep dem_chunks beside the flat matrices they make,
       // so name why it does not apply.
       const bool expanded = node.D_sparse.empty() && decoder.dem_chunks &&

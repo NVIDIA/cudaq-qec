@@ -145,6 +145,7 @@ void bindDecodingTaskGraph(nb::module_ &mod) {
       .def_rw("d_sparse", &task_graph_node_config::d_sparse)
       .def_rw("o_sparse", &task_graph_node_config::o_sparse)
       .def_rw("h_sparse", &task_graph_node_config::h_sparse)
+      .def_rw("error_rates", &task_graph_node_config::error_rates)
       .def_rw("decoder_type", &task_graph_node_config::decoder_type)
       .def_rw("params", &task_graph_node_config::params)
       .def_rw("stim_dem", &task_graph_node_config::stim_dem)

@@ -241,6 +241,12 @@ struct task_graph_node_config {
   /// pair. Flat matrices still describe one fixed-T window with no per-round
   /// column layout, so this does not make the flat form a substitute for
   /// `dem` in a windowed topology.
+  ///
+  /// An `ingest` node takes them as one phase holding the whole shot, which
+  /// one window spans. That needs `h_sparse` and `error_rates`, which the
+  /// window's decoder is built from, or `stim_dem` in place of `h_sparse`,
+  /// `o_sparse` and `error_rates`: the text carries all three, and
+  /// `d_sparse` stays the measurement map.
   std::vector<std::vector<uint32_t>> d_sparse, o_sparse, h_sparse;
 
   /// Inner decoder plugin name and its constructor parameters. Ignored by a
@@ -264,6 +270,11 @@ struct task_graph_node_config {
   /// The members and join of a node of kind `ensemble`, which from_topology()
   /// lowers in place; the fields above are ignored for it.
   std::optional<task_graph_ensemble_spec> ensemble;
+
+  /// The prior of each fault column of `h_sparse`, for a kind that builds
+  /// decoders from the flat matrices. Last, so the fields above keep their
+  /// places for a caller that fills them by position.
+  std::vector<double> error_rates;
 };
 
 /// Operational state of a streaming graph or one of its named outputs.

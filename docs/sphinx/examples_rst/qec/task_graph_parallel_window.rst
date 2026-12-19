@@ -345,6 +345,10 @@ windows this way.
 
 * The ``windows`` block of ``ingest`` defines each layer's windows: the
   rounds each commits and buffers, and what it receives and sends.
+* ``ingest`` reads its model from ``dem_chunks``. Where the decoder is
+  described by flat matrices instead (``H_sparse``, ``O_sparse``,
+  ``D_sparse`` and ``error_rate_vec``), ``ingest`` takes them as one phase
+  holding the whole shot, which a single window spans.
 * ``index_offset`` maps window indices: window ``k`` of the edge's
   destination reads window ``k + index_offset`` of its source. Here, B[k]
   receives A[k-1]'s ``forward`` corrections and A[k]'s ``backward`` ones.

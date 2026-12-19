@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -126,5 +127,33 @@ private:
   std::vector<std::size_t> suffix_rows_;
   std::size_t bulk_rows_ = 0;
 };
+
+/// The model flat matrices describe: one phase holding the whole shot, with
+/// no connections, so one window spans it. The shot may be many rounds of an
+/// experiment; dem_chunks counts the phase as one.
+/// @param d_sparse The measurements each detector reads, a row a detector.
+/// @param o_sparse The fault columns each observable reads; may be empty.
+/// @param h_sparse The fault columns that flip each detector.
+/// @param error_rates Each fault column's prior.
+/// @param what The caller's name for the model, which starts each message.
+/// @throws std::invalid_argument naming @p what if h_sparse or error_rates
+/// is empty, d_sparse and h_sparse differ in rows, no detector reads a
+/// measurement, or a row names a fault column past error_rates.
+dem_chunks_spec
+whole_shot_spec_from_flat(const std::vector<std::vector<uint32_t>> &d_sparse,
+                          const std::vector<std::vector<uint32_t>> &o_sparse,
+                          const std::vector<std::vector<uint32_t>> &h_sparse,
+                          const std::vector<double> &error_rates,
+                          const std::string &what);
+
+/// whole_shot_spec_from_flat() for a model given as Stim DEM text, which
+/// carries H, O and the priors; @p d_sparse is the measurement map it does
+/// not carry.
+/// @throws std::invalid_argument as whole_shot_spec_from_flat() does, or if
+/// the text does not parse.
+dem_chunks_spec whole_shot_spec_from_stim_dem(
+    const std::string &stim_dem,
+    const std::vector<std::vector<uint32_t>> &d_sparse,
+    const std::string &what);
 
 } // namespace cudaq::qec
