@@ -45,6 +45,10 @@ namespace {
 std::vector<std::pair<std::uint64_t, cudaq::qec::round_type>>
     g_syndrome_mapping;
 
+// id -> measurements its decoder holds toward the next decode, as a decoding
+// server session counts them.  Sized with g_decoders.
+std::vector<std::size_t> g_accepted_syndromes;
+
 /// The shape of the row `id` names.  Derived, never sent: ids are what the
 /// wire and the kernel API carry.
 cudaq::qec::round_type shape_for_mapping_id(std::uint64_t id) {
@@ -801,6 +805,7 @@ int configure_decoders(
   try {
     g_decoders.clear();
     g_decoders.resize(max_decoder_id + 1);
+    g_accepted_syndromes.assign(max_decoder_id + 1, 0);
     g_task_graphs.clear();
     g_task_graphs.resize(max_decoder_id + 1);
     for (std::size_t i = 0; i < decoder_configs.size(); ++i) {
@@ -895,6 +900,7 @@ void finalize_decoders() {
   CUDA_QEC_INFO("Finalizing the realtime decoding library.");
   g_syndrome_mapping.clear();
   g_decoders.clear();
+  g_accepted_syndromes.clear();
   g_task_graphs.clear();
 }
 
@@ -955,6 +961,15 @@ void enqueue_syndromes(std::size_t decoder_id, uint8_t *syndromes,
                        std::uint64_t syndrome_mapping_id) {
   const auto target = resolve_target(decoder_id);
   target.validate_syndromes(syndromes, syndrome_length);
+  // A decoder drops a chunk it has no room for and never decodes the shot, so
+  // refuse the chunk here, as the decoding server does.
+  const auto budget = target.chunk_limit();
+  if (budget && syndrome_length > *budget - g_accepted_syndromes[decoder_id])
+    throw std::invalid_argument(fmt::format(
+        "Syndrome volume exceeds decoder measurement capacity: decoder {} "
+        "holds {} of its {} measurements and cannot take {} more",
+        decoder_id, g_accepted_syndromes[decoder_id], *budget,
+        syndrome_length));
 
   const auto capture_syndromes = [&] {
     // --save_syndrome feature: record what is actually submitted for decode.
@@ -981,6 +996,9 @@ void enqueue_syndromes(std::size_t decoder_id, uint8_t *syndromes,
                               shape_for_mapping_id(syndrome_mapping_id));
   const auto t1 = std::chrono::high_resolution_clock::now();
   const std::chrono::duration<double> duration = t1 - t0;
+  if (budget)
+    g_accepted_syndromes[decoder_id] =
+        did_decode ? 0 : g_accepted_syndromes[decoder_id] + syndrome_length;
 
   // Consider demoting this to a lower log level.
   // Also consider logging the syndrome (at a lower log level).
@@ -1077,6 +1095,8 @@ void reset_decoder(std::size_t decoder_id) {
   const auto target = resolve_target(decoder_id);
   target.pin_device();
   target.reset();
+  if (target.chunk_limit())
+    g_accepted_syndromes[decoder_id] = 0;
 }
 
 namespace {

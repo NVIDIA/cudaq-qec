@@ -53,6 +53,18 @@ def enqueue_kernel(decoder_id: int, num_syndromes: int) -> int:
 
 
 @cudaq.kernel
+def enqueue_twice_kernel(first: int, second: int) -> int:
+    qec.reset_decoder(0)
+    q = cudaq.qvector(first)
+    syndromes = mz(q)
+    qec.enqueue_syndromes(0, syndromes, 0)
+    r = cudaq.qvector(second)
+    more_syndromes = mz(r)
+    qec.enqueue_syndromes(0, more_syndromes, 1)
+    return 0
+
+
+@cudaq.kernel
 def get_corrections_kernel(return_size: int):
     q = cudaq.qvector(1)
     mz(q)
@@ -76,6 +88,18 @@ def test_enqueue_syndromes_rejects_bad_args(configured_decoder):
     with pytest.raises(ValueError,
                        match="exceeds configured measurement count"):
         cudaq.run(enqueue_kernel, 0, max_syndromes + 1, shots_count=1)
+
+
+def test_enqueue_syndromes_rejects_a_shot_longer_than_the_decoder(
+        configured_decoder):
+    # Each call fits, but the second runs past the decoder's measurements.
+    max_syndromes = _max_syndromes_from_sparse(configured_decoder.D_sparse)
+    with pytest.raises(ValueError,
+                       match="exceeds decoder measurement capacity"):
+        cudaq.run(enqueue_twice_kernel, 1, max_syndromes, shots_count=1)
+    # reset_decoder() drops what the refused shot left, and a decode empties
+    # the decoder for the next set.
+    cudaq.run(enqueue_twice_kernel, max_syndromes, max_syndromes, shots_count=1)
 
 
 def test_configure_decoders_rejects_invalid_o_sparse():
