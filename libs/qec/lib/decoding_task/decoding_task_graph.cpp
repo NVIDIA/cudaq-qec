@@ -1119,24 +1119,25 @@ void decoding_task_graph::impl::compile_wires() {
     // through it. A node always overlaps itself in order.
     streaming_overlap.assign(M, std::vector<streaming_overlap_kind>(
                                     M, streaming_overlap_kind::disjoint));
-    for (std::size_t left = 0; left < M; ++left)
-      for (std::size_t right = left; right < M; ++right) {
-        auto kind = left == right ? streaming_overlap_kind::ordered
-                                  : streaming_overlap_kind::disjoint;
-        for (std::size_t descendant = 0;
-             descendant < M && kind != streaming_overlap_kind::ordered;
-             ++descendant) {
-          if (!streaming_reachability[left][descendant] ||
-              !streaming_reachability[right][descendant])
-            continue;
-          const auto &shared = streaming_nodes[descendant];
-          kind = shared.capability->supports_streaming_rendezvous()
-                     ? streaming_overlap_kind::rendezvous
-                     : streaming_overlap_kind::ordered;
-        }
-        streaming_overlap[left][right] = kind;
-        streaming_overlap[right][left] = kind;
-      } // end - for(right)
+    for (std::size_t left = M; left-- > 0;) {
+      streaming_overlap[left][left] =
+          streaming_nodes[left].capability->supports_streaming_rendezvous()
+              ? streaming_overlap_kind::rendezvous
+              : streaming_overlap_kind::ordered;
+      for (const auto dependent : value_dependents[left]) {
+        streaming_overlap[left][left] =
+            std::max(streaming_overlap[left][left],
+                     streaming_overlap[dependent][dependent]);
+        for (std::size_t right = left + 1; right < M; ++right)
+          streaming_overlap[left][right] =
+              std::max(streaming_overlap[left][right],
+                       streaming_overlap[dependent][right]);
+      }
+      for (std::size_t right = left + 1; right < M; ++right)
+        streaming_overlap[right][left] = streaming_overlap[left][right];
+    }
+    for (std::size_t node = 0; node < M; ++node)
+      streaming_overlap[node][node] = streaming_overlap_kind::ordered;
     if (M > 0)
       streaming_parallel_width = maximum_parallel_width(streaming_dependents);
     // A pooled node fires once per copy concurrently, so the pool needs that
