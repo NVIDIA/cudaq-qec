@@ -427,6 +427,10 @@ struct phase_spec_entry {
 /// absent. For a linear chain (no self-loop) phase_sequence() derives the
 /// length from the connections.
 ///
+/// One phase with no connections is a model of one round: the phase is the
+/// whole shot, and num_rounds is unset or 1. To repeat a phase, connect it to
+/// itself.
+///
 /// The connections may instead form a phase graph, with branches and cycles,
 /// whose rules validate() states. A shot's length does not place a graph's
 /// phases, so phase_sequence() and repeating_phase() refuse one; see

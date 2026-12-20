@@ -64,6 +64,9 @@ to:
 
    init -> bulk -> bulk -> bulk -> bulk -> final
 
+A model of a single round needs one phase and no ``connections``: the phase
+is the whole shot.
+
 The initial and final rounds each occur once; the repeating phase supplies
 the remaining rounds. CUDA-Q QEC 0.9.0 supports a linear phase sequence with
 at most one repeating phase. Phase connections describe the experiment's

@@ -755,6 +755,48 @@ const bool ensemble_registered = [] {
   return true;
 }();
 
+// Give each node that takes windows, and has flat matrices in place of a
+// template, the model they describe, before the windows are validated on
+// it: the shot split into its rounds when the node states them, else one
+// phase holding the whole shot (spec_from_flat()). The model is the node's
+// H, O and priors, or its Stim DEM text, which carries all three; either
+// way d_sparse is the measurement map, which neither carries. A
+// logical_readout node is left as it is: flat matrices carry no readout
+// map, and it says it has no template.
+void resolve_flat_templates(std::vector<task_graph_node_config> &nodes) {
+  for (auto &cfg : nodes) {
+    const auto *kind = find_task_graph_node_kind(cfg.kind);
+    const std::string what =
+        "from_topology: node '" + cfg.id + "' of kind '" + cfg.kind + "'";
+    if (!kind || !kind->takes_windows)
+      continue;
+    // A template gives its rounds itself.
+    if (cfg.dem && states_flat_rounds(cfg.node_params))
+      throw std::invalid_argument(
+          what + " states the rounds of flat matrices, but has a dem_chunks "
+                 "template, which gives its rounds itself");
+    if (cfg.dem || cfg.d_sparse.empty())
+      continue;
+    if (cfg.stim_dem.empty()) {
+      cfg.dem = spec_from_flat(cfg.d_sparse, cfg.o_sparse, cfg.h_sparse,
+                               cfg.error_rates, cfg.node_params, what);
+    } else {
+      if (!cfg.h_sparse.empty() || !cfg.o_sparse.empty() ||
+          !cfg.error_rates.empty())
+        throw std::invalid_argument(
+            what + " takes its whole model from stim_dem, so it cannot also "
+                   "set h_sparse, o_sparse or error_rates");
+      cfg.dem =
+          spec_from_stim_dem(cfg.stim_dem, cfg.d_sparse, cfg.node_params, what);
+      cfg.stim_dem.clear();
+    }
+    cfg.d_sparse.clear();
+    cfg.o_sparse.clear();
+    cfg.h_sparse.clear();
+    cfg.error_rates.clear();
+  } // end - for(cfg)
+} // end - resolve_flat_templates()
+
 /// The windows a windowed topology's nodes read: one template per ingest
 /// node and every variant of every layer, built once for the graph as
 /// validation checks them. Nodes keep shared handles to what they read, so
@@ -960,6 +1002,7 @@ window_schedule describe_schedule(std::vector<task_graph_node_config> nodes,
   window_schedule out;
   out.num_rounds = num_rounds;
   lower_patterns(nodes, edges);
+  resolve_flat_templates(nodes);
   // The layout reads parameters with their defaults filled, as built.
   for (auto &cfg : nodes)
     if (const auto *kind = find_task_graph_node_kind(cfg.kind))
@@ -1052,6 +1095,7 @@ decoding_task_graph::from_topology(std::vector<task_graph_node_config> nodes,
   if (nodes.empty())
     throw std::invalid_argument("from_topology: at least one node is required");
   const auto patterns = lower_patterns(nodes, edges);
+  resolve_flat_templates(nodes);
 
   // Inferred below, once the node exists: the sink edge has to name the node's
   // first output, and only a built node knows what that is called.  A kind

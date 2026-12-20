@@ -3,20 +3,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Memory-circuit-specific DEM function: dem_chunks_to_d_sparse.
+// Memory-circuit-specific DEM functions.
 //
-// Encodes the XOR-of-consecutive-rounds detector convention used by CSS
-// memory experiments. Not valid for circuits whose detectors are not pairs
-// of adjacent syndrome rounds.
+// dem_chunks_to_d_sparse encodes the XOR-of-consecutive-rounds detector
+// convention used by CSS memory experiments. Not valid for circuits whose
+// detectors are not pairs of adjacent syndrome rounds.
+//
+// details::split_rounds splits a memory-like model into one phase per round
+// and collapses its repeating rounds into a bulk phase.
 
 #include "cudaq/qec/dem_chunks_memory.h"
+#include "cudaq/qec/pcm_utils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 
 namespace cudaq::qec {
 
@@ -188,3 +196,232 @@ dem_chunks_measurement_count(const dem_chunks_spec &spec) {
 } // end - dem_chunks_measurement_count()
 
 } // namespace cudaq::qec
+
+namespace cudaq::qec::details {
+namespace {
+
+/// A fault within its round: the detectors it flips there and in the next
+/// round, by their index in each, and its observables.
+struct local_fault {
+  double probability = 0.0;
+  std::vector<std::int64_t> rows, next_rows;
+  std::uint64_t observables = 0;
+
+  auto key() const { return std::tie(rows, next_rows, observables); }
+};
+
+} // namespace
+
+// Rounds are compared with the middle one outward, so the bulk is the
+// longest run of equal rounds around it. Each round's columns are ordered
+// as pcm_is_sorted() expects, so equal rounds list their faults alike.
+dem_chunks_spec split_rounds(const round_split_model &model,
+                             const std::string &what) {
+  const auto index_max =
+      std::numeric_limits<sparse_binary_matrix::index_type>::max();
+  const auto fail = [&](const std::string &reason) {
+    throw std::invalid_argument(what + ": " + reason);
+  };
+  const auto round_count = model.round_widths.size();
+  const auto detectors = model.detector_measurements.size();
+  const auto faults = model.fault_detectors.size();
+  const auto observables = model.num_observables;
+  // offsets[r] is the first measurement of round r; the last is their count.
+  std::vector<std::size_t> offsets(round_count + 1, 0);
+  if (round_count < 2)
+    fail("a model needs at least two rounds to split");
+  if (std::find(model.round_widths.begin(), model.round_widths.end(), 0) !=
+      model.round_widths.end())
+    fail("every round needs at least one measurement");
+  std::partial_sum(model.round_widths.begin(), model.round_widths.end(),
+                   offsets.begin() + 1);
+  for (const auto &row : model.detector_measurements) {
+    if (!std::is_sorted(row.begin(), row.end()) ||
+        std::adjacent_find(row.begin(), row.end()) != row.end())
+      fail("m2d rows must have sorted unique indices");
+    for (const auto measurement : row)
+      if (measurement >= offsets.back())
+        fail("m2d measurement index is out of range");
+  }
+  for (const auto probability : model.error_rates)
+    if (!std::isfinite(probability) || probability < 0.0 || probability > 1.0)
+      fail("fault probabilities must be finite and in [0,1]");
+
+  const auto measurements_of = [&](std::size_t round) {
+    return model.round_widths[round];
+  };
+  // The round holding a measurement: the last whose first index is not
+  // past it.
+  const auto measurement_round = [&](std::size_t measurement) {
+    return static_cast<std::size_t>(
+        std::upper_bound(offsets.begin(), offsets.end(), measurement) -
+        offsets.begin() - 1);
+  };
+  std::vector<std::size_t> detector_round(detectors), local_detector(detectors);
+  // The trailing sentinel is the nonexistent next detector round of FINAL.
+  std::vector<std::size_t> widths(round_count + 1, 0);
+  std::vector<std::vector<std::int64_t>> local_d(round_count);
+  for (std::size_t detector = 0; detector < detectors; ++detector) {
+    const auto &row = model.detector_measurements[detector];
+    if (row.empty())
+      fail("a detector reads no measurements");
+    const auto round = measurement_round(row.back());
+    detector_round[detector] = round;
+    local_detector[detector] = widths[round]++;
+    for (const auto measurement : row) {
+      const auto at = measurement_round(measurement);
+      const auto offset = offsets[at];
+      if (at + 1 == round)
+        local_d[round].push_back(measurement - offset);
+      else if (at == round)
+        local_d[round].push_back(measurement - offset +
+                                 (round > 0 ? measurements_of(round - 1) : 0));
+      else
+        fail("a detector reads measurements more than one round before "
+             "its latest measurement");
+    }
+    local_d[round].push_back(-1);
+  }
+  if (!std::is_sorted(detector_round.begin(), detector_round.end()))
+    fail("detectors must be numbered round by round");
+
+  std::vector<std::vector<local_fault>> rounds(round_count);
+  for (std::size_t fault = 0; fault < faults; ++fault) {
+    if (model.fault_detectors[fault].empty())
+      fail("every fault must flip a detector");
+    const auto round = detector_round[model.fault_detectors[fault].front()];
+    local_fault local;
+    local.probability = model.error_rates[fault];
+    local.observables = model.fault_observables[fault];
+    for (const auto detector : model.fault_detectors[fault]) {
+      const auto at = detector_round[detector];
+      if (at != round && at != round + 1)
+        fail("a fault spans more than two consecutive detector rounds");
+      (at == round ? local.rows : local.next_rows)
+          .push_back(static_cast<std::int64_t>(local_detector[detector]));
+    }
+    rounds[round].push_back(std::move(local));
+  }
+  for (std::size_t round = 0; round < round_count; ++round) {
+    auto &local_faults = rounds[round];
+    if (local_faults.empty())
+      fail("phase " + std::to_string(round) +
+           " has no faults; zero-fault phases are not supported by "
+           "extended_dem on this framework revision");
+    std::sort(local_faults.begin(), local_faults.end(),
+              [](const local_fault &a, const local_fault &b) {
+                return a.key() < b.key();
+              });
+    std::vector<local_fault> merged;
+    for (auto &fault : local_faults) {
+      if (!merged.empty() && merged.back().key() == fault.key()) {
+        auto &probability = merged.back().probability;
+        probability = probability * (1 - fault.probability) +
+                      fault.probability * (1 - probability);
+      } else {
+        merged.push_back(std::move(fault));
+      }
+    }
+    const auto block = static_cast<std::uint32_t>(
+        std::max<std::size_t>({widths[round], widths[round + 1], 1}));
+    std::vector<std::vector<std::uint32_t>> local_rows;
+    local_rows.reserve(merged.size());
+    for (const auto &fault : merged) {
+      auto &rows =
+          local_rows.emplace_back(fault.rows.begin(), fault.rows.end());
+      for (const auto row : fault.next_rows) {
+        if (static_cast<std::uint64_t>(block) + row > index_max)
+          throw std::overflow_error(what +
+                                    ": local fault index exceeds uint32");
+        rows.push_back(block + static_cast<std::uint32_t>(row));
+      }
+    }
+    local_faults.clear();
+    for (const auto index : get_sorted_pcm_column_indices(local_rows, block))
+      local_faults.push_back(std::move(merged[index]));
+  }
+
+  const auto same_phase = [&](std::size_t a, std::size_t b) {
+    if (widths[a] != widths[b] || widths[a + 1] != widths[b + 1] ||
+        measurements_of(a) != measurements_of(b) || (a > 0) != (b > 0) ||
+        (a > 0 && measurements_of(a - 1) != measurements_of(b - 1)) ||
+        local_d[a] != local_d[b] || rounds[a].size() != rounds[b].size())
+      return false;
+    for (std::size_t i = 0; i < rounds[a].size(); ++i) {
+      const auto &x = rounds[a][i], &y = rounds[b][i];
+      if (x.key() != y.key() || !details::memory_dem_probabilities_equivalent(
+                                    x.probability, y.probability))
+        return false;
+    }
+    return true;
+  };
+  const auto middle = round_count / 2;
+  auto bulk_first = middle, bulk_last = middle;
+  while (bulk_first > 0 && same_phase(bulk_first - 1, middle))
+    --bulk_first;
+  while (bulk_last + 1 < round_count && same_phase(bulk_last + 1, middle))
+    ++bulk_last;
+  if (bulk_first == bulk_last)
+    fail("found no repeating round; characterize more extraction "
+         "rounds or use a circuit with a stationary bulk");
+
+  const auto chunk_of = [&](std::size_t round) {
+    const auto &local_faults = rounds[round];
+    const auto seam_rows = [&](std::size_t count, bool next) {
+      std::vector<std::vector<std::int64_t>> by_row(count);
+      for (std::size_t i = 0; i < local_faults.size(); ++i)
+        for (const auto row :
+             next ? local_faults[i].next_rows : local_faults[i].rows)
+          by_row[row].push_back(static_cast<std::int64_t>(i));
+      std::vector<std::int64_t> sparse;
+      for (const auto &row : by_row) {
+        sparse.insert(sparse.end(), row.begin(), row.end());
+        sparse.push_back(-1);
+      }
+      return sparse;
+    };
+    dem_chunk_spec chunk;
+    chunk.num_faults = local_faults.size();
+    chunk.error_rates.reserve(local_faults.size());
+    for (const auto &fault : local_faults)
+      chunk.error_rates.push_back(fault.probability);
+    chunk.seam_specs.push_back(
+        {seam_name::prev_round, {seam_rows(widths[round], false), {}}});
+    if (round + 1 < round_count)
+      chunk.seam_specs.push_back(
+          {seam_name::next_round, {seam_rows(widths[round + 1], true), {}}});
+    for (std::size_t observable = 0; observable < observables; ++observable) {
+      for (std::size_t i = 0; i < local_faults.size(); ++i)
+        if ((local_faults[i].observables >> observable) & 1)
+          chunk.O_sparse.push_back(static_cast<std::int64_t>(i));
+      chunk.O_sparse.push_back(-1);
+    }
+    chunk.D_sparse = local_d[round];
+    if (measurements_of(round) != measurements_of(middle))
+      chunk.num_measurements = measurements_of(round);
+    return chunk;
+  };
+
+  dem_chunks_spec result;
+  result.seam = {seam_name::next_round, seam_name::prev_round};
+  result.num_rounds = round_count;
+  result.measurements_per_round = measurements_of(middle);
+  std::vector<phase_id> chain;
+  const auto add_phase = [&](const std::string &name, std::size_t round) {
+    const auto id = phase_id::from_name(name);
+    result.phases.push_back({id, chunk_of(round)});
+    chain.push_back(id);
+  };
+  for (std::size_t round = 0; round < bulk_first; ++round)
+    add_phase("before" + std::to_string(round), round);
+  add_phase("bulk", middle);
+  for (auto round = bulk_last + 1; round < round_count; ++round)
+    add_phase("after" + std::to_string(round - bulk_last - 1), round);
+  for (std::size_t i = 0; i + 1 < chain.size(); ++i)
+    result.connections.push_back({chain[i], chain[i + 1]});
+  result.connections.push_back({chain[bulk_first], chain[bulk_first]});
+  result.validate();
+  return result;
+} // end - split_rounds()
+
+} // namespace cudaq::qec::details

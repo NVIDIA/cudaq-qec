@@ -5216,6 +5216,278 @@ TEST(ParallelWindowPattern, RejectsANegativeCountBuiltInCode) {
   }
 }
 
+// A model of one round, one phase with no connections key, parses,
+// validates and round-trips, and is written back without the key. With
+// connections and one round it is refused, as before; with more than one
+// phase it needs connections.
+TEST(DecoderDemChunksYAMLTest, AOneRoundModelNeedsNoConnections) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string yaml = R"(
+decoders:
+  - id: 0
+    type: single_error_lut
+    dem_chunks:
+      seam: {from: next_round, to: prev_round}
+      phases:
+        - name: shot
+          spec:
+            num_faults: 3
+            seam_specs:
+              - name: prev_round
+                spec: {H_sparse: [0, 1, -1, 1, 2, -1]}
+            D_sparse: [0, -1, 1, -1]
+            num_measurements: 2
+            O_sparse: [0, -1]
+            error_rates: [0.01, 0.02, 0.03]
+)";
+  auto parsed = cfg::multi_decoder_config::from_yaml_str(yaml);
+  ASSERT_TRUE(parsed.decoders.at(0).dem_chunks.has_value());
+  EXPECT_EQ(*parsed.decoders.at(0).dem_chunks, cudaq::qec::one_round_spec());
+  const auto emitted = parsed.to_yaml_str(200);
+  EXPECT_EQ(emitted.find("connections"), std::string::npos) << emitted;
+  EXPECT_EQ(cfg::multi_decoder_config::from_yaml_str(emitted), parsed);
+
+  // The stated round count of one round is 1.
+  auto one = yaml;
+  one.insert(one.find("      phases:"), "      num_rounds: 1\n");
+  EXPECT_NO_THROW(cfg::multi_decoder_config::from_yaml_str(one));
+  auto three = yaml;
+  three.insert(three.find("      phases:"), "      num_rounds: 3\n");
+  expect_parse_error(three, "phase 'shot' has no connection, so the model is "
+                            "one round and num_rounds must be 1 or unset");
+  auto two_phases = yaml;
+  two_phases += R"(        - name: other
+          spec: {num_faults: 1, H_sparse: [0, -1], error_rates: [0.01]}
+)";
+  expect_parse_error(two_phases, "connections must not be empty for a model "
+                                 "of more than one phase");
+} // end - TEST(DecoderDemChunksYAMLTest, AOneRoundModelNeedsNoConnections)
+
+// ---------------------------------------------------------------------------
+// Flat matrices into ingest
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A decoder described by flat matrices, the model of one_round_spec(), whose
+// graph is an ingest layer of one window spanning the shot and a
+// decode_window node.
+std::string flat_ingest_yaml() {
+  return R"(
+decoders:
+  - id: 0
+    block_size: 3
+    syndrome_size: 2
+    H_sparse: [0, 1, -1, 1, 2, -1]
+    O_sparse: [0, -1]
+    D_sparse: [0, -1, 1, -1]
+    error_rate_vec: [0.01, 0.02, 0.03]
+    task_graph:
+      nodes:
+        - id: ingest
+          type: ingest
+          windows:
+            W:
+              period: 1
+              zones: {commit: [0, 1]}
+              ports:
+                input: {disposition: closed}
+                output: {disposition: closed}
+        - id: W
+          type: decode_window
+          inner: {type: single_error_lut}
+      edges:
+        - {from: measurements, to: ingest}
+        - {from: ingest.W, to: W}
+        - {from: W, to: output}
+)";
+}
+
+} // namespace
+
+// An ingest node of a decoder described by flat matrices runs on them as a
+// phase holding the whole shot: the graph builds and decodes the model's
+// four shots, and the artifact store holds that template and its window, which
+// it refused.
+TEST(FlatMatricesIntoIngest, BuildAndFillTheStoreFromYaml) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  const auto parsed =
+      cfg::multi_decoder_config::from_yaml_str(flat_ingest_yaml());
+  auto graph = build_task_graph(parsed.decoders.at(0));
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  std::vector<std::uint8_t> flips;
+  for (const std::vector<std::uint8_t> shot :
+       {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+    graph->enqueue_syndrome(shot.data(), shot.size(),
+                            cudaq::qec::round_type::FINAL);
+    flips.push_back(graph->get_obs_corrections()[0]);
+    graph->clear_corrections();
+  }
+  EXPECT_EQ(flips, (std::vector<std::uint8_t>{1, 0, 0, 0}));
+
+  const auto store = fill_data_artifact_store(parsed, ".");
+  EXPECT_NE(store.find_template(cudaq::qec::one_round_spec()), nullptr);
+  EXPECT_EQ(records_of(store, "window").size(), 1u);
+} // end - TEST(FlatMatricesIntoIngest, BuildAndFillTheStoreFromYaml)
+
+// Without priors the windows' decoders cannot be built, and the node says
+// so.
+TEST(FlatMatricesIntoIngest, NeedPriors) {
+  namespace cfg = cudaq::qec::decoding::config;
+  auto yaml = flat_ingest_yaml();
+  const std::string rates = "    error_rate_vec: [0.01, 0.02, 0.03]\n";
+  yaml.replace(yaml.find(rates), rates.size(), "");
+  expect_build_error(cfg::multi_decoder_config::from_yaml_str(yaml),
+                     "takes flat matrices as one phase holding the whole shot, "
+                     "which needs h_sparse and error_rates");
+}
+
+// There is a prior for each of block_size's faults, as a plain flat decoder
+// has: with three for a block_size of four, whose matrices name only the
+// first three faults, neither the graph nor the artifact store is built.
+TEST(FlatMatricesIntoIngest, PriorsMatchBlockSize) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  auto yaml = flat_ingest_yaml();
+  const std::string size = "    block_size: 3\n";
+  const std::string text =
+      "error_rate_vec size is not equal to block_size: 3 != 4";
+  yaml.replace(yaml.find(size), size.size(), "    block_size: 4\n");
+  const auto parsed = cfg::multi_decoder_config::from_yaml_str(yaml);
+  expect_build_error(parsed, text);
+  try {
+    fill_data_artifact_store(parsed, ".");
+    ADD_FAILURE() << "the store filled; expected: " << text;
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find(text), std::string::npos) << e.what();
+  }
+} // end - TEST(FlatMatricesIntoIngest, PriorsMatchBlockSize)
+
+namespace {
+
+// A decoder described by the flat matrices of five rounds of one check: a
+// data fault flips its round's detector and the observable, and a
+// measurement fault its round's detector and the next. Its ingest node
+// states the rounds, one measurement each, and a sequential window commits
+// two rounds and reads the two after them.
+std::string flat_rounds_yaml() {
+  return R"(
+decoders:
+  - id: 0
+    block_size: 9
+    syndrome_size: 5
+    H_sparse: [0, 1, -1, 1, 2, 3, -1, 3, 4, 5, -1, 5, 6, 7, -1, 7, 8, -1]
+    O_sparse: [0, 2, 4, 6, 8, -1]
+    D_sparse: [0, -1, 0, 1, -1, 1, 2, -1, 2, 3, -1, 3, 4, -1]
+    error_rate_vec: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+    task_graph:
+      nodes:
+        - id: ingest
+          type: ingest
+          num_syndromes_per_round: 1
+          windows:
+            W:
+              period: 2
+              zones: {buffers: [[2, 4]], commit: [0, 2]}
+              ports:
+                input: {disposition: closed}
+                output: {disposition: open}
+              sends: [{id: forward}]
+        - id: W
+          type: decode_window
+          num_receives: 1
+          inner: {type: single_error_lut}
+      edges:
+        - {from: measurements, to: ingest}
+        - {from: ingest.W, to: W}
+        - {from: W.forward, to: W.receive_0, index_offset: -1}
+        - {from: W, to: output}
+)";
+}
+
+// A graph built from flat_rounds_yaml()'s model streams, and corrects a
+// data fault in any round of shots of three to nine rounds.
+void expect_flat_rounds_corrected(cudaq::qec::decoding_task_graph &graph) {
+  ASSERT_TRUE(graph.supports_streaming())
+      << graph.streaming_incompatibility_reason();
+  for (std::size_t rounds = 3; rounds <= 9; ++rounds)
+    for (std::size_t from = 0; from < rounds; ++from) {
+      SCOPED_TRACE("rounds " + std::to_string(rounds) + ", from " +
+                   std::to_string(from));
+      // A data fault in round `from` flips the check from then on.
+      graph.reset_decoder();
+      for (std::size_t r = 0; r < rounds; ++r) {
+        const std::uint8_t check = r >= from;
+        graph.enqueue_syndrome(&check, 1,
+                               r + 1 == rounds ? cudaq::qec::round_type::FINAL
+                                               : cudaq::qec::round_type::BULK);
+      }
+      EXPECT_EQ(graph.get_obs_corrections()[0], 1);
+    }
+} // end - expect_flat_rounds_corrected()
+
+} // namespace
+
+// An ingest node that states the rounds of its decoder's flat matrices
+// runs on them split into rounds: the graph builds, a data fault in any
+// round of shots of three to nine rounds is corrected, and the artifact
+// store holds the template and its windows.
+TEST(FlatMatricesIntoIngest, SplitIntoRoundsFromYaml) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  using cudaq::qec::decoding::host::fill_data_artifact_store;
+  const auto parsed =
+      cfg::multi_decoder_config::from_yaml_str(flat_rounds_yaml());
+  auto graph = build_task_graph(parsed.decoders.at(0));
+  expect_flat_rounds_corrected(*graph);
+
+  const auto store = fill_data_artifact_store(parsed, ".");
+  EXPECT_EQ(records_of(store, "dem_chunks").size(), 1u);
+  EXPECT_FALSE(records_of(store, "window").empty());
+} // end - TEST(FlatMatricesIntoIngest, SplitIntoRoundsFromYaml)
+
+// A measurement that a detector's row repeats cancels in pairs, as in a
+// plain flat decoder's map: read three times it is read once, and the model
+// splits and decodes as flat_rounds_yaml()'s does.
+TEST(FlatMatricesIntoIngest, RepeatedMeasurementsCancelWhenSplit) {
+  namespace cfg = cudaq::qec::decoding::config;
+  using cudaq::qec::decoding::host::build_task_graph;
+  auto yaml = flat_rounds_yaml();
+  const std::string once = "D_sparse: [0, -1,";
+  yaml.replace(yaml.find(once), once.size(), "D_sparse: [0, 0, 0, -1,");
+  auto graph = build_task_graph(
+      cfg::multi_decoder_config::from_yaml_str(yaml).decoders.at(0));
+  expect_flat_rounds_corrected(*graph);
+}
+
+// A node's rounds must fit its matrices, and a decoder described by
+// dem_chunks gives its rounds itself.
+TEST(FlatMatricesIntoIngest, RoundsAreChecked) {
+  namespace cfg = cudaq::qec::decoding::config;
+  const std::string rounds = "          num_syndromes_per_round: 1\n";
+  // flat_rounds_yaml() with its rounds line replaced by @p lines.
+  const auto with = [&](const std::string &lines) {
+    auto yaml = flat_rounds_yaml();
+    yaml.replace(yaml.find(rounds), rounds.size(), lines);
+    return yaml;
+  };
+  expect_build_error(
+      cfg::multi_decoder_config::from_yaml_str(
+          with("          num_syndromes_per_round: 2\n")),
+      "num_syndromes_per_round 2 does not divide the 5 measurements "
+      "d_sparse reads");
+  expect_parse_error(with("          num_rounds: 5\n"),
+                     "ingest: num_rounds needs num_syndromes_per_round");
+  expect_parse_error(
+      with("          num_final_measurements: 1\n"),
+      "ingest: num_final_measurements needs num_syndromes_per_round");
+  expect_parse_error(with("          num_syndromes_per_round: 0\n"),
+                     "num_syndromes_per_round");
+} // end - TEST(FlatMatricesIntoIngest, RoundsAreChecked)
+
 // Bad pool options are rejected when parsed, and the graph rejects set ones
 // until the pool applies them.
 TEST(TaskGraphPoolOptions, AreChecked) {

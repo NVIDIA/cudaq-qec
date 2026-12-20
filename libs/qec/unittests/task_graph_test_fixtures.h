@@ -200,6 +200,23 @@ phenomenological_memory_spec(const sparse_binary_matrix &hz,
   return spec;
 } // end - phenomenological_memory_spec()
 
+/// A model of one round: the two checks of a three-qubit repetition code,
+/// measured once. Faults 0-2 flip data qubits 0-2; observable 0 reads data
+/// qubit 0. One phase, no connections.
+inline dem_chunks_spec one_round_spec() {
+  dem_chunks_spec spec;
+  dem_chunk_spec shot;
+  shot.num_faults = 3;
+  shot.seam_specs = {{seam_name::prev_round, {{0, 1, -1, 1, 2, -1}, {}}}};
+  shot.O_sparse = {0, -1};
+  shot.error_rates = {0.01, 0.02, 0.03};
+  shot.D_sparse = {0, -1, 1, -1};
+  shot.num_measurements = 2;
+  spec.phases = {{phase_id::from_name("shot"), shot}};
+  spec.seam = {seam_name::next_round, seam_name::prev_round};
+  return spec;
+} // end - one_round_spec()
+
 /// Every fault touches its own round only: the outgoing seam band is empty.
 inline dem_chunks_spec single_round_spec() {
   auto spec = arbitrary_memory_spec(5);

@@ -1206,7 +1206,9 @@ template <>
 struct MappingTraits<cudaq::qec::dem_chunks_spec> {
   static void mapping(IO &io, cudaq::qec::dem_chunks_spec &spec) {
     io.mapRequired("seam", spec.seam);
-    io.mapRequired("connections", spec.connections);
+    // A model of one round is one phase and has none.
+    io.mapOptional("connections", spec.connections,
+                   std::vector<cudaq::qec::phase_connection>{});
     io.mapOptional("num_rounds", spec.num_rounds);
     io.mapOptional("measurements_per_round", spec.measurements_per_round);
     io.mapOptional("phases_supply_D_sparse", spec.phases_supply_D_sparse);
@@ -2252,7 +2254,10 @@ struct MappingTraits<cudaq::qec::decoding::config::decoder_config> {
     };
 
     if (chunk_form) {
-      if (config.dem_chunks->num_rounds.has_value() &&
+      // A model with no connections is one round; its own validation
+      // holds num_rounds to 1.
+      if (!config.dem_chunks->connections.empty() &&
+          config.dem_chunks->num_rounds.has_value() &&
           *config.dem_chunks->num_rounds < 2)
         throw std::runtime_error(
             "dem_chunks.num_rounds must be at least 2 for decoder " +
@@ -3373,8 +3378,10 @@ std::string decoder_config_json_schema() {
                 {"seam", from_to()},
                 {"connections",
                  llvm::json::Object{{"type", "array"}, {"items", from_to()}}},
+                // 1 for a model of one round; validation holds a model with
+                // connections to at least 2.
                 {"num_rounds",
-                 llvm::json::Object{{"type", "integer"}, {"minimum", 2}}},
+                 llvm::json::Object{{"type", "integer"}, {"minimum", 1}}},
                 {"measurements_per_round",
                  llvm::json::Object{{"type", "integer"}, {"minimum", 0}}},
                 {"phases_supply_D_sparse",
@@ -3390,7 +3397,9 @@ std::string decoder_config_json_schema() {
            // num_rounds is absent from a streaming configuration, whose round
            // count is only known once the experiment runs, so the parser
            // accepts it as optional and expand_dem_chunks() is what demands it.
-           {"required", llvm::json::Array{"seam", "connections", "phases"}},
+           // connections is absent from a model of one round, which is one
+           // phase; validation demands it of any other.
+           {"required", llvm::json::Array{"seam", "phases"}},
            {"additionalProperties", false}}},
       {"decoder_config",
        llvm::json::Object{

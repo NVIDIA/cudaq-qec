@@ -10933,4 +10933,637 @@ TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults) {
   EXPECT_GT(monolithic_wrong, 0u) << "no logical error to compare";
 } // end - TEST(WindowedGraph, CorrelatedMatchingDecodesCorrelatedFaults)
 
+// ---------------------------------------------------------------------------
+// One-round models
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The observable flip a graph over one_round_spec() gives for each of the
+// four shots of its two checks, 10, 11, 01 and 00: data qubit 0, 1, 2 or
+// none flipped, of which only qubit 0 flips the observable.
+const std::vector<std::uint8_t> one_round_flips{1, 0, 0, 0};
+
+// The flips @p graph decodes those four shots to, each streamed a
+// measurement at a time with the last FINAL.
+std::vector<std::uint8_t> stream_one_round_shots(decoding_task_graph &graph) {
+  std::vector<std::uint8_t> flips;
+  for (const std::vector<std::uint8_t> shot :
+       {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+    graph.enqueue_syndrome(&shot[0], 1, round_type::BULK);
+    graph.enqueue_syndrome(&shot[1], 1, round_type::FINAL);
+    flips.push_back(graph.get_obs_corrections()[0]);
+    graph.clear_corrections();
+  }
+  return flips;
+}
+
+// An ingest layer and a decode_window node over one_round_spec() with
+// windows @p request, and W's own forward send when @p forward.
+std::unique_ptr<decoding_task_graph>
+one_round_graph(const window_request &request, bool forward,
+                const task_graph_options &options) {
+  std::vector<task_graph_node_config> nodes(2);
+  std::vector<task_graph_edge> edges{
+      {"measurements", "output", "ingest", "input"},
+      {"ingest", "W", "W", "input"},
+      {"W", "output", "output", "input"}};
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].dem = one_round_spec();
+  nodes[0].windows = {{"W", request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = "single_error_lut";
+  if (forward) {
+    nodes[1].node_params.insert("num_receives", std::size_t{1});
+    edges.push_back({"W", "forward", "W", "receive_0", -1});
+  }
+  return decoding_task_graph::from_topology(std::move(nodes), std::move(edges),
+                                            options);
+} // end - one_round_graph()
+
+} // namespace
+
+// A model of one round, a phase with no connection, decodes as one window
+// that spans the shot and is closed at both ends: synchronously and
+// asynchronously, with the shot's two measurements in separate records.
+TEST(WindowedGraph, AOneRoundModelDecodesAsOneWindow) {
+  window_request whole;
+  task_graph_options async;
+  whole.period = 1;
+  whole.commit = round_range{0, 1};
+  whole.input = {port_disposition::closed, std::nullopt};
+  whole.output = {port_disposition::closed, std::nullopt};
+  async.async_streaming = true;
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    auto graph = one_round_graph(whole, /*forward=*/false, options);
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
+  }
+} // end - TEST(WindowedGraph, AOneRoundModelDecodesAsOneWindow)
+
+// A layout whose windows reach past a one-round model is clipped to it: a
+// sequential window committing one round and reading the next decodes the
+// one round there is.
+TEST(WindowedGraph, ALayoutIsClippedToAOneRoundModel) {
+  auto graph = one_round_graph(sliding(1, 2), /*forward=*/true, {});
+  EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
+}
+
+// ---------------------------------------------------------------------------
+// Flat matrices into ingest
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The window spanning a whole-shot model: its one phase, closed at both
+// ends.
+window_request whole_shot_window() {
+  window_request whole;
+  whole.period = 1;
+  whole.commit = round_range{0, 1};
+  whole.input = {port_disposition::closed, std::nullopt};
+  whole.output = {port_disposition::closed, std::nullopt};
+  return whole;
+}
+
+// An ingest node on flat matrices @p d, @p o and @p h with priors @p rates,
+// feeding one decode_window node whose one window spans the shot.
+std::vector<task_graph_node_config> flat_ingest_nodes(
+    std::vector<std::vector<uint32_t>> d, std::vector<std::vector<uint32_t>> o,
+    std::vector<std::vector<uint32_t>> h, std::vector<double> rates) {
+  std::vector<task_graph_node_config> nodes(2);
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].d_sparse = std::move(d);
+  nodes[0].o_sparse = std::move(o);
+  nodes[0].h_sparse = std::move(h);
+  nodes[0].error_rates = std::move(rates);
+  nodes[0].windows = {{"W", whole_shot_window(), ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = "single_error_lut";
+  return nodes;
+} // end - flat_ingest_nodes()
+
+// The edges of flat_ingest_nodes().
+std::vector<task_graph_edge> flat_ingest_edges() {
+  return {{"measurements", "output", "ingest", "input"},
+          {"ingest", "W", "W", "input"},
+          {"W", "output", "output", "input"}};
+}
+
+} // namespace
+
+// Flat matrices are one phase holding the whole shot: the D, O, H and
+// priors of one_round_spec() give its one phase back. An ingest node on
+// them decodes one window spanning the shot.
+TEST(WindowedGraph, IngestTakesFlatMatricesAsTheWholeShot) {
+  const std::vector<std::vector<uint32_t>> d{{0}, {1}};
+  const std::vector<std::vector<uint32_t>> o{{0}};
+  const std::vector<std::vector<uint32_t>> h{{0, 1}, {1, 2}};
+  const std::vector<double> rates{0.01, 0.02, 0.03};
+  EXPECT_EQ(whole_shot_spec_from_flat(d, o, h, rates, "test"),
+            one_round_spec());
+  task_graph_options async;
+  async.async_streaming = true;
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    auto graph = decoding_task_graph::from_topology(
+        flat_ingest_nodes(d, o, h, rates), flat_ingest_edges(), options);
+    EXPECT_EQ(stream_one_round_shots(*graph), one_round_flips);
+  }
+  // Its schedule is one window on that template.
+  const auto schedule = describe_schedule(flat_ingest_nodes(d, o, h, rates),
+                                          flat_ingest_edges(), {}, 1);
+  EXPECT_EQ(schedule.windows.size(), 1u);
+} // end - TEST(WindowedGraph, IngestTakesFlatMatricesAsTheWholeShot)
+
+// The flat matrices of a whole memory experiment, five rounds of the
+// repetition code closed into D, O and H, decode through ingest and one
+// window as the single_window node kind decodes the experiment: every
+// single fault gives the same observable flip.
+TEST(WindowedGraph, FlatMatricesDecodeAsTheSingleWindowKind) {
+  constexpr std::size_t R = 5; // the fixture's rounds
+  auto spec = arbitrary_memory_spec(R);
+  spec.num_rounds = R;
+  const experiment_template tmpl(spec);
+  const auto d = dem_chunks_to_d_sparse(spec);
+  const auto closed = decoder_init::from_dem_chunks_closed(
+      spec, sparse_binary_matrix::from_nested_csr(
+                static_cast<uint32_t>(d.size()),
+                static_cast<uint32_t>(tmpl.measurement_offset(R, R)), d));
+  const auto h = closed.detector_error_matrix().to_nested_csr();
+  const auto columns = closed.detector_error_matrix().to_nested_csc();
+  std::vector<task_graph_node_config> kind(1);
+  kind[0].id = "sw";
+  kind[0].kind = "single_window";
+  kind[0].dem = spec;
+  kind[0].decoder_type = "single_error_lut";
+  auto by_kind = decoding_task_graph::from_topology(
+      std::move(kind), {{"measurements", "output", "sw", "input"},
+                        {"sw", "output", "output", "input"}});
+  auto by_ingest = decoding_task_graph::from_topology(
+      flat_ingest_nodes(d, closed.observable_flips_matrix().to_nested_csr(), h,
+                        closed.error_rates()),
+      flat_ingest_edges());
+  std::size_t flipped = 0;
+  for (std::size_t fault = 0; fault < columns.size(); ++fault) {
+    std::vector<std::uint8_t> detectors(h.size(), 0);
+    measurement_results shot;
+    for (const auto row : columns[fault])
+      detectors[row] = 1;
+    shot.bits = memory_measurements(tmpl, R, detectors);
+    const auto want = by_kind->run(shot).bits;
+    EXPECT_EQ(by_ingest->run(shot).bits, want) << "fault " << fault;
+    flipped += want.at(0);
+  }
+  EXPECT_GT(flipped, 0u) << "no fault flipped the observable";
+} // end - TEST(WindowedGraph, FlatMatricesDecodeAsTheSingleWindowKind)
+
+// Flat matrices need H and priors, which the windows' decoders are built
+// from, and must agree in shape; each mistake is named.
+TEST(WindowedGraph, FlatMatricesIntoIngestAreChecked) {
+  const std::vector<std::vector<uint32_t>> d{{0}, {1}};
+  const std::vector<std::vector<uint32_t>> o{{0}};
+  const std::vector<std::vector<uint32_t>> h{{0, 1}, {1, 2}};
+  const std::vector<double> rates{0.01, 0.02, 0.03};
+  // Expect building the graph on these matrices to fail with @p text.
+  const auto rejects = [&](std::vector<std::vector<uint32_t>> dd,
+                           std::vector<std::vector<uint32_t>> oo,
+                           std::vector<std::vector<uint32_t>> hh,
+                           std::vector<double> rr, const std::string &text) {
+    try {
+      decoding_task_graph::from_topology(
+          flat_ingest_nodes(std::move(dd), std::move(oo), std::move(hh),
+                            std::move(rr)),
+          flat_ingest_edges());
+      ADD_FAILURE() << "expected: " << text;
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find(text), std::string::npos)
+          << e.what();
+    }
+  };
+  rejects(d, o, {}, rates,
+          "node 'ingest' of kind 'ingest' takes flat matrices as one phase "
+          "holding the whole shot, which needs h_sparse and error_rates");
+  rejects(d, o, h, {}, "needs h_sparse and error_rates");
+  rejects(d, o, {{0, 1}}, rates,
+          "d_sparse has 2 detector rows and the model 1");
+  rejects(d, o, h, {0.01, 0.02},
+          "h_sparse names fault column 2, but error_rates has 2 entries");
+  rejects(d, {{3}}, h, rates,
+          "o_sparse names fault column 3, but error_rates has 3 entries");
+  rejects({{}, {}}, o, h, rates, "d_sparse reads no measurement");
+} // end - TEST(WindowedGraph, FlatMatricesIntoIngestAreChecked)
+
+// ---------------------------------------------------------------------------
+// Stim DEMs into ingest
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// one_round_spec()'s model as Stim DEM text: its three faults, with their
+// priors, detectors and observable.
+const std::string one_round_stim_dem = "error(0.01) D0 L0\n"
+                                       "error(0.02) D0 D1\n"
+                                       "error(0.03) D1\n";
+
+// An ingest node on Stim DEM @p text with measurement map @p d, feeding one
+// decode_window node whose one window spans the shot.
+std::vector<task_graph_node_config>
+stim_ingest_nodes(const std::string &text,
+                  std::vector<std::vector<uint32_t>> d) {
+  auto nodes = flat_ingest_nodes(std::move(d), {}, {}, {});
+  nodes[0].stim_dem = text;
+  return nodes;
+}
+
+} // namespace
+
+// A Stim DEM gives H, O and the priors, and the node's d_sparse the
+// measurement map it does not carry. An ingest node takes the two as one
+// phase holding the whole shot, and decodes as the single_window node kind
+// decodes the same text and map.
+TEST(WindowedGraph, IngestTakesAStimDemAsTheWholeShot) {
+  const std::vector<std::vector<uint32_t>> d{{0}, {1}};
+  std::vector<task_graph_node_config> kind(1);
+  kind[0].id = "sw";
+  kind[0].kind = "single_window";
+  kind[0].stim_dem = one_round_stim_dem;
+  kind[0].d_sparse = d;
+  // The kind builds its inner decoder from the text and projects with its
+  // own O.
+  kind[0].o_sparse = {{0}};
+  kind[0].decoder_type = "single_error_lut";
+  auto by_kind = decoding_task_graph::from_topology(
+      std::move(kind), {{"measurements", "output", "sw", "input"},
+                        {"sw", "output", "output", "input"}});
+  task_graph_options async;
+  async.async_streaming = true;
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    auto by_ingest = decoding_task_graph::from_topology(
+        stim_ingest_nodes(one_round_stim_dem, d), flat_ingest_edges(), options);
+    EXPECT_EQ(stream_one_round_shots(*by_ingest), one_round_flips);
+  }
+  for (const std::vector<std::uint8_t> bits :
+       {std::vector<std::uint8_t>{1, 0}, {1, 1}, {0, 1}, {0, 0}}) {
+    measurement_results shot;
+    shot.bits = bits;
+    auto by_ingest = decoding_task_graph::from_topology(
+        stim_ingest_nodes(one_round_stim_dem, d), flat_ingest_edges());
+    EXPECT_EQ(by_ingest->run(shot).bits, by_kind->run(shot).bits);
+  }
+  // The schedule is one window, as for the matrices.
+  EXPECT_EQ(describe_schedule(stim_ingest_nodes(one_round_stim_dem, d),
+                              flat_ingest_edges(), {}, 1)
+                .windows.size(),
+            1u);
+} // end - TEST(WindowedGraph, IngestTakesAStimDemAsTheWholeShot)
+
+// The text is the whole model, so matrices beside it are refused, and the
+// measurement map must have the text's detectors.
+TEST(WindowedGraph, AStimDemIntoIngestIsChecked) {
+  // Expect building @p nodes to fail with @p text.
+  const auto rejects = [](std::vector<task_graph_node_config> nodes,
+                          const std::string &text) {
+    try {
+      decoding_task_graph::from_topology(std::move(nodes), flat_ingest_edges());
+      ADD_FAILURE() << "expected: " << text;
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find(text), std::string::npos)
+          << e.what();
+    }
+  };
+  auto with_h = stim_ingest_nodes(one_round_stim_dem, {{0}, {1}});
+  with_h[0].h_sparse = {{0, 1}, {1, 2}};
+  rejects(std::move(with_h),
+          "node 'ingest' of kind 'ingest' takes its whole model from "
+          "stim_dem, so it cannot also set h_sparse, o_sparse or error_rates");
+  rejects(stim_ingest_nodes(one_round_stim_dem, {{0}}),
+          "d_sparse has 1 detector rows and the model 2");
+} // end - TEST(WindowedGraph, AStimDemIntoIngestIsChecked)
+
+// ---------------------------------------------------------------------------
+// Flat matrices split into rounds
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A memory experiment as flat matrices: D, O, H and the priors.
+struct flat_model {
+  std::vector<std::vector<uint32_t>> d, o, h;
+  std::vector<double> rates;
+};
+
+// @p spec closed over @p R rounds, as flat matrices.
+flat_model flat_model_of(dem_chunks_spec spec, std::size_t R) {
+  flat_model model;
+  spec.num_rounds = R;
+  const experiment_template tmpl(spec);
+  model.d = dem_chunks_to_d_sparse(spec);
+  const auto closed = decoder_init::from_dem_chunks_closed(
+      spec, sparse_binary_matrix::from_nested_csr(
+                static_cast<uint32_t>(model.d.size()),
+                static_cast<uint32_t>(tmpl.measurement_offset(R, R)), model.d));
+  model.h = closed.detector_error_matrix().to_nested_csr();
+  model.o = closed.observable_flips_matrix().to_nested_csr();
+  model.rates = closed.error_rates();
+  return model;
+}
+
+// The nodes of an ingest node on @p model, whose @p rounds parameters state
+// its rounds, feeding decode_window node W the windows of @p g's layer; W
+// receives the window before's forward send when @p g has that edge.
+std::vector<task_graph_node_config>
+split_flat_nodes(const flat_model &model,
+                 const cudaqx::heterogeneous_map &rounds,
+                 const window_graph &g) {
+  std::vector<task_graph_node_config> nodes(2);
+  nodes[0].id = "ingest";
+  nodes[0].kind = "ingest";
+  nodes[0].d_sparse = model.d;
+  nodes[0].o_sparse = model.o;
+  nodes[0].h_sparse = model.h;
+  nodes[0].error_rates = model.rates;
+  nodes[0].node_params = rounds;
+  nodes[0].windows = {{"W", g.layers.at(0).request, ""}};
+  nodes[1].id = "W";
+  nodes[1].kind = "decode_window";
+  nodes[1].decoder_type = "single_error_lut";
+  if (!g.edges.empty())
+    nodes[1].node_params.insert("num_receives", std::size_t{1});
+  return nodes;
+}
+
+// The edges of split_flat_nodes() for layout @p g.
+std::vector<task_graph_edge> split_flat_edges(const window_graph &g) {
+  auto edges = flat_ingest_edges();
+  edges.insert(edges.end(), g.edges.begin(), g.edges.end());
+  return edges;
+}
+
+// The rounds of wide_readout_spec(): four checks a round, then the readout
+// round's five data qubits, the last of which no detector reads, so the
+// matrices alone show four. The readout round's width places it, and a
+// shot may have any length.
+cudaqx::heterogeneous_map wide_rounds_of_any_length() {
+  return {{"num_syndromes_per_round", std::size_t{4}},
+          {"num_final_measurements", std::size_t{5}}};
+}
+
+// The same rounds with their number, @p R, which every shot then has.
+cudaqx::heterogeneous_map wide_rounds(std::size_t R) {
+  auto rounds = wide_rounds_of_any_length();
+  rounds.insert("num_rounds", R);
+  return rounds;
+}
+
+} // namespace
+
+// Flat matrices whose node states their rounds are split into a phase per
+// round, the repeating ones as one bulk phase, so windows slide over them
+// and a shot may have any length: the matrices of an eight-round experiment
+// with a wider readout round stream as the reference decodes the model they
+// came from, at every length, under a sequential and a guard layout. The
+// readout round's width, without the number of rounds, places it.
+TEST(WindowedGraph, FlatMatricesSplitIntoRoundsSlideOverAnyShot) {
+  const auto model = flat_model_of(wide_readout_spec(), 8);
+  const auto rounds = wide_rounds_of_any_length();
+  const auto spec =
+      spec_from_flat(model.d, model.o, model.h, model.rates, rounds, "test");
+  task_graph_options async;
+  async.async_streaming = true;
+  // The first round, the bulk and the readout round.
+  EXPECT_EQ(spec.phases.size(), 3u);
+  EXPECT_TRUE(spec.has_repeating_phase());
+  EXPECT_FALSE(spec.num_rounds.has_value());
+  EXPECT_EQ(spec.measurements_per_round, std::optional<uint64_t>{4});
+  for (const auto &options : {task_graph_options{}, async}) {
+    SCOPED_TRACE(options.async_streaming ? "async" : "sync");
+    const auto g = sliding_graph(2, 5);
+    auto graph = decoding_task_graph::from_topology(
+        split_flat_nodes(model, rounds, g), split_flat_edges(g), options);
+    expect_graph_streams(*graph, g, 0);
+  }
+  const auto guard = guard_graph(2, 1, 1);
+  auto independent = decoding_task_graph::from_topology(
+      split_flat_nodes(model, rounds, guard), split_flat_edges(guard), async);
+  expect_graph_streams(*independent, guard, 5);
+  // Without its rounds the model is the whole shot.
+  EXPECT_EQ(spec_from_flat(model.d, model.o, model.h, model.rates, {}, "test"),
+            whole_shot_spec_from_flat(model.d, model.o, model.h, model.rates,
+                                      "test"));
+} // end - TEST(WindowedGraph, FlatMatricesSplitIntoRoundsSlideOverAnyShot)
+
+// A node that states num_rounds gives the model that length, as a
+// dem_chunks model states its own: the split is the one the readout round's
+// width gives, with num_rounds kept, and the graph decodes shots of that
+// length as the reference decodes the model the matrices came from.
+TEST(WindowedGraph, FlatMatricesThatStateNumRoundsKeepTheShotLength) {
+  constexpr std::size_t R = 8; // the matrices' rounds
+  const auto spec = wide_readout_spec();
+  const auto model = flat_model_of(spec, R);
+  const experiment_template tmpl(spec);
+  const auto g = sliding_graph(2, 5);
+  auto of_any_length = spec_from_flat(model.d, model.o, model.h, model.rates,
+                                      wide_rounds_of_any_length(), "test");
+  const auto stated = spec_from_flat(model.d, model.o, model.h, model.rates,
+                                     wide_rounds(R), "test");
+  std::size_t flipped = 0; // shots whose expected value is not zero
+  EXPECT_FALSE(of_any_length.num_rounds.has_value());
+  EXPECT_EQ(stated.num_rounds, std::optional<uint64_t>{R});
+  of_any_length.num_rounds = R;
+  EXPECT_EQ(of_any_length, stated);
+  auto graph = decoding_task_graph::from_topology(
+      split_flat_nodes(model, wide_rounds(R), g), split_flat_edges(g));
+  parallel_window_reference reference(spec, g, R, "single_error_lut");
+  const auto &s = reference.model();
+  for (std::size_t c = 0; c < s.h.size(); ++c) {
+    const auto detectors = detectors_of(s, c);
+    const auto want = reference.decode(detectors).frame;
+    flipped += std::count(want.begin(), want.end(), 1) != 0;
+    EXPECT_EQ(stream_shot(*graph, memory_measurements(tmpl, R, detectors),
+                          graph->get_num_msyn_per_round()),
+              want)
+        << "column " << c;
+  }
+  EXPECT_GT(flipped, 0u);
+} // end - TEST(WindowedGraph, FlatMatricesThatStateNumRoundsKeepTheShotLength)
+
+// With rounds of one width, num_syndromes_per_round alone gives them. The
+// matrices of a six-round experiment then decode as the model they came
+// from, under one sequential layout: every single fault of shots of three
+// to twelve rounds gets the same correction.
+TEST(WindowedGraph, FlatMatricesOfEqualRoundsSplitByTheirWidth) {
+  const auto spec = arbitrary_memory_spec(5);
+  const auto model = flat_model_of(spec, 6);
+  const auto g = sliding_graph(2, 4);
+  const experiment_template tmpl(spec);
+  std::vector<task_graph_node_config> chunked(2);
+  std::size_t corrected = 0; // shots whose correction is not zero
+  chunked[0].id = "ingest";
+  chunked[0].kind = "ingest";
+  chunked[0].dem = spec;
+  chunked[0].windows = {{"W", g.layers.at(0).request, ""}};
+  chunked[1].id = "W";
+  chunked[1].kind = "decode_window";
+  chunked[1].decoder_type = "single_error_lut";
+  chunked[1].node_params.insert("num_receives", std::size_t{1});
+  auto by_chunks = decoding_task_graph::from_topology(std::move(chunked),
+                                                      split_flat_edges(g));
+  auto by_matrices = decoding_task_graph::from_topology(
+      split_flat_nodes(model, {{"num_syndromes_per_round", std::size_t{4}}}, g),
+      split_flat_edges(g));
+  for (std::size_t R = 3; R <= 12; ++R) {
+    const auto shot = flat_model_of(spec, R);
+    SCOPED_TRACE("R=" + std::to_string(R));
+    for (std::size_t fault = 0; fault < shot.rates.size(); ++fault) {
+      std::vector<std::uint8_t> detectors(shot.h.size(), 0);
+      for (std::size_t row = 0; row < shot.h.size(); ++row)
+        detectors[row] = std::find(shot.h[row].begin(), shot.h[row].end(),
+                                   fault) != shot.h[row].end();
+      const auto measurements = memory_measurements(tmpl, R, detectors);
+      const auto want = stream_shot(*by_chunks, measurements, 4);
+      EXPECT_EQ(stream_shot(*by_matrices, measurements, 4), want)
+          << "fault " << fault;
+      corrected += std::count(want.begin(), want.end(), 1) != 0;
+    }
+  } // end - for(R)
+  EXPECT_GT(corrected, 0u);
+} // end - TEST(WindowedGraph, FlatMatricesOfEqualRoundsSplitByTheirWidth)
+
+// A model split into rounds still decodes as one window: a window that
+// commits as many rounds as the shot has spans it, and corrects every
+// single fault as the whole-shot form of the same matrices does.
+TEST(WindowedGraph, FlatMatricesSplitIntoRoundsStillDecodeAsOneWindow) {
+  constexpr std::size_t R = 6; // the shot's rounds
+  const auto spec = arbitrary_memory_spec(5);
+  const auto model = flat_model_of(spec, R);
+  const auto g = sliding_graph(R, R + 1);
+  const experiment_template tmpl(spec);
+  const cudaqx::heterogeneous_map rounds{
+      {"num_syndromes_per_round", std::size_t{4}}};
+  auto whole = decoding_task_graph::from_topology(
+      flat_ingest_nodes(model.d, model.o, model.h, model.rates),
+      flat_ingest_edges());
+  auto split = decoding_task_graph::from_topology(
+      split_flat_nodes(model, rounds, g), split_flat_edges(g));
+  std::size_t corrected = 0; // shots whose correction is not zero
+  EXPECT_EQ(describe_schedule(split_flat_nodes(model, rounds, g),
+                              split_flat_edges(g), {}, R)
+                .windows.size(),
+            1u);
+  for (std::size_t fault = 0; fault < model.rates.size(); ++fault) {
+    std::vector<std::uint8_t> detectors(model.h.size(), 0);
+    measurement_results shot;
+    for (std::size_t row = 0; row < model.h.size(); ++row)
+      detectors[row] = std::find(model.h[row].begin(), model.h[row].end(),
+                                 fault) != model.h[row].end();
+    shot.bits = memory_measurements(tmpl, R, detectors);
+    const auto want = whole->run(shot).bits;
+    EXPECT_EQ(split->run(shot).bits, want) << "fault " << fault;
+    corrected += std::count(want.begin(), want.end(), 1) != 0;
+  }
+  EXPECT_GT(corrected, 0u);
+} // end - TEST(FlatMatricesSplitIntoRoundsStillDecodeAsOneWindow)
+
+// The rounds a node states must fit its matrices, which must split at
+// them, and a template gives its rounds itself; each mistake is named.
+TEST(WindowedGraph, FlatMatricesSplitIntoRoundsAreChecked) {
+  const auto model = flat_model_of(wide_readout_spec(), 8);
+  const auto g = sliding_graph(2, 5);
+  // Building the graph on @p matrices with @p rounds.
+  const auto build = [&](const flat_model &matrices,
+                         const cudaqx::heterogeneous_map &rounds) {
+    return [&, matrices, rounds] {
+      decoding_task_graph::from_topology(split_flat_nodes(matrices, rounds, g),
+                                         split_flat_edges(g));
+    };
+  };
+  auto no_priors = model;
+  no_priors.rates.clear();
+  // Rounds of four measurements, @p rounds of them when not zero, the last
+  // of @p last when not zero.
+  const auto stated = [](std::size_t rounds, std::size_t last) {
+    cudaqx::heterogeneous_map params{
+        {"num_syndromes_per_round", std::size_t{4}}};
+    if (rounds != 0)
+      params.insert("num_rounds", rounds);
+    if (last != 0)
+      params.insert("num_final_measurements", last);
+    return params;
+  };
+  expect_error(build(model, {{"num_syndromes_per_round", std::size_t{3}}}),
+               "node 'ingest' of kind 'ingest': num_syndromes_per_round 3 "
+               "does not divide the 32 measurements d_sparse reads; give "
+               "num_final_measurements for a last round of another width");
+  expect_error(build(model, stated(10, 0)),
+               "num_rounds 10 of 4 measurements leave the last round none "
+               "of the 32 that d_sparse reads");
+  expect_error(build(model, {{"num_rounds", std::size_t{8}}}),
+               "num_rounds needs num_syndromes_per_round");
+  expect_error(build(model, {{"num_final_measurements", std::size_t{5}}}),
+               "num_final_measurements needs num_syndromes_per_round");
+  expect_error(build(model, stated(0, 3)),
+               "a last round of 3 measurements starts at no round of 4: "
+               "d_sparse reads 32 measurements");
+  expect_error(build(model, stated(8, 3)),
+               "num_final_measurements is 3, but d_sparse reads 4 "
+               "measurements of the last round");
+  expect_error(build(no_priors, wide_rounds(8)),
+               "takes flat matrices split into rounds, which needs h_sparse "
+               "and error_rates");
+  // Rounds of five measurements do not line up with the model's four, so
+  // no two of them are alike.
+  expect_error(build(model, {{"num_syndromes_per_round", std::size_t{5}},
+                             {"num_rounds", std::size_t{7}},
+                             {"num_final_measurements", std::size_t{3}}}),
+               "node 'ingest' of kind 'ingest'", "found no repeating round");
+  // Three rounds have no two alike.
+  expect_error(build(flat_model_of(wide_readout_spec(), 3), wide_rounds(3)),
+               "found no repeating round");
+  expect_error(
+      [&] {
+        auto nodes = split_flat_nodes(model, wide_rounds(8), g);
+        nodes[0].dem = wide_readout_spec();
+        decoding_task_graph::from_topology(std::move(nodes),
+                                           split_flat_edges(g));
+      },
+      "states the rounds of flat matrices, but has a dem_chunks template");
+} // end - TEST(WindowedGraph, FlatMatricesSplitIntoRoundsAreChecked)
+
+// A Stim DEM is split into rounds as the matrices it holds are: the text of
+// the eight-round experiment, with its measurement map, streams as the
+// reference decodes the model.
+TEST(WindowedGraph, AStimDemSplitsIntoRounds) {
+  const auto model = flat_model_of(wide_readout_spec(), 8);
+  const auto g = sliding_graph(2, 5);
+  std::string text;
+  char prior[32];
+  for (std::size_t fault = 0; fault < model.rates.size(); ++fault) {
+    std::snprintf(prior, sizeof(prior), "%.17g", model.rates[fault]);
+    text += std::string("error(") + prior + ")";
+    for (std::size_t row = 0; row < model.h.size(); ++row)
+      if (std::find(model.h[row].begin(), model.h[row].end(), fault) !=
+          model.h[row].end())
+        text += " D" + std::to_string(row);
+    for (std::size_t row = 0; row < model.o.size(); ++row)
+      if (std::find(model.o[row].begin(), model.o[row].end(), fault) !=
+          model.o[row].end())
+        text += " L" + std::to_string(row);
+    text += "\n";
+  }
+  auto nodes =
+      split_flat_nodes({model.d, {}, {}, {}}, wide_rounds_of_any_length(), g);
+  nodes[0].stim_dem = text;
+  auto graph =
+      decoding_task_graph::from_topology(std::move(nodes), split_flat_edges(g));
+  expect_graph_streams(*graph, g, 0);
+} // end - TEST(WindowedGraph, AStimDemSplitsIntoRounds)
+
 } // namespace cudaq::qec

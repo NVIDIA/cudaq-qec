@@ -177,8 +177,32 @@ void ingest_node::clear_publications() {
 
 namespace {
 
+/// The rounds of a model given as flat matrices, which carry none: the
+/// builder splits the model at them (spec_from_flat()) before the node is
+/// built, so the node reads neither.
+decoding::config::decoder_schema ingest_params() {
+  using decoding::config::param_kind;
+  decoding::config::decoder_schema schema;
+  schema.params.push_back({"num_syndromes_per_round", param_kind::uint64});
+  schema.params.push_back({"num_rounds", param_kind::uint64});
+  schema.params.push_back({"num_final_measurements", param_kind::uint64});
+  schema.validate = [](const cudaqx::heterogeneous_map &p) {
+    if (p.contains("num_rounds") && !p.contains("num_syndromes_per_round"))
+      throw std::runtime_error("ingest: num_rounds needs "
+                               "num_syndromes_per_round, the measurements in "
+                               "each round before the last");
+    if (p.contains("num_final_measurements") &&
+        !p.contains("num_syndromes_per_round"))
+      throw std::runtime_error("ingest: num_final_measurements needs "
+                               "num_syndromes_per_round, the measurements in "
+                               "each round before the last");
+  };
+  return schema;
+}
+
 // It reads its template from the DEM and takes windows, a node field, not a
-// parameter; it takes no parameters and wraps no decoder.
+// parameter; its parameters state a flat model's rounds, and it wraps no
+// decoder.
 const bool registered = [] {
   task_graph_node_kind_spec spec;
   spec.name = "ingest";
@@ -186,8 +210,11 @@ const bool registered = [] {
   spec.requires_dem = true;
   spec.takes_windows = true;
   spec.takes_template = true;
+  spec.parameter_minimums = {{"num_syndromes_per_round", 1},
+                             {"num_rounds", 1},
+                             {"num_final_measurements", 1}};
   register_node_kind(
-      std::move(spec), {},
+      std::move(spec), ingest_params(),
       [](node_build_context &ctx) -> std::unique_ptr<task_graph_node> {
         if (!ctx.context)
           throw std::logic_error("task graph node '" + ctx.id +
