@@ -88,7 +88,7 @@ inline heterogeneous_map hetMapFromKwargs(const nb::kwargs &kwargs) {
         auto dtype = np_array.dtype();
         auto insert_tensor = [&](auto type_tag) {
           using T = decltype(type_tag);
-          cudaqx::tensor<T> ten(shape);
+          cudaqx::tensor<T> ten;
           ten.borrow(static_cast<T *>(np_array.data()), shape);
           result.insert(key, std::move(ten));
         };
@@ -166,7 +166,7 @@ tensor<T> toTensor(const nb::ndarray<nb::numpy, T> &H,
   }
 
   // Create a tensor and borrow the NumPy array data
-  cudaqx::tensor<T> tensor_H(shape);
+  cudaqx::tensor<T> tensor_H;
   tensor_H.borrow(static_cast<T *>(H.data()), std::move(shape));
   return tensor_H;
 }

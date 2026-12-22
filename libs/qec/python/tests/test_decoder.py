@@ -1343,5 +1343,40 @@ def test_pymatching_correlations_window_column_lists():
                         virtual_columns=[9])
 
 
+def test_pcm_numpy_conversion_bounded_memory():
+    # Repeated NumPy conversions via pcm_is_sorted and DetectorErrorModel must
+    # keep resident memory bounded rather than retaining a buffer per call.
+    def _read_rss_kib():
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+        except OSError:
+            return None
+        return None
+
+    rss_before = _read_rss_kib()
+    if rss_before is None:
+        pytest.skip("VmRSS measurement requires /proc/self/status")
+
+    # 1 MiB C-contiguous uint8 parity-check matrix.
+    H = np.eye(1024, dtype=np.uint8)
+    for _ in range(120):
+        # Verify pcm_is_sorted succeeds on each conversion of the 1 MiB matrix.
+        assert qec.pcm_is_sorted(H) is True
+
+    dem = qec.DetectorErrorModel()
+    for _ in range(60):
+        # Verify DetectorErrorModel matrix setter retains expected dimensions.
+        dem.detector_error_matrix = H
+    assert dem.num_detectors() == 1024
+
+    rss_after = _read_rss_kib()
+    assert rss_after is not None
+    # Net RSS growth across 180 x 1 MiB conversions must stay well below 48 MiB.
+    assert rss_after - rss_before < 48 * 1024
+
+
 if __name__ == "__main__":
     pytest.main()

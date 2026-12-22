@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unistd.h>
@@ -1321,4 +1323,141 @@ TEST(TearDown, ProcessExitRunsScheduledService) {
   EXPECT_EQ(line, "torn-down");
   in.close();
   fs::remove(marker);
+}
+
+namespace {
+
+std::optional<std::size_t> readProcessRssKiB() {
+  std::ifstream status("/proc/self/status");
+  if (!status)
+    return std::nullopt;
+  std::string line;
+  while (std::getline(status, line)) {
+    if (line.rfind("VmRSS:", 0) == 0) {
+      std::istringstream iss(line.substr(6));
+      std::size_t kib = 0;
+      if (iss >> kib)
+        return kib;
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+// Verify copy() on a borrowed tensor preserves external storage and detaches
+// ownership for both external sources and in-place copy from its own pointer.
+TEST(TensorTest, CopyAfterBorrowPreservesExternalBuffer) {
+  const std::vector<std::size_t> shape = {2, 2};
+  int external[4] = {10, 20, 30, 40};
+  int replacement[4] = {1, 2, 3, 4};
+
+  cudaqx::tensor<int> t;
+  t.borrow(external, shape);
+  ASSERT_EQ(t.data(), external);
+
+  t.copy(replacement, shape);
+  // Ownership transferred to newly allocated storage with copied values.
+  EXPECT_NE(t.data(), external);
+  EXPECT_NE(t.data(), replacement);
+  EXPECT_EQ(t.at({0, 0}), 1);
+  EXPECT_EQ(t.at({0, 1}), 2);
+  EXPECT_EQ(t.at({1, 0}), 3);
+  EXPECT_EQ(t.at({1, 1}), 4);
+
+  // Borrow again and detach into owned memory via copy(t.data(), shape).
+  t.borrow(external, shape);
+  t.copy(t.data(), shape);
+  external[0] = 999;
+  // Mutating the original buffer must not alter the detached owned tensor.
+  EXPECT_NE(t.data(), external);
+  EXPECT_EQ(t.at({0, 0}), 10);
+  EXPECT_EQ(t.at({0, 1}), 20);
+  EXPECT_EQ(t.at({1, 0}), 30);
+  EXPECT_EQ(t.at({1, 1}), 40);
+}
+
+// Verify self-copy on an owned tensor preserves all elements with both explicit
+// and implicit shape arguments.
+TEST(TensorTest, SelfCopyPreservesOwnedData) {
+  const std::vector<std::size_t> shape = {2, 2};
+  const double initial[4] = {1.25, -2.5, 3.75, 4.5};
+
+  cudaqx::tensor<double> t(shape);
+  t.copy(initial, shape);
+
+  t.copy(t.data(), t.shape());
+  // All elements must remain intact after explicit-shape self-copy.
+  EXPECT_DOUBLE_EQ(t.at({0, 0}), 1.25);
+  EXPECT_DOUBLE_EQ(t.at({0, 1}), -2.5);
+  EXPECT_DOUBLE_EQ(t.at({1, 0}), 3.75);
+  EXPECT_DOUBLE_EQ(t.at({1, 1}), 4.5);
+
+  t.copy(t.data());
+  // All elements must remain intact after implicit-shape self-copy.
+  EXPECT_DOUBLE_EQ(t.at({0, 0}), 1.25);
+  EXPECT_DOUBLE_EQ(t.at({0, 1}), -2.5);
+  EXPECT_DOUBLE_EQ(t.at({1, 0}), 3.75);
+  EXPECT_DOUBLE_EQ(t.at({1, 1}), 4.5);
+}
+
+// Verify borrow() and take() release previously owned storage to bound RSS,
+// while self-take and borrow-then-take preserve data and ownership semantics.
+TEST(TensorTest, BorrowAndTakeReleasePreviousStorage) {
+  // Confirm self-take preserves owned data without freeing it prematurely.
+  {
+    const std::vector<std::size_t> shape = {2, 2};
+    const int vals[4] = {5, 6, 7, 8};
+    cudaqx::tensor<int> t(shape);
+    t.copy(vals, shape);
+    t.take(t.data(), shape);
+    EXPECT_EQ(t.at({0, 0}), 5);
+    EXPECT_EQ(t.at({1, 1}), 8);
+  }
+
+  // Confirm borrow() followed by take() leaves borrowed stack storage intact.
+  {
+    const std::vector<std::size_t> shape = {2, 2};
+    int external[4] = {11, 12, 13, 14};
+    cudaqx::tensor<int> t;
+    t.borrow(external, shape);
+    auto *heap_buf = new int[4]{21, 22, 23, 24};
+    t.take(heap_buf, shape);
+    EXPECT_EQ(t.data(), heap_buf);
+    EXPECT_EQ(t.at({0, 0}), 21);
+    EXPECT_EQ(external[0], 11);
+  }
+
+  const auto rss_before_opt = readProcessRssKiB();
+  if (!rss_before_opt)
+    GTEST_SKIP() << "VmRSS measurement requires /proc/self/status";
+
+  constexpr std::size_t kChunkBytes = 4 * 1024 * 1024;
+  constexpr std::size_t kIterations = 32;
+  constexpr std::size_t kMaxGrowthKiB = 32 * 1024;
+  std::vector<uint8_t> external(kChunkBytes, 7);
+
+  const std::size_t rss_before_borrow = *rss_before_opt;
+  for (std::size_t i = 0; i < kIterations; ++i) {
+    cudaqx::tensor<uint8_t> t({kChunkBytes});
+    t.borrow(external.data(), {kChunkBytes});
+    ASSERT_EQ(t.at({0}), 7);
+  }
+  const auto rss_after_borrow = readProcessRssKiB();
+  ASSERT_TRUE(rss_after_borrow.has_value());
+  // Releasing initial buffers keeps RSS growth well below kIterations * 4 MiB.
+  EXPECT_LE(*rss_after_borrow, rss_before_borrow + kMaxGrowthKiB);
+
+  const std::size_t rss_before_take = *rss_after_borrow;
+  for (std::size_t i = 0; i < kIterations; ++i) {
+    cudaqx::tensor<uint8_t> t({kChunkBytes});
+    auto *owned = new uint8_t[kChunkBytes]();
+    owned[0] = 9;
+    t.take(owned, {kChunkBytes});
+    ASSERT_EQ(t.at({0}), 9);
+  }
+  const auto rss_after_take = readProcessRssKiB();
+  ASSERT_TRUE(rss_after_take.has_value());
+  // Releasing initial buffers on take() keeps RSS growth bounded as well.
+  EXPECT_LE(*rss_after_take, rss_before_take + kMaxGrowthKiB);
 }
