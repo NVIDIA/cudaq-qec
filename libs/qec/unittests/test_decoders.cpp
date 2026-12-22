@@ -3001,3 +3001,102 @@ TEST(SlidingWindowDecoder, LeavesOtherInnerDecodersUnchanged) {
       "sliding_window", crossing_window_model(true),
       crossing_window_params("strict_keys_decoder")));
 }
+
+TEST(SlidingWindowDecoder, BacksOutCommittedErrorsAcrossAllLayers) {
+  // Committed errors spanning >2 layers must be backed out of all later
+  // windows. Sorted 5x6 PCM: c0={0}, c1={0,2}, c2={1}, c3={2}, c4={3}, c5={4}.
+  cudaqx::tensor<uint8_t> pcm({5, 6});
+  pcm.at({0, 0}) = 1;
+  pcm.at({0, 1}) = 1;
+  pcm.at({2, 1}) = 1;
+  pcm.at({1, 2}) = 1;
+  pcm.at({2, 3}) = 1;
+  pcm.at({3, 4}) = 1;
+  pcm.at({4, 5}) = 1;
+  // Confirm the fixture satisfies sliding_window's topological sort contract.
+  ASSERT_TRUE(cudaq::qec::pcm_is_sorted(pcm, 1));
+
+  cudaqx::heterogeneous_map params;
+  params.insert("window_size", std::size_t{3});
+  params.insert("step_size", std::size_t{1});
+  params.insert("num_syndromes_per_round", std::size_t{1});
+  params.insert("inner_decoder_name", std::string("single_error_lut"));
+  params.insert("inner_decoder_params", cudaqx::heterogeneous_map{});
+
+  auto decoder = cudaq::qec::decoder::get("sliding_window",
+                                          sliding_window_init(pcm), params);
+  ASSERT_NE(decoder, nullptr);
+
+  // Inject c1 (rounds 0 and 2): window 0 commits c1, so windows 1 and 2 must
+  // see round 2 cancelled rather than committing a spurious c3 error.
+  const std::vector<cudaq::qec::float_t> syndrome = {1.0, 0.0, 1.0, 0.0, 0.0};
+  const std::vector<uint8_t> expected = {0, 1, 0, 0, 0, 0};
+
+  auto whole = decoder->decode(syndrome);
+  // Whole-block decode must converge and recover only c1.
+  ASSERT_TRUE(whole.converged);
+  std::vector<uint8_t> whole_hard;
+  cudaq::qec::convert_vec_soft_to_hard(whole.result, whole_hard);
+  EXPECT_EQ(whole_hard, expected);
+
+  // Streaming one detector layer per call must produce the same result.
+  cudaq::qec::decoder_result streamed;
+  for (const auto bit : syndrome)
+    streamed = decoder->decode(std::vector<cudaq::qec::float_t>{bit});
+  ASSERT_TRUE(streamed.converged);
+  std::vector<uint8_t> streamed_hard;
+  cudaq::qec::convert_vec_soft_to_hard(streamed.result, streamed_hard);
+  EXPECT_EQ(streamed_hard, expected);
+}
+
+TEST(SlidingWindowDecoder, RejectsInterWindowColumnGap) {
+  // Reject an uncovered straddling column between adjacent non-empty windows.
+  // Sorted 2x3 PCM: c0={0}, c1={0,1}, c2={1}.
+  cudaqx::tensor<uint8_t> pcm({2, 3});
+  pcm.at({0, 0}) = 1;
+  pcm.at({0, 1}) = 1;
+  pcm.at({1, 1}) = 1;
+  pcm.at({1, 2}) = 1;
+  ASSERT_TRUE(cudaq::qec::pcm_is_sorted(pcm, 1));
+
+  cudaqx::heterogeneous_map params;
+  params.insert("window_size", std::size_t{1});
+  params.insert("step_size", std::size_t{1});
+  params.insert("num_syndromes_per_round", std::size_t{1});
+  params.insert("straddle_start_round", false);
+  params.insert("straddle_end_round", false);
+  params.insert("inner_decoder_name", std::string("single_error_lut"));
+  params.insert("inner_decoder_params", cudaqx::heterogeneous_map{});
+
+  // Assert invalid_argument because c1 sits between window 0 [0,0] and
+  // window 1 [2,2].
+  EXPECT_THROW(cudaq::qec::decoder::get("sliding_window",
+                                        sliding_window_init(pcm), params),
+               std::invalid_argument);
+}
+
+TEST(SlidingWindowDecoder, RejectsNonMonotonicWindowFirstColumn) {
+  // Reject adjacent windows whose first column decreases (commit underflow).
+  // Sorted 4x3 PCM: c0={1,3}, c1={2}, c2={3}.
+  cudaqx::tensor<uint8_t> pcm({4, 3});
+  pcm.at({1, 0}) = 1;
+  pcm.at({3, 0}) = 1;
+  pcm.at({2, 1}) = 1;
+  pcm.at({3, 2}) = 1;
+  ASSERT_TRUE(cudaq::qec::pcm_is_sorted(pcm, 1));
+
+  cudaqx::heterogeneous_map params;
+  params.insert("window_size", std::size_t{3});
+  params.insert("step_size", std::size_t{1});
+  params.insert("num_syndromes_per_round", std::size_t{1});
+  params.insert("straddle_start_round", false);
+  params.insert("straddle_end_round", false);
+  params.insert("inner_decoder_name", std::string("single_error_lut"));
+  params.insert("inner_decoder_params", cudaqx::heterogeneous_map{});
+
+  // Assert invalid_argument because window 0 starts at column 1 while window 1
+  // starts at column 0.
+  EXPECT_THROW(cudaq::qec::decoder::get("sliding_window",
+                                        sliding_window_init(pcm), params),
+               std::invalid_argument);
+}
