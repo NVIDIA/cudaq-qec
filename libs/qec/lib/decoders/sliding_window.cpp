@@ -209,6 +209,8 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
       observable_columns =
           get_inputs().observable_flips_matrix().to_nested_csc();
   }
+  std::size_t prev_first_column = 0;
+  std::size_t prev_last_column = 0;
   for (std::size_t w = 0; w < num_windows; ++w) {
     std::size_t start_round = w * step_size;
     std::size_t end_round = start_round + window_size - 1;
@@ -243,6 +245,15 @@ sliding_window::sliding_window(cudaq::qec::decoder_init inputs,
                       "the number of columns in H_round ({})",
                       last_column - first_column + 1, H_round.shape()[1]));
     }
+    if (w > 0 && (first_column < prev_first_column ||
+                  first_column > prev_last_column + 1)) {
+      throw std::invalid_argument(fmt::format(
+          "sliding_window constructor: window {} first_column ({}) must be in "
+          "[{}, {}] to follow window {} columns without gaps or regression",
+          w, first_column, prev_first_column, prev_last_column + 1, w - 1));
+    }
+    prev_first_column = first_column;
+    prev_last_column = last_column;
 
     auto inner_O = sparse_binary_matrix::from_csr(
         0, H_round.shape()[1], std::vector<std::uint32_t>{0}, {});
@@ -478,25 +489,22 @@ bool sliding_window::decode_window(cancellation_token tok) {
             window_results[s][c];
       }
     }
-    // Back out committed errors from the next window's syndrome by flipping
-    // the rows where the corresponding H columns have a 1. Read directly off
-    // the canonical CSC arrays.
+    // Back out committed errors from all subsequent detector layers by flipping
+    // every row at or past the next window's start where H has a 1. Read
+    // directly off the canonical CSC arrays.
     std::size_t syndrome_start_next_window =
         layout.round_start((w + 1) * step_size);
-    std::size_t syndrome_end_next_window =
-        layout.round_start((w + 1) * step_size + 1) - 1;
     const auto &h_ptr = this->H.ptr();
     const auto &h_indices = this->H.indices();
     for (std::size_t s = 0; s < batch_size; ++s) {
       for (std::size_t c = 0; c < num_to_commit; ++c) {
         if (rw_results[s].result[c + this_window_first_column]) {
-          // Flip next-round syndrome bits where PCM has a 1 in this column.
+          // Flip future syndrome bits where PCM has a 1 in this column.
           const auto pcm_col_ix =
               static_cast<std::size_t>(c + this_window_first_column);
           for (auto p = h_ptr[pcm_col_ix]; p < h_ptr[pcm_col_ix + 1]; ++p) {
             const auto r = h_indices[p];
-            if (r >= syndrome_start_next_window &&
-                r <= syndrome_end_next_window)
+            if (r >= syndrome_start_next_window)
               syndrome_mods[s][r] = syndrome_mods[s][r] ^ true;
           }
         }
