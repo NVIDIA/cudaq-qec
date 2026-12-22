@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
+#include <limits>
+#include <stdexcept>
 
 using cudaq::qec::operation;
 
@@ -36,6 +38,19 @@ surface_role role_for_parity(sc_orientation orientation, bool odd_parity) {
     throw std::runtime_error("Unhandled surface-code orientation.");
   return (x_on_even_parity != odd_parity) ? surface_role::amx
                                           : surface_role::amz;
+}
+
+uint32_t validate_surface_code_distance(std::size_t distance) {
+  if (distance < 3 || distance % 2 == 0)
+    throw std::invalid_argument(
+        "[surface_code] distance must be an odd integer >= 3 (got " +
+        std::to_string(distance) + ").");
+  constexpr std::size_t max_distance = std::numeric_limits<uint32_t>::max() - 1;
+  if (distance > max_distance)
+    throw std::invalid_argument(
+        "[surface_code] distance exceeds supported range (got " +
+        std::to_string(distance) + ").");
+  return static_cast<uint32_t>(distance);
 }
 
 } // namespace
@@ -206,8 +221,9 @@ void stabilizer_grid::generate_stabilizers() {
 stabilizer_grid::stabilizer_grid() {}
 
 stabilizer_grid::stabilizer_grid(uint32_t distance, sc_orientation orientation)
-    : distance(distance), grid_length(distance + 1), orientation_(orientation),
-      roles(grid_length * grid_length) {
+    : distance(validate_surface_code_distance(distance)),
+      grid_length(this->distance + 1), orientation_(orientation),
+      roles(static_cast<std::size_t>(grid_length) * grid_length) {
   // generate a 2d grid of roles
   generate_grid_roles();
   // now use grid to set coord
@@ -549,9 +565,10 @@ surface_code::surface_code(const heterogeneous_map &options) : code() {
     throw std::runtime_error(
         "[surface_code] distance not provided. distance must be provided via "
         "qec::get_code(..., options) options map.");
-  distance = options.get<std::size_t>("distance");
+  distance =
+      validate_surface_code_distance(options.get<std::size_t>("distance"));
   grid = stabilizer_grid(
-      distance,
+      static_cast<uint32_t>(distance),
       sc_orientation_from_str(options.get<std::string>("orientation", "ZH")));
 
   m_stabilizers = grid.get_spin_op_stabilizers();

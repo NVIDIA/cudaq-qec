@@ -163,7 +163,7 @@ public:
   /// support on
   std::vector<std::vector<size_t>> z_stabilizers;
 
-  /// @brief Construct the grid from the code's distance
+  /// @brief Construct the grid from the code's distance (odd integer >= 3)
   stabilizer_grid(uint32_t distance,
                   sc_orientation orientation = sc_orientation::ZH);
   /// @brief Empty constructor
@@ -337,7 +337,7 @@ protected:
   std::size_t get_num_z_stabilizers() const override;
 
 public:
-  /// @brief Constructor for the surface_code
+  /// @brief Constructor for the surface_code (requires odd distance >= 3)
   surface_code(const heterogeneous_map &);
   // Grid constructor would be useful
 

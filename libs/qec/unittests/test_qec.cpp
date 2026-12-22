@@ -11,6 +11,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 
@@ -2626,4 +2627,28 @@ TEST(PluginLoaderTester, LoadAndUnloadTestPluginFixture) {
   ASSERT_TRUE(static_cast<bool>(std::getline(in, line)));
   EXPECT_EQ(line, "closed");
   fs::remove_all(tmp_dir);
+}
+
+// Reject distances < 3 and even distances in stabilizer_grid and surface_code.
+// Each EXPECT_THROW verifies std::invalid_argument on invalid distances.
+TEST(SurfaceCodeTester, RejectsEvenAndUnitDistances) {
+  for (const std::uint32_t distance : {1u, 2u, 4u}) {
+    SCOPED_TRACE("distance=" + std::to_string(distance));
+    EXPECT_THROW((void)stabilizer_grid(distance), std::invalid_argument);
+    EXPECT_THROW(cudaq::qec::get_code(
+                     "surface_code",
+                     cudaqx::heterogeneous_map{
+                         {"distance", static_cast<std::size_t>(distance)}}),
+                 std::invalid_argument);
+  }
+}
+
+// Reject distance 0 in stabilizer_grid and surface_code at construction.
+// Each EXPECT_THROW verifies std::invalid_argument instead of hanging.
+TEST(SurfaceCodeTester, RejectsZeroDistance) {
+  EXPECT_THROW(stabilizer_grid(0u), std::invalid_argument);
+  EXPECT_THROW(cudaq::qec::get_code(
+                   "surface_code",
+                   cudaqx::heterogeneous_map{{"distance", std::size_t{0}}}),
+               std::invalid_argument);
 }
