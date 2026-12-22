@@ -137,3 +137,24 @@ def test_count_d3():
     assert isinstance(obs, list)
     assert len(stabs) == 8
     assert len(obs) == 2
+
+
+# Reject distances < 3 and even distances in stabilizer_grid and surface_code.
+# Each pytest.raises(ValueError) verifies invalid distances fail cleanly.
+def test_rejects_even_and_unit_distances():
+    for distance in (1, 2, 4):
+        with pytest.raises(ValueError):
+            qec.stabilizer_grid(distance)
+        with pytest.raises(ValueError):
+            qec.stabilizer_grid(distance, "XV")
+        with pytest.raises(ValueError):
+            qec.get_code("surface_code", distance=distance)
+
+
+# Verify stabilizer_grid and surface_code reject distance 0 at construction.
+# Each pytest.raises(ValueError) asserts clean validation instead of hanging.
+def test_rejects_zero_distance():
+    with pytest.raises(ValueError):
+        qec.stabilizer_grid(0)
+    with pytest.raises(ValueError):
+        qec.get_code("surface_code", distance=0)
