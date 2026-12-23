@@ -1360,5 +1360,61 @@ def test_dem_chunks_to_pcm_returns_a_scipy_matrix():
                           dem.detector_error_matrix)
 
 
+def test_pcm_extend_to_n_rounds_leading_zero_columns():
+    # Sorted PCM with a leading zero column followed by two 2x2 identity rounds.
+    H = np.array(
+        [
+            [0, 1, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+            [0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 1],
+        ],
+        dtype=np.uint8,
+    )
+    assert qec.pcm_is_sorted(H, 2)
+    H_new, column_list = qec.pcm_extend_to_n_rounds(H, 2, 4)
+    # Expect leading zero column excluded from both H_new and column_list.
+    assert H_new.shape == (8, 8)
+    assert np.array_equal(H_new, np.eye(8, dtype=np.uint8))
+    assert column_list == [1, 2, 3, 4, 3, 4, 3, 4]
+
+
+def test_pcm_extend_to_n_rounds_empty_rounds():
+    # All-zero sorted PCM has no non-empty repeating pattern and must raise.
+    H_zero = np.zeros((4, 2), dtype=np.uint8)
+    assert qec.pcm_is_sorted(H_zero, 2)
+    with pytest.raises(ValueError):
+        qec.pcm_extend_to_n_rounds(H_zero, 2, 4)
+
+    # Two empty leading rounds before two identical non-empty rounds must
+    # extend the non-empty pattern while preserving the empty prefix.
+    H_prefix = np.zeros((8, 4), dtype=np.uint8)
+    H_prefix[4:, :] = np.eye(4, dtype=np.uint8)
+    assert qec.pcm_is_sorted(H_prefix, 2)
+    H_new, column_list = qec.pcm_extend_to_n_rounds(H_prefix, 2, 5)
+    assert H_new.shape == (10, 6)
+    assert column_list == [0, 1, 2, 3, 2, 3]
+    expected = np.zeros((10, 6), dtype=np.uint8)
+    expected[4:, :] = np.eye(6, dtype=np.uint8)
+    assert np.array_equal(H_new, expected)
+
+
+def test_pcm_extend_to_n_rounds_invalid_inputs():
+    H = np.eye(4, dtype=np.uint8)
+    # Zero syndromes per round must raise ValueError instead of crashing.
+    with pytest.raises(ValueError):
+        qec.pcm_extend_to_n_rounds(H, 0, 4)
+
+    # Non-divisible row count must raise ValueError.
+    H_nd = np.eye(5, dtype=np.uint8)
+    assert qec.pcm_is_sorted(H_nd, 2)
+    with pytest.raises(ValueError):
+        qec.pcm_extend_to_n_rounds(H_nd, 2, 4)
+
+    # Target round count causing dimension overflow must raise ValueError.
+    with pytest.raises(ValueError):
+        qec.pcm_extend_to_n_rounds(H, 2, 0x80000002)
+
+
 if __name__ == "__main__":
     pytest.main()

@@ -2627,3 +2627,139 @@ TEST(PluginLoaderTester, LoadAndUnloadTestPluginFixture) {
   EXPECT_EQ(line, "closed");
   fs::remove_all(tmp_dir);
 }
+
+// Sorted PCMs with leading zero columns must exclude those columns from both
+// the extended matrix and the returned column map.
+TEST(PCMUtilsTester, ExtendPCMWithLeadingZeroColumns) {
+  cudaqx::tensor<uint8_t> pcm({4, 5});
+  std::vector<uint8_t> data = {
+      0, 1, 0, 0, 0, //
+      0, 0, 1, 0, 0, //
+      0, 0, 0, 1, 0, //
+      0, 0, 0, 0, 1, //
+  };
+  pcm.copy(data.data(), {4, 5});
+  // Verify the leading zero column satisfies the sorted PCM precondition.
+  ASSERT_TRUE(cudaq::qec::pcm_is_sorted(pcm, /*num_syndromes_per_round=*/2));
+
+  auto [extended, columns] =
+      cudaq::qec::pcm_extend_to_n_rounds(pcm, /*num_syndromes_per_round=*/2,
+                                         /*n_rounds=*/4);
+  // Expect 4 rounds of 2 rows and 8 non-zero columns (dropping column 0).
+  EXPECT_EQ(extended.shape(), (std::vector<std::size_t>{8, 8}));
+  // Expect column_list to reference only the original non-zero columns 1..4.
+  EXPECT_EQ(columns, (std::vector<std::uint32_t>{1, 2, 3, 4, 3, 4, 3, 4}));
+  // Expect the extended matrix to be the 8x8 identity.
+  for (std::size_t r = 0; r < 8; ++r)
+    for (std::size_t c = 0; c < 8; ++c)
+      EXPECT_EQ(extended.at({r, c}), r == c ? 1u : 0u);
+}
+
+// Empty rounds must not match each other, while leading empty rounds before a
+// repeating non-empty pattern should be preserved during extension.
+TEST(PCMUtilsTester, ExtendPCMHandlesEmptyRounds) {
+  // All-zero sorted PCM has no non-empty repeating rounds and must be rejected.
+  cudaqx::tensor<uint8_t> all_zero({4, 2});
+  ASSERT_TRUE(
+      cudaq::qec::pcm_is_sorted(all_zero, /*num_syndromes_per_round=*/2));
+  EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(all_zero,
+                                                  /*num_syndromes_per_round=*/2,
+                                                  /*n_rounds=*/4),
+               std::invalid_argument);
+
+  // Two empty leading rounds followed by two identical non-empty rounds.
+  cudaqx::tensor<uint8_t> leading_empty({8, 4});
+  std::vector<uint8_t> data = {
+      0, 0, 0, 0, //
+      0, 0, 0, 0, //
+      0, 0, 0, 0, //
+      0, 0, 0, 0, //
+      1, 0, 0, 0, //
+      0, 1, 0, 0, //
+      0, 0, 1, 0, //
+      0, 0, 0, 1, //
+  };
+  leading_empty.copy(data.data(), {8, 4});
+  ASSERT_TRUE(
+      cudaq::qec::pcm_is_sorted(leading_empty, /*num_syndromes_per_round=*/2));
+
+  auto [extended, columns] = cudaq::qec::pcm_extend_to_n_rounds(
+      leading_empty, /*num_syndromes_per_round=*/2, /*n_rounds=*/5);
+  // Expect 2 empty rounds plus 3 non-empty rounds: 10 rows and 6 columns.
+  EXPECT_EQ(extended.shape(), (std::vector<std::size_t>{10, 6}));
+  // Expect column indices from the two non-empty rounds, repeating the second.
+  EXPECT_EQ(columns, (std::vector<std::uint32_t>{0, 1, 2, 3, 2, 3}));
+  // Expect rows 0..3 to stay zero and rows 4..9 to form the 6x6 identity.
+  for (std::size_t r = 0; r < 10; ++r)
+    for (std::size_t c = 0; c < 6; ++c)
+      EXPECT_EQ(extended.at({r, c}), (r >= 4 && r - 4 == c) ? 1u : 0u);
+}
+
+// Passing num_syndromes_per_round == 0 must throw std::invalid_argument
+// instead of dividing by zero.
+TEST(PCMUtilsTester, ExtendPCMRejectsZeroSyndromesPerRound) {
+  cudaqx::tensor<uint8_t> pcm({4, 4});
+  std::vector<uint8_t> data = {
+      1, 0, 0, 0, //
+      0, 1, 0, 0, //
+      0, 0, 1, 0, //
+      0, 0, 0, 1, //
+  };
+  pcm.copy(data.data(), {4, 4});
+  // Expect invalid_argument when num_syndromes_per_round is zero.
+  EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(pcm,
+                                                  /*num_syndromes_per_round=*/0,
+                                                  /*n_rounds=*/4),
+               std::invalid_argument);
+}
+
+// Non-2D tensors, non-divisible row counts, out-of-range round widths, and
+// overflowing extended dimensions must throw std::invalid_argument.
+TEST(PCMUtilsTester, ExtendPCMRejectsBadShapeAndOverflow) {
+  // Rank-0 and rank-1 tensors must be rejected before indexing shape().
+  cudaqx::tensor<uint8_t> rank0;
+  EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(rank0, 2, 4),
+               std::invalid_argument);
+  cudaqx::tensor<uint8_t> rank1({4});
+  EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(rank1, 2, 4),
+               std::invalid_argument);
+
+  // Row count not divisible by num_syndromes_per_round must be rejected.
+  cudaqx::tensor<uint8_t> non_divisible({5, 5});
+  std::vector<uint8_t> nd_data = {
+      1, 0, 0, 0, 0, //
+      0, 1, 0, 0, 0, //
+      0, 0, 1, 0, 0, //
+      0, 0, 0, 1, 0, //
+      0, 0, 0, 0, 1, //
+  };
+  non_divisible.copy(nd_data.data(), {5, 5});
+  ASSERT_TRUE(
+      cudaq::qec::pcm_is_sorted(non_divisible, /*num_syndromes_per_round=*/2));
+  EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(non_divisible, 2, 4),
+               std::invalid_argument);
+
+  // Valid 2-round identity PCM used for width and size overflow checks.
+  cudaqx::tensor<uint8_t> pcm({4, 4});
+  std::vector<uint8_t> id_data = {
+      1, 0, 0, 0, //
+      0, 1, 0, 0, //
+      0, 0, 1, 0, //
+      0, 0, 0, 1, //
+  };
+  pcm.copy(id_data.data(), {4, 4});
+
+  // Round width above uint32_t max must be rejected rather than truncated.
+  if constexpr (sizeof(std::size_t) > sizeof(std::uint32_t)) {
+    const std::size_t too_wide =
+        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1;
+    EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(pcm, too_wide, 4),
+                 std::invalid_argument);
+  }
+
+  // Target round count whose extended dimensions overflow must be rejected.
+  EXPECT_THROW(cudaq::qec::pcm_extend_to_n_rounds(pcm,
+                                                  /*num_syndromes_per_round=*/2,
+                                                  /*n_rounds=*/0x80000002u),
+               std::invalid_argument);
+}
