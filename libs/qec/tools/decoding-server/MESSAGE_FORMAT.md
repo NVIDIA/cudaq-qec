@@ -223,8 +223,8 @@ message must keep `decoder_id` at offset 24.
 | `BAD_REQUEST` | 2 | Bad magic, unknown `function_id`, or the per-RPC checks above |
 | `INTERNAL_ERROR` | 3 | Decoder exception, or latched enqueue failure |
 | `NOT_READY` | 4 | A read before its result is ready; retry |
-| `BUSY` | 5 | Reserved; not emitted by the current server |
-| `SYNDROMES_DROPPED` | 6 | Reserved; not emitted by the current server |
+| `BUSY` | 5 | `enqueue_syndromes` only, and only with `async_enqueue_wait_us` set to 0 or more: the decoder's input queue stayed full for that long and this round was not accepted |
+| `SYNDROMES_DROPPED` | 6 | This shot's input is incomplete: an earlier round was answered `BUSY`, or (with `require_sequential_counter: true`) a request's `counter` was not the previous one plus one. Further rounds are not accepted and no result exists until `reset_decoder` |
 
 `arg_len` is validated as a lower bound; trailing bytes beyond the payload are
 ignored. Senders should still emit exact lengths.

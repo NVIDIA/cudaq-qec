@@ -1943,6 +1943,11 @@ bool decoding_task_graph::enqueue_syndrome(const uint8_t *syndrome,
                                cuda_device_id().value_or(-1));
 }
 
+void decoding_task_graph::set_async_enqueue_wait_us(std::int64_t wait_us) {
+  impl_->async_streaming.enqueue_wait_us.store(wait_us,
+                                               std::memory_order_relaxed);
+}
+
 const uint8_t *decoding_task_graph::get_obs_corrections() const {
   if (impl_->async_streaming.enabled) {
     impl_->synchronize_async_streaming();

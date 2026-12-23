@@ -144,6 +144,8 @@ void SessionRegistry::load_from_config(const multi_decoder_config &config,
                                                     want_device_graph,
                                                     mapping_table));
     }
+    sessions_.at(id)->require_sequential_counter =
+        dc.require_sequential_counter;
   }
 
   if (warn_serving)

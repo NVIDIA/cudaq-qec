@@ -878,6 +878,8 @@ decoding_task_graph::assemble(std::unique_ptr<impl> i,
                                options.async_coordinator_cpu,
                                options.async_spin_pause_iters);
     i->async_streaming.enabled = true;
+    i->async_streaming.enqueue_wait_us.store(options.async_enqueue_wait_us,
+                                             std::memory_order_relaxed);
     // Worker settings apply to asynchronous graphs only: the pool's owned
     // threads run fires there, and the coordinator is the calling thread.
     if (options.async_num_workers) {

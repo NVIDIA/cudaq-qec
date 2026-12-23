@@ -271,6 +271,15 @@ struct decoder_config {
   };
   std::optional<task_graph_spec> task_graph;
 
+  /// Server-side input integrity check for this decoder. When true, the
+  /// `counter` of each enqueue_syndromes request must be exactly one more
+  /// than the previous accepted request's; the first request after start-up,
+  /// reset_decoder, or a result read with reset sets the base. A gap,
+  /// repeat or reordering means the stream is no longer the one that was
+  /// sent: the shot is marked dropped and answered SYNDROMES_DROPPED until
+  /// reset. Default false: `counter` stays an unchecked application tag.
+  bool require_sequential_counter = false;
+
   bool operator==(const decoder_config &) const = default;
 
   /// The decoder type used for schema lookup and custom-args handling.

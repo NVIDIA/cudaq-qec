@@ -842,6 +842,128 @@ TEST(DecodingSessionInline, AsyncGraphCountsEveryCompletedOperationInABurst) {
   EXPECT_EQ(tx[sizeof(RPCResponse)] & 1u, 1u);
 }
 
+// Overload policy (zero wait budget) through the RPC surface: the round that
+// finds the asynchronous queue full is answered BUSY at once, the rest of that
+// shot and its result read are answered SYNDROMES_DROPPED, and a reset starts a
+// clean shot that decodes normally. Nothing here waits on the slow decoder
+// except the reset.
+TEST(DecodingSessionInline, AsyncGraphAnswersBusyThenDroppedUntilReset) {
+  auto [session, decoder] = make_graph_session(/*async_streaming=*/true);
+  session->graph->set_async_enqueue_wait_us(0);
+  decoder->decode_delay = std::chrono::milliseconds(50);
+  std::vector<uint8_t> tx(64, 0);
+  const auto status_of = [&tx] {
+    RPCResponse response;
+    std::memcpy(&response, tx.data(), sizeof(response));
+    return static_cast<RpcStatus>(response.status);
+  };
+
+  // Each two-bit call is one record and one 50 ms decode, so the queue fills
+  // long before the first decode returns.
+  uint32_t rid = 1;
+  bool busy = false;
+  const auto start = std::chrono::steady_clock::now();
+  for (; rid <= 200 && !busy; ++rid) {
+    auto request = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                                 make_enqueue_payload(2 * (rid - 1), {1, 0}));
+    session->handle_enqueue(request.data(), tx.data(), request.size());
+    if (status_of() == RpcStatus::BUSY)
+      busy = true;
+    else
+      expect_tx_status(tx, RpcStatus::OK, rid);
+  }
+  ASSERT_TRUE(busy) << "the queue never reported full";
+  EXPECT_GT(rid, 2u);
+  // The refusal is immediate: far sooner than the queued decodes could drain.
+  EXPECT_LT(std::chrono::steady_clock::now() - start,
+            std::chrono::milliseconds(40));
+
+  auto later = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                             make_enqueue_payload(2 * rid, {1, 0}));
+  session->handle_enqueue(later.data(), tx.data(), later.size());
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, rid);
+  ++rid;
+
+  auto read = make_cqr_slot(kGetCorrectionsFunctionId, rid,
+                            make_get_corrections_payload(1, false));
+  session->handle_get_corrections(read.data(), tx.data(), read.size());
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, rid);
+  ++rid;
+  EXPECT_GE(session->drop_count.load(), 2u);
+  EXPECT_EQ(session->error_count.load(), 0u);
+
+  decoder->decode_delay = std::chrono::milliseconds(0);
+  auto rst = make_cqr_slot(kResetDecoderFunctionId, rid, make_reset_payload());
+  session->handle_reset(rst.data(), tx.data(), rst.size());
+  expect_tx_status(tx, RpcStatus::OK, rid);
+  ++rid;
+
+  auto clean = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                             make_enqueue_payload(0, {1, 0}));
+  session->handle_enqueue(clean.data(), tx.data(), clean.size());
+  expect_tx_status(tx, RpcStatus::OK, rid);
+  ++rid;
+  auto reread = make_cqr_slot(kGetCorrectionsFunctionId, rid,
+                              make_get_corrections_payload(1, false));
+  session->handle_get_corrections(reread.data(), tx.data(), reread.size());
+  expect_tx_status(tx, RpcStatus::OK, rid);
+  EXPECT_EQ(tx[sizeof(RPCResponse)] & 1u, 1u);
+}
+
+// Input integrity (require_sequential_counter): a request whose counter is
+// not the previous one plus one means a round never arrived. The session
+// refuses the shot with SYNDROMES_DROPPED instead of decoding a stream with a
+// hole in it and reporting OK. Off by default: any counter is accepted.
+TEST(DecodingSessionInline, CounterGapMarksTheShotDroppedWhenRequired) {
+  std::vector<uint8_t> tx(64, 0);
+  const auto enqueue = [&tx](DecodingSession &session, uint32_t rid,
+                             uint64_t counter) {
+    auto request = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                                 make_enqueue_payload(counter, {1, 0}));
+    session.handle_enqueue(request.data(), tx.data(), request.size());
+  };
+
+  { // Default: the counter is an unchecked application tag.
+    auto [session, decoder] = make_graph_session();
+    enqueue(*session, 1, 7);
+    expect_tx_status(tx, RpcStatus::OK, 1);
+    enqueue(*session, 2, 99);
+    expect_tx_status(tx, RpcStatus::OK, 2);
+    EXPECT_EQ(session->drop_count.load(), 0u);
+  }
+
+  auto [session, decoder] = make_graph_session();
+  session->require_sequential_counter = true;
+  enqueue(*session, 1, 7); // any base
+  expect_tx_status(tx, RpcStatus::OK, 1);
+  // A result read with reset ends the shot: the next request sets a new base.
+  auto consume = make_cqr_slot(kGetCorrectionsFunctionId, 2,
+                               make_get_corrections_payload(1, true));
+  session->handle_get_corrections(consume.data(), tx.data(), consume.size());
+  expect_tx_status(tx, RpcStatus::OK, 2);
+  enqueue(*session, 1, 40);
+  expect_tx_status(tx, RpcStatus::OK, 1);
+  enqueue(*session, 2, 41);
+  expect_tx_status(tx, RpcStatus::OK, 2);
+  enqueue(*session, 3, 43); // 42 never arrived
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 3);
+  enqueue(*session, 4, 44);
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 4);
+  auto read = make_cqr_slot(kGetCorrectionsFunctionId, 5,
+                            make_get_corrections_payload(1, false));
+  session->handle_get_corrections(read.data(), tx.data(), read.size());
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 5);
+  EXPECT_EQ(session->drop_count.load(), 2u);
+
+  auto rst = make_cqr_slot(kResetDecoderFunctionId, 6, make_reset_payload());
+  session->handle_reset(rst.data(), tx.data(), rst.size());
+  expect_tx_status(tx, RpcStatus::OK, 6);
+  enqueue(*session, 7, 0); // a reset starts a new sequence at any base
+  expect_tx_status(tx, RpcStatus::OK, 7);
+  enqueue(*session, 8, 0); // a repeat is as wrong as a gap
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 8);
+}
+
 TEST(DecodingSessionCreate, NullTaskGraphFailsCreate) {
   EXPECT_THROW(DecodingSession::create(
                    std::unique_ptr<cudaq::qec::decoding_task_graph>{}),

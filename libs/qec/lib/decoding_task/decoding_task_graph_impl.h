@@ -311,6 +311,10 @@ struct decoding_task_graph::impl {
   // Queue, lifecycle, and reader-publication state shared between the async
   // producer, coordinator, and result accessors.
   struct async_streaming_state {
+    /// Overload policy: microseconds a non-FINAL enqueue may wait for room
+    /// in a full queue before it is refused; negative waits indefinitely
+    /// (see decoding_task_graph::set_async_enqueue_wait_us).
+    std::atomic<std::int64_t> enqueue_wait_us{-1};
     struct slot {
       std::vector<uint8_t> syndrome;
       std::size_t len = 0;
@@ -515,6 +519,11 @@ struct decoding_task_graph::impl {
                              std::optional<round_type> type);
   /// Wait until one bounded queue slot becomes available.
   void wait_for_async_enqueue_slot();
+  /// As wait_for_async_enqueue_slot(), but gives up at \p deadline. Returns
+  /// whether a slot opened. Polls rather than parks: the budget is a
+  /// real-time bound, and a park's wake latency could overshoot it.
+  bool wait_for_async_enqueue_slot_until(
+      std::chrono::steady_clock::time_point deadline);
   /// Refresh and return the stable reader-owned result snapshot.
   const task_graph_streaming_result &async_streaming_result() const;
   /// Copy and enqueue one public streaming input operation.

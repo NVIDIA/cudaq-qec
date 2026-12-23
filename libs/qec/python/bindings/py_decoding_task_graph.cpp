@@ -195,6 +195,8 @@ void bindDecodingTaskGraph(nb::module_ &mod) {
       .def(nb::init<>())
       .def_rw("async_streaming", &task_graph_options::async_streaming)
       .def_rw("async_queue_capacity", &task_graph_options::async_queue_capacity)
+      .def_rw("async_enqueue_wait_us",
+              &task_graph_options::async_enqueue_wait_us)
       .def_rw("async_coordinator_cpu",
               &task_graph_options::async_coordinator_cpu)
       .def_rw("async_spin_pause_iters",

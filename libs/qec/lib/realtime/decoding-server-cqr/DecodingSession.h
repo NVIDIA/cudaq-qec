@@ -46,7 +46,12 @@ using GraphResourcesPtr = std::unique_ptr<void, GraphResourcesDeleter>;
 /// serves its decoders from one dispatcher thread — enforced by a debug-only
 /// owner assert (owner_thread below).
 struct DecodingSession {
-  enum class ShotState { collecting, result_ready, failed };
+  // `dropped`: this shot's input is incomplete -- a round was refused because
+  // the decoder's input queue stayed full (async_enqueue_wait_us), or a request
+  // arrived out of sequence (require_sequential_counter). The shot cannot be
+  // decoded; further rounds and result reads answer SYNDROMES_DROPPED until
+  // reset_decoder.
+  enum class ShotState { collecting, result_ready, failed, dropped };
 
   // -- Decode endpoint and GPU resources --
   //
@@ -66,6 +71,12 @@ struct DecodingSession {
   // any later enqueue returns to collecting. It remains independent of
   // decoder_result::converged.
   ShotState shot_state = ShotState::collecting;
+
+  // Input integrity check (decoder_config::require_sequential_counter): the
+  // counter the next enqueue must carry, unset until a first request, a
+  // reset, or a result read with reset establishes the base.
+  bool require_sequential_counter = false;
+  std::optional<uint64_t> expected_counter;
   size_t accepted_syndromes = 0;
 
   // id -> round shape.  Never empty: create() installs the pass-through BULK
@@ -80,6 +91,9 @@ struct DecodingSession {
   std::atomic<uint64_t> get_logical_measurements_count{0};
   std::atomic<uint64_t> reset_count{0};
   std::atomic<uint64_t> error_count{0};
+  /// Enqueue requests not accepted because the shot is, or just became,
+  /// dropped (see ShotState::dropped).
+  std::atomic<uint64_t> drop_count{0};
   std::atomic<uint64_t> busy_count{0};
 
   /// Single-caller tripwire, armed in debug builds only (zero release-build

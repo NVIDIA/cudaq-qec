@@ -124,6 +124,14 @@ with ``async_streaming``, and each graph gets threads of its own.
        ``max_in_flight + 1`` window periods of its widest layer, so its
        windows decode at once while rounds arrive one per call; any other
        graph holds ``32``.
+   * - ``async_enqueue_wait_us``
+     - Overload policy: the longest ``enqueue_syndrome`` waits for room in a
+       full queue, in microseconds. Default ``-1``: wait indefinitely.
+       ``0`` refuses at once; a positive budget absorbs a short stall. A
+       refused round raises ``async_queue_full_error``; the decoding server
+       answers that round ``BUSY`` and the rest of the shot
+       ``SYNDROMES_DROPPED`` until the decoder is reset. A ``FINAL`` round
+       always waits.
 
 * Each ``enqueue_syndrome`` call is queued as a record; a windowed graph may
   split a long call into several. Records overlap: a later record

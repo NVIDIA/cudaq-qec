@@ -11147,6 +11147,86 @@ TEST(DecodingTaskGraph, AsyncStreamingCopiesInputAndAppliesBackpressure) {
             (std::vector<std::vector<float_t>>{{0}, {1}, {0}}));
 } // end - AsyncStreamingCopiesInputAndAppliesBackpressure
 
+// Overload policy with a zero wait budget: a BULK round that finds the bounded
+// queue full is refused at once with async_queue_full_error instead of
+// parking the producer. The refused round never reaches the decoder and FINAL
+// still waits for room.
+TEST(DecodingTaskGraph, AsyncStreamingRejectsWhenFullIfRequested) {
+  auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+  auto graph = make_async_stream_probe_graph(
+      probe, {.async_streaming = true, .async_queue_capacity = 2});
+  graph->set_async_enqueue_wait_us(0);
+  uint8_t first = 0;
+  uint8_t second = 1;
+  uint8_t refused = 1;
+  uint8_t last = 0;
+
+  EXPECT_FALSE(graph->enqueue_syndrome(&first, 1));
+  ASSERT_TRUE(probe->wait_for_count(1));
+  EXPECT_FALSE(graph->enqueue_syndrome(&second, 1));
+
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_THROW(graph->enqueue_syndrome(&refused, 1), async_queue_full_error);
+  EXPECT_THROW(graph->enqueue_syndrome(&refused, 1, round_type::BULK),
+               async_queue_full_error);
+  EXPECT_LT(std::chrono::steady_clock::now() - start,
+            std::chrono::milliseconds(20));
+
+  auto final = std::async(std::launch::async, [&] {
+    return graph->enqueue_syndrome(&last, 1, round_type::FINAL);
+  });
+  EXPECT_EQ(final.wait_for(std::chrono::milliseconds(20)),
+            std::future_status::timeout);
+  probe->release();
+  EXPECT_TRUE(final.get());
+  EXPECT_EQ(probe->syndromes(),
+            (std::vector<std::vector<float_t>>{{0}, {1}, {0}}));
+} // end - AsyncStreamingRejectsWhenFullIfRequested
+
+// A positive wait budget absorbs a stall shorter than the budget (the round is
+// accepted once the decoder frees a slot) and refuses only after the budget
+// expires when the queue stays full.
+TEST(DecodingTaskGraph, AsyncStreamingWaitBudgetAbsorbsShortStalls) {
+  using namespace std::chrono;
+  { // Stall shorter than the budget: accepted, no error.
+    auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+    auto graph = make_async_stream_probe_graph(
+        probe, {.async_streaming = true,
+                .async_queue_capacity = 2,
+                .async_enqueue_wait_us = 2'000'000});
+    uint8_t bit = 0;
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    ASSERT_TRUE(probe->wait_for_count(1));
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    auto third = std::async(std::launch::async,
+                            [&] { return graph->enqueue_syndrome(&bit, 1); });
+    EXPECT_EQ(third.wait_for(milliseconds(20)), std::future_status::timeout);
+    probe->release();
+    EXPECT_FALSE(third.get());
+    EXPECT_TRUE(graph->enqueue_syndrome(&bit, 1, round_type::FINAL));
+    EXPECT_EQ(probe->syndromes().size(), 4u);
+  }
+  { // Queue still full when the budget expires: refused, and not before.
+    auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+    auto graph =
+        make_async_stream_probe_graph(probe, {.async_streaming = true,
+                                              .async_queue_capacity = 2,
+                                              .async_enqueue_wait_us = 30'000});
+    uint8_t bit = 0;
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    ASSERT_TRUE(probe->wait_for_count(1));
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    const auto start = steady_clock::now();
+    EXPECT_THROW(graph->enqueue_syndrome(&bit, 1), async_queue_full_error);
+    const auto waited = steady_clock::now() - start;
+    EXPECT_GE(waited, milliseconds(30));
+    EXPECT_LT(waited, milliseconds(500));
+    probe->release();
+    EXPECT_TRUE(graph->enqueue_syndrome(&bit, 1, round_type::FINAL));
+    EXPECT_EQ(probe->syndromes().size(), 3u);
+  }
+} // end - AsyncStreamingWaitBudgetAbsorbsShortStalls
+
 TEST(DecodingTaskGraph, AsyncStreamingPinsItsCoordinatorWhenRequested) {
 #if !defined(__linux__)
   GTEST_SKIP() << "coordinator CPU affinity is Linux-only";
