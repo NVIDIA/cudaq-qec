@@ -11255,6 +11255,38 @@ TEST(DecodingTaskGraph, AsyncStreamingHugeWaitBudgetDoesNotRefuse) {
   }
 } // end - AsyncStreamingHugeWaitBudgetDoesNotRefuse
 
+// Rounds that meet the wait deadline while the decoder is freeing slots: a
+// slot seen free is used even if the budget has just expired, and a refusal
+// leaves nothing behind. Whatever the interleaving, the decoder must see
+// exactly the accepted rounds, once each and in order.
+TEST(DecodingTaskGraph,
+     AsyncStreamingDeadlineBoundaryKeepsAcceptedRoundsExact) {
+  for (const std::int64_t budget :
+       {std::int64_t{0}, std::int64_t{1}, std::int64_t{20}}) {
+    auto probe = std::make_shared<async_stream_probe>();
+    auto graph =
+        make_async_stream_probe_graph(probe, {.async_streaming = true,
+                                              .async_queue_capacity = 2,
+                                              .async_enqueue_wait_us = budget});
+    std::vector<std::vector<float_t>> accepted;
+    std::size_t refused = 0;
+    for (std::uint32_t i = 0; i < 4000; ++i) {
+      const uint8_t bit = ((i * 2654435761u) >> 13) & 1u;
+      try {
+        EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+        accepted.push_back({static_cast<float_t>(bit)});
+      } catch (const async_queue_full_error &) {
+        ++refused;
+      }
+    }
+    const uint8_t last = 1;
+    EXPECT_TRUE(graph->enqueue_syndrome(&last, 1, round_type::FINAL));
+    accepted.push_back({1});
+    EXPECT_EQ(accepted.size() + refused, 4001u);
+    EXPECT_EQ(probe->syndromes(), accepted);
+  }
+} // end - AsyncStreamingDeadlineBoundaryKeepsAcceptedRoundsExact
+
 TEST(DecodingTaskGraph, AsyncStreamingPinsItsCoordinatorWhenRequested) {
 #if !defined(__linux__)
   GTEST_SKIP() << "coordinator CPU affinity is Linux-only";
