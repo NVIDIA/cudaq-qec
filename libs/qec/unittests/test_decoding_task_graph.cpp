@@ -6,6 +6,7 @@
 #include "allocation_counter.h"
 #include "task_graph_test_fixtures.h"
 #include "../lib/decoding_task/decoding_task_data_artifacts.h"
+#include "../lib/decoding_task/decoding_task_deadline_wait.h"
 #include "../lib/decoding_task/decoding_task_decode_window_node.h"
 #include "../lib/decoding_task/decoding_task_edge_value.h"
 #include "../lib/decoding_task/decoding_task_graph_utils.h"
@@ -11286,6 +11287,67 @@ TEST(DecodingTaskGraph,
     EXPECT_EQ(probe->syndromes(), accepted);
   }
 } // end - AsyncStreamingDeadlineBoundaryKeepsAcceptedRoundsExact
+
+// The enqueue wait budget on a scripted clock, one tick per clock read.
+// Documented contract: a round is refused only if the queue is still full
+// once the budget has run out, and a zero budget refuses at once.
+TEST(DecodingTaskGraph, EnqueueWaitDeadlineIsCheckedBeforeTheLastPoll) {
+  struct script {
+    int deadline = 0;
+    int free_at = 0; // first tick at which the queue has room
+    int tick = 0;
+    int polls = 0;
+    int polls_after_deadline = 0;
+    int relaxes = 0;
+    bool run() {
+      return poll_until_deadline(
+          [&] {
+            ++polls;
+            if (tick >= deadline)
+              ++polls_after_deadline;
+            return tick >= free_at;
+          },
+          [&] { return ++tick; }, deadline, [&] { ++relaxes; });
+    }
+  };
+  { // Room appears before the budget runs out: accepted.
+    script s{.deadline = 10, .free_at = 4};
+    EXPECT_TRUE(s.run());
+    EXPECT_EQ(s.polls, 4);
+    EXPECT_EQ(s.polls_after_deadline, 0);
+  }
+  { // Room appears exactly as the budget runs out: the queue is not "still
+    // full", so the round is accepted. A poll taken before the clock read
+    // would have refused it.
+    script s{.deadline = 10, .free_at = 10};
+    EXPECT_TRUE(s.run());
+    EXPECT_EQ(s.polls_after_deadline, 1);
+  }
+  { // Still full when the budget runs out: refused on one poll made at the
+    // deadline, with no further waiting.
+    script s{.deadline = 10, .free_at = 11};
+    EXPECT_FALSE(s.run());
+    EXPECT_EQ(s.polls, 10);
+    EXPECT_EQ(s.polls_after_deadline, 1);
+    EXPECT_EQ(s.relaxes, 9);
+  }
+  { // The clock jumps far past the deadline between polls (a descheduled
+    // producer): one poll decides, accepted if there is room by then.
+    script late{.deadline = 10, .free_at = 500, .tick = 999};
+    EXPECT_TRUE(late.run());
+    EXPECT_EQ(late.polls, 1);
+    script full{.deadline = 10, .free_at = 5000, .tick = 999};
+    EXPECT_FALSE(full.run());
+    EXPECT_EQ(full.polls, 1);
+    EXPECT_EQ(full.relaxes, 0);
+  }
+  { // Zero budget: refused at once, one poll and no waiting.
+    script s{.deadline = 0, .free_at = 3};
+    EXPECT_FALSE(s.run());
+    EXPECT_EQ(s.polls, 1);
+    EXPECT_EQ(s.relaxes, 0);
+  }
+} // end - EnqueueWaitDeadlineIsCheckedBeforeTheLastPoll
 
 TEST(DecodingTaskGraph, AsyncStreamingPinsItsCoordinatorWhenRequested) {
 #if !defined(__linux__)

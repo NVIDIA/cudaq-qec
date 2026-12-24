@@ -7,6 +7,7 @@
 ///
 /// Bounded asynchronous input processing for streaming decoding task graphs.
 
+#include "decoding_task_deadline_wait.h"
 #include "decoding_task_graph_impl.h"
 #include "../hardware_guards.h"
 #include "cudaq/qec/logger.h"
@@ -576,26 +577,29 @@ void decoding_task_graph::impl::wait_for_async_enqueue_slot() {
   }
 }
 
-// Bounded form of wait_for_async_enqueue_slot() for the overload policy.
+// Bounded form of wait_for_async_enqueue_slot() for the overload policy. The
+// queue is looked at once more after the deadline has passed, so a refusal
+// always rests on a queue seen full at or after the deadline.
 bool decoding_task_graph::impl::wait_for_async_enqueue_slot_until(
     std::chrono::steady_clock::time_point deadline) {
   auto &g = *this;
   auto &state = g.async_streaming;
-  while (true) {
-    g.rethrow_async_stream_error();
-    if (!state.active.load(std::memory_order_acquire) ||
-        !state.accepting.load(std::memory_order_acquire)) {
-      throw std::logic_error(
-          "wait_for_async_enqueue_slot_until: no accepting session is active");
-    }
-    const uint64_t submitted = state.submitted.load(std::memory_order_acquire);
-    const uint64_t completed = state.completed.load(std::memory_order_acquire);
-    if (submitted - completed < state.capacity)
-      return true;
-    if (std::chrono::steady_clock::now() >= deadline)
-      return false;
-    CUDAQ_REALTIME_CPU_RELAX();
-  }
+  return poll_until_deadline(
+      [&] {
+        g.rethrow_async_stream_error();
+        if (!state.active.load(std::memory_order_acquire) ||
+            !state.accepting.load(std::memory_order_acquire)) {
+          throw std::logic_error("wait_for_async_enqueue_slot_until: no "
+                                 "accepting session is active");
+        }
+        const uint64_t submitted =
+            state.submitted.load(std::memory_order_acquire);
+        const uint64_t completed =
+            state.completed.load(std::memory_order_acquire);
+        return submitted - completed < state.capacity;
+      },
+      [] { return std::chrono::steady_clock::now(); }, deadline,
+      [] { CUDAQ_REALTIME_CPU_RELAX(); });
 }
 
 // Existing result accessors require a coherent stable reference rather than a
