@@ -665,6 +665,15 @@ bool decoding_task_graph::impl::enqueue_syndrome_async(
         }
         if (!full_since)
           full_since = std::chrono::steady_clock::now();
+        // A budget the clock cannot represent is an unbounded wait: adding it
+        // would overflow the deadline into the past and refuse at once.
+        const auto headroom =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::time_point::max() - *full_since);
+        if (wait_us >= headroom.count()) {
+          wait_for_async_enqueue_slot();
+          continue;
+        }
         if (!wait_for_async_enqueue_slot_until(
                 *full_since + std::chrono::microseconds(wait_us)))
           throw async_queue_full_error();

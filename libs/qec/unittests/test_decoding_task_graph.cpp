@@ -43,6 +43,7 @@
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -11226,6 +11227,33 @@ TEST(DecodingTaskGraph, AsyncStreamingWaitBudgetAbsorbsShortStalls) {
     EXPECT_EQ(probe->syndromes().size(), 3u);
   }
 } // end - AsyncStreamingWaitBudgetAbsorbsShortStalls
+
+// A wait budget too large to add to the clock must behave as an unbounded
+// wait. Computing "now + budget" for such a value overflows the deadline into
+// the past, which would refuse the round at once.
+TEST(DecodingTaskGraph, AsyncStreamingHugeWaitBudgetDoesNotRefuse) {
+  using namespace std::chrono;
+  for (const std::int64_t budget :
+       {std::numeric_limits<std::int64_t>::max(),
+        std::numeric_limits<std::int64_t>::max() / 1000 + 1}) {
+    auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+    auto graph =
+        make_async_stream_probe_graph(probe, {.async_streaming = true,
+                                              .async_queue_capacity = 2,
+                                              .async_enqueue_wait_us = budget});
+    uint8_t bit = 0;
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    ASSERT_TRUE(probe->wait_for_count(1));
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    auto third = std::async(std::launch::async,
+                            [&] { return graph->enqueue_syndrome(&bit, 1); });
+    EXPECT_EQ(third.wait_for(milliseconds(20)), std::future_status::timeout);
+    probe->release();
+    EXPECT_FALSE(third.get());
+    EXPECT_TRUE(graph->enqueue_syndrome(&bit, 1, round_type::FINAL));
+    EXPECT_EQ(probe->syndromes().size(), 4u);
+  }
+} // end - AsyncStreamingHugeWaitBudgetDoesNotRefuse
 
 TEST(DecodingTaskGraph, AsyncStreamingPinsItsCoordinatorWhenRequested) {
 #if !defined(__linux__)
