@@ -355,6 +355,49 @@ The client workflow is:
    raw logical readout once. An enqueue acknowledgement is not the correction;
    ``NOT_READY`` means the correction is not available yet.
 
+Three optional settings let a client learn that a shot's input is incomplete
+instead of timing out. All are off by default.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Setting
+     - Effect
+   * - ``task_graph.async_enqueue_wait_us``
+     - Graphs with ``async_streaming`` only. ``-1`` (default) waits for room
+       in the decoder's input queue indefinitely. With ``0`` or more, an
+       enqueue that still finds the queue full after that many microseconds
+       is answered ``BUSY`` and the round is not accepted.
+   * - ``require_sequential_counter``
+     - Per decoder, default ``false``. When ``true``, each enqueue request's
+       ``counter`` must be its position in the shot: 0, 1, 2, ... After a
+       FINAL round the next shot needs a ``reset_decoder`` or a result read
+       with ``reset``; if no mapping row is FINAL, every such read starts a new
+       shot. A gap, including a lost first round or a lost reset, is answered
+       ``SYNDROMES_DROPPED``. Host dispatch only.
+   * - ``enqueues_per_shot``
+     - Per decoder, default ``0`` (any length). The number of enqueue requests
+       in a complete shot, the FINAL one included; a shot of another length is
+       answered ``SYNDROMES_DROPPED``. Catches rounds lost before the client
+       numbered them. Result reads answer ``NOT_READY`` until the FINAL round,
+       so a lost FINAL is not answered with the corrections committed so far;
+       leave it ``0`` to read corrections mid-shot. Set it from the experiment
+       definition. Needs ``require_sequential_counter`` and a FINAL mapping.
+
+After either reply the shot cannot produce a correction: later enqueues and
+``get_corrections`` are answered ``SYNDROMES_DROPPED`` until ``reset_decoder``.
+A client that enables ``require_sequential_counter`` must number its requests;
+``playback-emulator --sequence-counter`` does so. Without ``enqueues_per_shot``
+a lost FINAL round is not detected: ``get_corrections`` can answer ``OK`` with
+the corrections committed before it. If no mapping row is FINAL, rounds lost
+from the end of any shot are not detected either. No setting detects altered
+bits, or the loss of a whole shot together with its reset.
+
+The counter and length checks are made by the decoding server and the playback
+emulator's in-process backend, not by the host-side simulation path. A CUDA-Q client numbers its requests with the ``tag``
+argument of ``enqueue_syndromes``.
+
 For CUDA-Q clients, see :ref:`cpp_realtime_decoding_api`. Third-party clients
 must implement the protocol matching the server package; see
 `Decoding Server Message Format <https://github.com/NVIDIA/cudaq-qec/blob/main/libs/qec/tools/decoding-server/MESSAGE_FORMAT.md>`__.
@@ -417,6 +460,10 @@ Troubleshooting
    * - Generated configuration is rejected by the server
      - Use the same image for generation and serving. Check the selected
        plugin, its required arguments and its support for the generated model.
+   * - Enqueue is answered ``BUSY`` or ``SYNDROMES_DROPPED``
+     - The decoder could not keep up, or a request was lost before the
+       server. Call ``reset_decoder`` and repeat the shot; lower the round
+       rate, add workers or raise ``async_enqueue_wait_us`` if it recurs.
    * - No final correction or incorrect logical result
      - Check the decoder ID, raw measurement order and FINAL mapping. Send
        the data readout, then apply the returned correction exactly once.

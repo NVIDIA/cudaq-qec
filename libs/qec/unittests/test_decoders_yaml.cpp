@@ -1017,6 +1017,12 @@ TEST(DecoderConfigTest, ConfigureRejectsDuplicateAndNegativeIds) {
   negative_id.decoders.push_back(create_test_empty_decoder_config(-1));
   negative_id.decoders.push_back(create_test_empty_decoder_config(0));
   EXPECT_EQ(configure_decoders(negative_id), 3);
+
+  // A length check that nothing would perform.
+  multi_decoder_config unchecked_length;
+  unchecked_length.decoders.push_back(create_test_empty_decoder_config(0));
+  unchecked_length.decoders.front().enqueues_per_shot = 5;
+  EXPECT_EQ(configure_decoders(unchecked_length), 1);
 }
 
 TEST(DecoderConfigTest, CreateRealtimeDecoderConfiguresRuntimeState) {
@@ -5802,6 +5808,88 @@ TEST(DecoderNodeModelTest, AsyncStreamingOptionsParseAndRoundTrip) {
           emitted);
   EXPECT_EQ(round_tripped.decoders.front().task_graph->options,
             config.task_graph->options);
+}
+
+// The overload and input-integrity options: absent means the existing
+// behaviour (wait indefinitely, counter unchecked) and nothing is emitted for
+// them; set, they parse, emit and round-trip; a wait below -1 is refused.
+TEST(DecoderNodeModelTest, OverloadOptionsParseRoundTripAndDefault) {
+  ScopedDemFile dem;
+  const auto base =
+      node_model_yaml("          stim_dem_path: " + dem.path().string() + "\n");
+  const std::string marker = "    task_graph:\n";
+  ASSERT_NE(base.find(marker), std::string::npos);
+
+  const auto defaults = parse_one(base);
+  ASSERT_TRUE(defaults.task_graph.has_value());
+  EXPECT_EQ(defaults.task_graph->options.async_enqueue_wait_us, -1);
+  EXPECT_FALSE(defaults.require_sequential_counter);
+  cudaq::qec::decoding::config::multi_decoder_config plain;
+  plain.decoders.push_back(defaults);
+  const auto plain_yaml = plain.to_yaml_str(200);
+  EXPECT_EQ(plain_yaml.find("async_enqueue_wait_us"), std::string::npos);
+  EXPECT_EQ(plain_yaml.find("require_sequential_counter"), std::string::npos);
+
+  auto yaml = base;
+  const auto at = yaml.find(marker);
+  yaml.insert(at + marker.size(), "      async_streaming: true\n"
+                                  "      async_enqueue_wait_us: 2500\n");
+  yaml.insert(at, "    require_sequential_counter: true\n");
+  const auto config = parse_one(yaml);
+  ASSERT_TRUE(config.task_graph.has_value());
+  EXPECT_EQ(config.task_graph->options.async_enqueue_wait_us, 2500);
+  EXPECT_TRUE(config.require_sequential_counter);
+
+  cudaq::qec::decoding::config::multi_decoder_config multi_config;
+  multi_config.decoders.push_back(config);
+  const auto emitted = multi_config.to_yaml_str(200);
+  EXPECT_NE(emitted.find("async_enqueue_wait_us: 2500"), std::string::npos);
+  EXPECT_NE(emitted.find("require_sequential_counter: true"),
+            std::string::npos);
+  const auto round_tripped =
+      cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          emitted);
+  EXPECT_EQ(round_tripped.decoders.front().task_graph->options,
+            config.task_graph->options);
+  EXPECT_TRUE(round_tripped.decoders.front().require_sequential_counter);
+
+  // A shot length parses and round-trips where the check can run, and is
+  // refused where it could not.
+  using cudaq::qec::decoding::config::multi_decoder_config;
+  const std::string final_row = "syndrome_mapping:\n  - {id: 1, type: final}\n";
+  const auto with = [&](const std::string &options) {
+    auto text = base;
+    text.insert(text.find(marker), options);
+    return text;
+  };
+  EXPECT_EQ(plain_yaml.find("enqueues_per_shot"), std::string::npos);
+  const std::string length = "    enqueues_per_shot: 21\n";
+  const std::string counter = "    require_sequential_counter: true\n";
+  auto sized =
+      multi_decoder_config::from_yaml_str(with(counter + length) + final_row);
+  EXPECT_EQ(sized.decoders.front().enqueues_per_shot, 21u);
+  EXPECT_EQ(
+      multi_decoder_config::from_yaml_str(sized.to_yaml_str(200)).decoders,
+      sized.decoders);
+  for (const auto &bad :
+       {with(length) + final_row, with(counter + length),
+        with(counter + "    dispatch: device_graph\n") + final_row})
+    EXPECT_THROW((void)multi_decoder_config::from_yaml_str(bad),
+                 std::runtime_error);
+
+  auto invalid = base;
+  invalid.insert(invalid.find(marker) + marker.size(),
+                 "      async_streaming: true\n"
+                 "      async_enqueue_wait_us: -2\n");
+  EXPECT_THROW(
+      (void)cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          invalid),
+      std::runtime_error);
+
+  // A configuration built in code is held to the same rules.
+  EXPECT_NO_THROW(sized.validate_input_integrity());
+  sized.decoders.front().require_sequential_counter = false;
+  EXPECT_THROW(sized.validate_input_integrity(), std::runtime_error);
 }
 
 TEST(DecoderNodeModelTest, RejectsCoordinatorCpuBelowSentinel) {

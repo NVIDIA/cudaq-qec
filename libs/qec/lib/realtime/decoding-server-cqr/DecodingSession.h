@@ -46,7 +46,12 @@ using GraphResourcesPtr = std::unique_ptr<void, GraphResourcesDeleter>;
 /// serves its decoders from one dispatcher thread — enforced by a debug-only
 /// owner assert (owner_thread below).
 struct DecodingSession {
-  enum class ShotState { collecting, result_ready, failed };
+  // `dropped`: this shot's input is incomplete -- a round was refused because
+  // the decoder's input queue stayed full (async_enqueue_wait_us), or a request
+  // arrived out of sequence (require_sequential_counter). The shot cannot be
+  // decoded; further rounds and result reads answer SYNDROMES_DROPPED until
+  // reset_decoder.
+  enum class ShotState { collecting, result_ready, failed, dropped };
 
   // -- Decode endpoint and GPU resources --
   //
@@ -66,6 +71,17 @@ struct DecodingSession {
   // any later enqueue returns to collecting. It remains independent of
   // decoder_result::converged.
   ShotState shot_state = ShotState::collecting;
+
+  // Input integrity check (decoder_config::require_sequential_counter): the
+  // counter the next enqueue must carry, i.e. its position in the shot. An
+  // accepted FINAL round closes the shot; nothing more is accepted until a
+  // reset or a result read with reset opens the next one at 0. Where no
+  // mapping row is FINAL, every result read with reset does so.
+  bool require_sequential_counter = false;
+  uint64_t expected_counter = 0;
+  bool shot_closed = false;
+  /// decoder_config::enqueues_per_shot; 0 leaves the shot length unchecked.
+  uint64_t enqueues_per_shot = 0;
   size_t accepted_syndromes = 0;
 
   // id -> round shape.  Never empty: create() installs the pass-through BULK
@@ -80,6 +96,9 @@ struct DecodingSession {
   std::atomic<uint64_t> get_logical_measurements_count{0};
   std::atomic<uint64_t> reset_count{0};
   std::atomic<uint64_t> error_count{0};
+  /// Enqueue requests not accepted because the shot is, or just became,
+  /// dropped (see ShotState::dropped).
+  std::atomic<uint64_t> drop_count{0};
   std::atomic<uint64_t> busy_count{0};
 
   /// Single-caller tripwire, armed in debug builds only (zero release-build
@@ -154,6 +173,18 @@ struct DecodingSession {
   // -- Payload-level cores (the single implementation of the decoder-facing
   //    logic; handle_* parse/validate the slot and delegate here) --
 
+  /// Whether \p req may be enqueued: false once a round of the shot was
+  /// refused, or when it breaks require_sequential_counter or
+  /// enqueues_per_shot, which drops the shot.  Every caller of enqueue_core()
+  /// asks first and answers SYNDROMES_DROPPED on false.
+  bool admit_enqueue(const slot::EnqueueView &req, round_type type);
+  /// The reply to a round passed to enqueue_core(): BUSY when the full queue
+  /// refused it, else OK.
+  cudaq::qec::decoding::rpc::RpcStatus enqueue_reply() const {
+    using cudaq::qec::decoding::rpc::RpcStatus;
+    return shot_state == ShotState::dropped ? RpcStatus::BUSY : RpcStatus::OK;
+  }
+
   /// Core of enqueue_syndromes.  Fire-and-forget contract: never produces a
   /// response; failures latch shot_state = failed and surface as
   /// INTERNAL_ERROR at this decoder's next get_corrections.  The caller
@@ -199,6 +230,13 @@ private:
   /// handle_get_logical_measurements().
   void handle_result_request(bool logical, const void *rx_slot, void *tx_slot,
                              std::size_t slot_size) noexcept;
+
+  /// Why \p req does not continue the shot under require_sequential_counter
+  /// and enqueues_per_shot, or null when it does.
+  const char *input_gap(const slot::EnqueueView &req, round_type type) const;
+  /// True when a mapping row marks the end of a shot, so that a result read
+  /// with reset is not itself a shot boundary.
+  bool has_final_mapping() const;
 
   /// Reused byte-per-bit unpack buffer: no per-call allocation once grown.
   std::vector<uint8_t> unpack_scratch_;

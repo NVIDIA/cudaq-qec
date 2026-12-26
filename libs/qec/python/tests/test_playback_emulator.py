@@ -119,8 +119,39 @@ def test_run_accepts_every_documented_keyword_by_name():
         cpu_roce_timeout_ms=200,
         null_decoder_ids=[0],
         lead_in_ns=1_000_000,
+        sequence_counter=False,
     )
     assert len(result.records) == 1
+
+
+@pytest.mark.parametrize("numbered", [True, False])
+def test_sequence_counter_satisfies_a_decoder_that_requires_it(numbered):
+    # Two rounds: the second carries 1 when numbered and 0 when not, and the
+    # decoder must refuse the latter.
+    config = qec.multi_decoder_config.from_yaml_str("""
+decoders:
+  - id: 0
+    type: pymatching
+    require_sequential_counter: true
+    block_size: 3
+    syndrome_size: 2
+    H_sparse: [0, 1, -1, 1, 2, -1]
+    O_sparse: [0, -1]
+    D_sparse: [0, -1, 1, -1]
+    decoder_custom_args:
+      error_rate_vec: [0.1, 0.1, 0.1]
+""")
+    result = pb.run("0 reset\n1 stream source=0 rounds=2\n",
+                    1000, {0: {
+                        "type": "static",
+                        "rounds": [[0], [0]]
+                    }},
+                    decoders=config,
+                    sequence_counter=numbered)
+    syndromes_dropped = 6
+    assert result.records[1]["request_status"] == [
+        0, 0 if numbered else syndromes_dropped
+    ]
 
 
 def test_run_defaults_match_the_cli():

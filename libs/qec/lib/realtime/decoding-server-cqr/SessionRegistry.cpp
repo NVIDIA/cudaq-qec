@@ -51,6 +51,7 @@ SyndromeMappingTable make_mapping_table(const multi_decoder_config &config) {
   // duplicate id resolves arbitrarily, and a populated vps is ignored -- all
   // silently.
   config.validate_syndrome_mapping();
+  config.validate_input_integrity();
 
   SyndromeMappingTable table = default_syndrome_mapping_table();
   for (const auto &row : config.syndrome_mapping) {
@@ -144,6 +145,9 @@ void SessionRegistry::load_from_config(const multi_decoder_config &config,
                                                     want_device_graph,
                                                     mapping_table));
     }
+    sessions_.at(id)->require_sequential_counter =
+        dc.require_sequential_counter;
+    sessions_.at(id)->enqueues_per_shot = dc.enqueues_per_shot;
   }
 
   if (warn_serving)

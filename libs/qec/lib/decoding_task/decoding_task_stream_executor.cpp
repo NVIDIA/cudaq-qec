@@ -7,6 +7,7 @@
 ///
 /// Bounded asynchronous input processing for streaming decoding task graphs.
 
+#include "decoding_task_deadline_wait.h"
 #include "decoding_task_graph_impl.h"
 #include "../hardware_guards.h"
 #include "cudaq/qec/logger.h"
@@ -576,6 +577,31 @@ void decoding_task_graph::impl::wait_for_async_enqueue_slot() {
   }
 }
 
+// Bounded form of wait_for_async_enqueue_slot() for the overload policy. The
+// queue is looked at once more after the deadline has passed, so a refusal
+// always rests on a queue seen full at or after the deadline.
+bool decoding_task_graph::impl::wait_for_async_enqueue_slot_until(
+    std::chrono::steady_clock::time_point deadline) {
+  auto &g = *this;
+  auto &state = g.async_streaming;
+  return poll_until_deadline(
+      [&] {
+        g.rethrow_async_stream_error();
+        if (!state.active.load(std::memory_order_acquire) ||
+            !state.accepting.load(std::memory_order_acquire)) {
+          throw std::logic_error("wait_for_async_enqueue_slot_until: no "
+                                 "accepting session is active");
+        }
+        const uint64_t submitted =
+            state.submitted.load(std::memory_order_acquire);
+        const uint64_t completed =
+            state.completed.load(std::memory_order_acquire);
+        return submitted - completed < state.capacity;
+      },
+      [] { return std::chrono::steady_clock::now(); }, deadline,
+      [] { CUDAQ_REALTIME_CPU_RELAX(); });
+}
+
 // Existing result accessors require a coherent stable reference rather than a
 // nonblocking try. Copy the latest publication into storage the coordinator
 // never mutates, then return that storage to the graph facade.
@@ -624,13 +650,39 @@ bool decoding_task_graph::impl::enqueue_syndrome_async(
     if (!state.active.load(std::memory_order_acquire))
       begin_async_streaming(cuda_device_id);
 
+    // When this call first found the queue full; its wait budget runs from
+    // here even if a freed slot is taken again before the retry.
+    std::optional<std::chrono::steady_clock::time_point> full_since;
     while (true) {
       switch (try_enqueue_syndrome_async(syndrome, len, type)) {
       case async_enqueue_status::accepted:
         break;
-      case async_enqueue_status::queue_full:
-        wait_for_async_enqueue_slot();
+      case async_enqueue_status::queue_full: {
+        // Overload policy: bound how long a full queue may stall the
+        // producer, then shed explicitly. FINAL always waits, so a shot that
+        // was fully accepted can close.
+        const std::int64_t wait_us =
+            state.enqueue_wait_us.load(std::memory_order_relaxed);
+        if (wait_us < 0 || type == round_type::FINAL) {
+          wait_for_async_enqueue_slot();
+          continue;
+        }
+        if (!full_since)
+          full_since = std::chrono::steady_clock::now();
+        // A budget the clock cannot represent is an unbounded wait: adding it
+        // would overflow the deadline into the past and refuse at once.
+        const auto headroom =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::time_point::max() - *full_since);
+        if (wait_us >= headroom.count()) {
+          wait_for_async_enqueue_slot();
+          continue;
+        }
+        if (!wait_for_async_enqueue_slot_until(
+                *full_since + std::chrono::microseconds(wait_us)))
+          throw async_queue_full_error();
         continue;
+      }
       case async_enqueue_status::failed:
         rethrow_async_stream_error();
         throw std::runtime_error("asynchronous task graph streaming failed");

@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -334,6 +335,17 @@ struct task_graph_streaming_result {
                                       std::size_t count) const;
 };
 
+/// @brief Thrown by `decoding_task_graph::enqueue_syndrome` when asynchronous
+/// streaming is enabled, the bounded input queue stayed full for the whole
+/// wait budget (`task_graph_options::async_enqueue_wait_us`), and the round
+/// was therefore refused. The round was NOT accepted; the shot's input is
+/// incomplete from this point on.
+struct async_queue_full_error : std::runtime_error {
+  async_queue_full_error()
+      : std::runtime_error("decoding_task_graph: asynchronous input queue is "
+                           "full; round rejected") {}
+};
+
 /// @brief Decode pipeline as a composable, testable object.
 ///
 /// Owns one or more decoder plugins and the D/O matrices that connect
@@ -488,6 +500,17 @@ public:
   ///         the shot's final measurements.
   bool enqueue_syndrome(const uint8_t *syndrome, std::size_t len,
                         round_type type);
+
+  /// Overload policy for asynchronous streaming: how long a non-FINAL
+  /// `enqueue_syndrome` may wait for room in a full input queue, in
+  /// microseconds. Negative, the default, waits indefinitely (back-pressure).
+  /// Zero refuses at once; a positive budget absorbs a short stall and
+  /// refuses only if the queue is still full when it expires. A refused
+  /// round is not accepted and `enqueue_syndrome` throws
+  /// `async_queue_full_error`, so a real-time caller can report overload
+  /// instead of stalling its intake thread without bound. No effect on
+  /// synchronous graphs.
+  void set_async_enqueue_wait_us(std::int64_t wait_us);
 
   /// Host-accessible corrections buffer (num_observables bytes).
   ///

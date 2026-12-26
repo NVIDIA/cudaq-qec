@@ -386,6 +386,9 @@ static void validate_task_graph(const decoder_config &config) {
   if (tg.options.async_coordinator_cpu < -1)
     throw std::runtime_error(
         who + ": task_graph.async_coordinator_cpu must be -1 or nonnegative");
+  if (tg.options.async_enqueue_wait_us < -1)
+    throw std::runtime_error(
+        who + ": task_graph.async_enqueue_wait_us must be -1 or nonnegative");
   if (tg.options.async_num_workers == std::size_t{0})
     throw std::runtime_error(
         who + ": task_graph.async_num_workers must be at least 1");
@@ -2005,6 +2008,8 @@ struct MappingTraits<task_graph_spec_t> {
     io.mapOptional("async_streaming", tg.options.async_streaming, false);
     io.mapOptional("async_queue_capacity", tg.options.async_queue_capacity,
                    std::size_t{0});
+    io.mapOptional("async_enqueue_wait_us", tg.options.async_enqueue_wait_us,
+                   std::int64_t{-1});
     io.mapOptional("async_coordinator_cpu", tg.options.async_coordinator_cpu,
                    -1);
     io.mapOptional("async_spin_pause_iters", tg.options.async_spin_pause_iters,
@@ -2040,6 +2045,10 @@ struct MappingTraits<cudaq::qec::decoding::config::decoder_config> {
     // configs; make it optional here and enforce the constraint below.
     io.mapOptional("type", config.type, std::string{});
     io.mapOptional("task_graph", config.task_graph);
+    io.mapOptional("require_sequential_counter",
+                   config.require_sequential_counter, false);
+    io.mapOptional("enqueues_per_shot", config.enqueues_per_shot,
+                   std::uint64_t{0});
     const std::string &schema_type = config.effective_decoder_type();
     const auto *schema =
         cudaq::qec::decoding::config::find_decoder_schema(schema_type);
@@ -2457,6 +2466,34 @@ void cudaq::qec::decoding::config::multi_decoder_config::
   }
 } // end - multi_decoder_config::validate_syndrome_mapping()
 
+// The input integrity options only do anything on the host path, and a shot
+// length can only be checked where something marks the end of a shot. Refuse a
+// document that asks for a check it would not get.
+void cudaq::qec::decoding::config::multi_decoder_config::
+    validate_input_integrity() const {
+  const bool has_final =
+      std::any_of(syndrome_mapping.begin(), syndrome_mapping.end(),
+                  [](const auto &row) { return row.type == "final"; });
+  for (const auto &decoder : decoders) {
+    const std::string who = "decoder " + std::to_string(decoder.id);
+    if (decoder.require_sequential_counter &&
+        decoder.dispatch ==
+            cudaq::qec::decoding::config::DecoderDispatch::device_graph)
+      throw std::runtime_error(
+          who + ": require_sequential_counter is not supported with "
+                "dispatch: device_graph, which does not check the counter");
+    if (decoder.enqueues_per_shot == 0)
+      continue;
+    if (!decoder.require_sequential_counter)
+      throw std::runtime_error(
+          who + ": enqueues_per_shot needs require_sequential_counter: true");
+    if (!has_final)
+      throw std::runtime_error(
+          who + ": enqueues_per_shot needs a syndrome_mapping row with "
+                "type: final to mark the end of a shot");
+  }
+}
+
 void cudaq::qec::decoding::config::syndrome_mapping_config::validate() const {
   if (type != "bulk" && type != "final")
     throw std::runtime_error("syndrome_mapping row " + std::to_string(id) +
@@ -2513,6 +2550,7 @@ cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
   for (const auto &decoder : config.decoders)
     validate_parsed_dem_chunks(decoder);
   config.validate_syndrome_mapping();
+  config.validate_input_integrity();
   return config;
 }
 
@@ -3063,6 +3101,9 @@ llvm::json::Object task_graph_json_schema() {
                 {"async_queue_capacity", llvm::json::Object{{"type", "integer"},
                                                             {"minimum", 0},
                                                             {"default", 0}}},
+                {"async_enqueue_wait_us",
+                 llvm::json::Object{
+                     {"type", "integer"}, {"minimum", -1}, {"default", -1}}},
                 {"async_coordinator_cpu",
                  llvm::json::Object{
                      {"type", "integer"}, {"minimum", -1}, {"default", -1}}},
@@ -3186,6 +3227,10 @@ std::string decoder_config_json_schema() {
        llvm::json::Object{{"$ref", "#/$defs/dem_chunks_or_name"}}},
       {"decoder_custom_args", llvm::json::Object{{"type", "object"}}},
       {"task_graph", llvm::json::Object{{"$ref", "#/$defs/task_graph"}}},
+      {"require_sequential_counter",
+       llvm::json::Object{{"type", "boolean"}, {"default", false}}},
+      {"enqueues_per_shot",
+       llvm::json::Object{{"type", "integer"}, {"minimum", 0}, {"default", 0}}},
   };
 
   // Per-type dispatch of decoder_custom_args, generated from the registry:

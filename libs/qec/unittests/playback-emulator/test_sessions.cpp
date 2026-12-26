@@ -876,6 +876,43 @@ decoders:
             static_cast<std::int32_t>(RpcStatus::BAD_REQUEST));
 }
 
+// The in-process backend makes the same input integrity checks as the server:
+// a shot numbered from anything but 0 is refused, not decoded and answered OK.
+TEST(InprocBackend, ChecksTheCounterLikeTheServer) {
+  const auto config =
+      cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(R"(
+decoders:
+  - id: 0
+    require_sequential_counter: true
+    type: single_error_lut
+    block_size: 3
+    syndrome_size: 3
+    H_sparse: [0,-1,1,-1,2,-1]
+    O_sparse: [0,-1,1,-1,2,-1]
+    D_sparse: [0,-1,1,-1,2,-1]
+)");
+  const auto statuses = [&](bool numbered) {
+    auto sessions = make_inproc_sessions(config);
+    std::unordered_map<std::uint64_t, session *> router;
+    for (auto &[id, s] : sessions)
+      router[id] = s.get();
+    // The second round of an unnumbered shot repeats counter 0.
+    auto sched = parse("0 reset\n"
+                       "+0 enqueue source=0b0\n"
+                       "+0 enqueue source=0b00\n"
+                       "+0 get_corrections return_size=3\n",
+                       {0}, 1000);
+    auto result = run(plan(sched, router, {}, {.sequence_counter = numbered}));
+    return result.request_status_log;
+  };
+  const auto status = [](RpcStatus s) { return static_cast<std::int32_t>(s); };
+  const auto good = statuses(true), bad = statuses(false);
+  ASSERT_GE(good.size(), 4u);
+  EXPECT_EQ(good[3], status(RpcStatus::OK));
+  ASSERT_GE(bad.size(), 3u);
+  EXPECT_EQ(bad[2], status(RpcStatus::SYNDROMES_DROPPED));
+}
+
 // A windowed graph with a final readout answers a mid-shot logical read
 // NOT_READY. After enqueue_data ends the shot it answers 0: the raw readout,
 // 1, with the corrections (1) applied. A plain decoder answers BAD_REQUEST.

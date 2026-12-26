@@ -80,7 +80,7 @@ Schema: `args = { INT64, INT64, INT64, BIT_PACKED }`, no results.
 Offset       | Size | Field
 -------------+------+---------------------------------------------------
 24 .. 31     | 8    | decoder_id
-32 .. 39     | 8    | counter             application breadcrumb (`tag`)
+32 .. 39     | 8    | counter             application breadcrumb (`tag`); position in the shot with require_sequential_counter
 40 .. 47     | 8    | syndrome_mapping_id configured mapping row ID
 48 .. 55     | 8    | element count == N  (the vector's own prefix)
 56 .. 56+B-1 | B    | syndrome bits       LSB-first
@@ -92,6 +92,8 @@ Status:
 |---|---|
 | Accepted (not necessarily decoded) | `OK` |
 | `arg_len < 32 + B`, `N == 0`, `N > 2^20`, or mapping ID not configured | `BAD_REQUEST`, session latched `failed` |
+| Input queue full for `async_enqueue_wait_us` | `BUSY`, shot dropped |
+| Shot dropped, by this request or an earlier one (see the status codes below) | `SYNDROMES_DROPPED` |
 
 A decoder-side failure after acceptance cannot be reported here. The session
 latches `failed` and the next `get_corrections` returns `INTERNAL_ERROR`; only
@@ -126,9 +128,10 @@ Offset       | Size | Field
 |---|---|---|
 | Decode complete, `R` == decoder observable count | `OK` | `C` |
 | `arg_len < 17`, `R <= 0`, or `R != observable count` | `BAD_REQUEST` | 0 |
-| No decode completed yet in this epoch | `NOT_READY` | 0 |
+| No decode completed yet in this epoch, or `enqueues_per_shot` is set and the shot's FINAL round has not arrived | `NOT_READY` | 0 |
 | `reset = 1` on a decoder with logical measurements before its shot has ended | `NOT_READY` | 0 |
 | Session latched `failed`, or decoder threw | `INTERNAL_ERROR` | 0 |
+| Shot dropped (see the status codes below) | `SYNDROMES_DROPPED` | 0 |
 
 `reset = 1` clears the correction bits after copying them out (decoder
 `clear_corrections()`); queued syndromes and decoder state survive. A decoder
@@ -180,8 +183,9 @@ Offset       | Size | Field
 |---|---|---|
 | Every logical measurement in the range released | `OK` | `C` |
 | `arg_len < 25`, `R = 0`, `[first, first + R)` runs past the logical measurements, or the decoder has none | `BAD_REQUEST` | 0 |
-| One in the range not released yet, or `reset = 1` before the shot has ended | `NOT_READY` | 0 |
+| One in the range not released yet, or before the shot has ended with `reset = 1` or `enqueues_per_shot` set | `NOT_READY` | 0 |
 | Session latched `failed`, or decoder threw | `INTERNAL_ERROR` | 0 |
+| Shot dropped (see the status codes below) | `SYNDROMES_DROPPED` | 0 |
 
 `reset = 1` consumes the shot after copying, as `get_corrections` does. A
 reset read of either result consumes the shot for both: after
@@ -223,8 +227,8 @@ message must keep `decoder_id` at offset 24.
 | `BAD_REQUEST` | 2 | Bad magic, unknown `function_id`, or the per-RPC checks above |
 | `INTERNAL_ERROR` | 3 | Decoder exception, or latched enqueue failure |
 | `NOT_READY` | 4 | A read before its result is ready; retry |
-| `BUSY` | 5 | Reserved; not emitted by the current server |
-| `SYNDROMES_DROPPED` | 6 | Reserved; not emitted by the current server |
+| `BUSY` | 5 | `enqueue_syndromes` only, and only with `async_enqueue_wait_us` set to 0 or more: the decoder's input queue stayed full for that long and this round was not accepted |
+| `SYNDROMES_DROPPED` | 6 | This shot's input is incomplete: an earlier round was answered `BUSY`, or (with `require_sequential_counter: true`) a request's `counter` was not its position in the shot (0, 1, 2, ...), or a round followed FINAL without a reset, or (with `enqueues_per_shot`) the shot did not end at the configured length. Further rounds are not accepted and no result exists until `reset_decoder` |
 
 `arg_len` is validated as a lower bound; trailing bytes beyond the payload are
 ignored. Senders should still emit exact lengths.

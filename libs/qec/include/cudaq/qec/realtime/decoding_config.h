@@ -271,6 +271,30 @@ struct decoder_config {
   };
   std::optional<task_graph_spec> task_graph;
 
+  /// Server-side input integrity check for this decoder. When true, the
+  /// `counter` of each enqueue_syndromes request must be its position in the
+  /// shot: 0, 1, 2, ... After a FINAL round the next shot needs a
+  /// reset_decoder or a result read with reset; where no syndrome_mapping row
+  /// of the document is FINAL, every such read starts a new shot, and rounds
+  /// lost from the end of a shot are not detected. A gap (a lost first round
+  /// or a lost reset included), repeat or reordering means the stream is no
+  /// longer the one that was sent: the shot is marked dropped and answered
+  /// SYNDROMES_DROPPED until reset_decoder. Checked by the decoding server and
+  /// the playback emulator's in-process backend, not by the in-process host
+  /// decoder API. Default false: `counter` stays an unchecked application tag.
+  bool require_sequential_counter = false;
+
+  /// Enqueue requests in one complete shot, the FINAL one included; a shot
+  /// that ends short of it, or runs past it, is marked dropped as above. This
+  /// catches rounds lost before the client numbered them, which leave no gap.
+  /// Result reads answer NOT_READY until the FINAL round, so a lost FINAL is
+  /// not answered with the corrections committed so far; leave this 0 to read
+  /// corrections mid-shot.
+  /// Take the value from the experiment, not from what the sender counted.
+  /// Requires require_sequential_counter and a FINAL syndrome_mapping row.
+  /// Default 0: shots may have any length.
+  std::uint64_t enqueues_per_shot = 0;
+
   bool operator==(const decoder_config &) const = default;
 
   /// The decoder type used for schema lookup and custom-args handling.
@@ -461,6 +485,12 @@ public:
   /// validate() refuses.  Called by %from_yaml_str() and again where the table
   /// is built, so a programmatically assembled config cannot skip it.
   __attribute__((visibility("default"))) void validate_syndrome_mapping() const;
+
+  /// @brief Throw std::runtime_error if a decoder asks for an input integrity
+  /// check it would not get: require_sequential_counter with dispatch:
+  /// device_graph, or enqueues_per_shot without require_sequential_counter or
+  /// a FINAL mapping row.  Called where validate_syndrome_mapping() is.
+  __attribute__((visibility("default"))) void validate_input_integrity() const;
 
   /// Validate every decoder's custom args (see
   /// decoder_config::validate_custom_args).

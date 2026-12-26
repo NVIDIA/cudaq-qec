@@ -141,6 +141,12 @@ void set_request_id(std::uint8_t *frame_bytes, std::uint32_t rid) {
   reinterpret_cast<RPCHeader *>(frame_bytes)->request_id = rid;
 }
 
+/// Overwrites an enqueue frame's `counter` (the 8 bytes after decoder_id).
+void set_counter(std::uint8_t *frame_bytes, std::uint64_t counter) {
+  std::memcpy(frame_bytes + sizeof(RPCHeader) + sizeof(std::int64_t), &counter,
+              sizeof(counter));
+}
+
 std::vector<std::uint8_t> build_reset_frame(std::uint64_t decoder_id,
                                             std::uint32_t rid) {
   wire::ResetRequestPayload p{static_cast<std::int64_t>(decoder_id)};
@@ -445,6 +451,10 @@ struct collector_entry {
 struct run_state {
   std::uint32_t next_request_id = 1; // timing thread only
   std::uint32_t n_requests = 0;      // timing thread only; indexes the logs
+  /// Next enqueue counter per decoder (run_params::sequence_counter); timing
+  /// thread only. A reset event or a FINAL readout, or a result read with
+  /// reset when nothing is FINAL, starts that decoder's sequence over.
+  std::unordered_map<std::uint64_t, std::uint64_t> next_counter;
   std::atomic<bool> aborted{false};
 
   spinlock logs_lock; // guards correction_log and warnings only
@@ -720,11 +730,19 @@ void run_stream(const run_ctx &c, std::uint32_t i,
     if (prebuilt) {
       const round_plan &rp = ep[rounds];
       set_request_id(plan.frame_arena.data() + rp.frame_offset, rid);
+      if (plan.params.sequence_counter)
+        set_counter(plan.frame_arena.data() + rp.frame_offset,
+                    st.next_counter[e.decoder_id]++);
       s.send(frame_of(plan, rp), t);
     } else {
       set_request_id(built.data(), rid);
+      if (plan.params.sequence_counter)
+        set_counter(built.data(), st.next_counter[e.decoder_id]++);
       s.send({built.data(), built.size()}, t);
     }
+    // A FINAL readout ends the shot, and with it the numbering.
+    if (e.op == operation::enqueue_data && plan.params.final_mapping_id != 0)
+      st.next_counter.erase(e.decoder_id);
     ++rounds;
 
     if (rounds < e.stream_min_rounds)
@@ -787,6 +805,10 @@ void dispatch_event(const run_ctx &c, std::uint32_t i, session &s,
   case operation::get_logical_measurements: {
     const auto &rp = ep[0];
     const auto [rid, log_index] = begin_request(c, rec);
+    // Without a FINAL readout a result read with reset ends the shot.
+    if (e.op == operation::reset ||
+        (e.reset && plan.params.final_mapping_id == 0))
+      st.next_counter.erase(e.decoder_id);
     set_request_id(plan.frame_arena.data() + rp.frame_offset, rid);
     stamp_dispatch(c, log_index);
     s.send(frame_of(plan, rp), {i, log_index});

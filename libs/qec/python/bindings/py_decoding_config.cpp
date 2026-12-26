@@ -523,6 +523,9 @@ void bindDecodingConfig(nb::module_ &mod) {
       .def_rw("type", &decoder_config::type)
       .def_rw("dispatch", &decoder_config::dispatch)
       .def_rw("cuda_device_id", &decoder_config::cuda_device_id)
+      .def_rw("require_sequential_counter",
+              &decoder_config::require_sequential_counter)
+      .def_rw("enqueues_per_shot", &decoder_config::enqueues_per_shot)
       .def_rw(
           "stim_dem_path", &decoder_config::stim_dem_path,
           "Path to a Stim detector error model. Authoritative when set, and "
