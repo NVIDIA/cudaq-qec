@@ -598,6 +598,12 @@ def _sm(rows):
     return _doc() + "syndrome_mapping:\n" + rows
 
 
+def _integrity(keys, rows="  - id: 1\n    type: final\n"):
+    keys = "".join(f"    {key}\n" for key in keys)
+    doc = _doc().replace("    block_size:", keys + "    block_size:")
+    return doc + ("syndrome_mapping:\n" + rows if rows else "")
+
+
 def _ms(value):
     return _doc().replace("merge_strategy: smallest_weight",
                           f"merge_strategy: {value}")
@@ -931,6 +937,29 @@ def _round6_cases():
             _sm("  []\n"),
         "sm id -1":
             _sm("  - id: -1\n    type: final\n    vps: [[]]\n"),
+        # input integrity options
+        "counter check alone":
+            _integrity(["require_sequential_counter: true"], ""),
+        "counter check with device_graph":
+            _integrity(
+                ["require_sequential_counter: true", "dispatch: device_graph"]),
+        "shot length with counter check":
+            _integrity(
+                ["require_sequential_counter: yes", "enqueues_per_shot: 21"]),
+        "shot length without counter check":
+            _integrity(["enqueues_per_shot: 21"]),
+        "shot length with counter check off":
+            _integrity(
+                ["require_sequential_counter: false", "enqueues_per_shot: 21"]),
+        "shot length without final row":
+            _integrity(
+                ["require_sequential_counter: true", "enqueues_per_shot: 21"],
+                ""),
+        "shot length 0":
+            _integrity(["enqueues_per_shot: 0"], ""),
+        "shot length -1":
+            _integrity(
+                ["require_sequential_counter: true", "enqueues_per_shot: -1"]),
         # null-ish plain scalars per field kind
         "O_sparse empty value":
             _o(""),

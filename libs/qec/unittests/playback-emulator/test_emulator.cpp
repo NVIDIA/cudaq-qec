@@ -737,6 +737,43 @@ TEST(Timing, OnlyEnqueueDataCarriesTheFinalSyndromeMappingId) {
   EXPECT_EQ(s.ids, (std::vector<std::uint64_t>{0, 0, 3}));
 }
 
+// sequence_counter numbers each decoder's rounds by their position in the
+// shot, starting over after a FINAL readout and after a reset; off, every
+// counter is 0.
+TEST(Timing, SequenceCounterNumbersEachShotFromZero) {
+  struct CounterSession : blocking_session {
+    std::vector<std::uint64_t> counters;
+    RpcStatus send_sync(const frame &f, std::span<std::uint8_t>,
+                        std::size_t &reply_len) override {
+      cudaq::qec::decoding_server::slot::EnqueueView v;
+      if (cudaq::qec::decoding_server::slot::parse_enqueue(f.bytes, f.size, v))
+        counters.push_back(v.counter);
+      reply_len = 0;
+      return RpcStatus::OK;
+    }
+  } on, off;
+  const std::string text = "0 stream source=0b1010 rounds=2\n"
+                           "1 enqueue_data source=0b1\n"
+                           "2 enqueue source=0b1010\n"
+                           "3 enqueue source=0b1010\n"
+                           "4 reset\n"
+                           "5 enqueue source=0b1010\n";
+  run_text(text, 1000, on, {.final_mapping_id = 1, .sequence_counter = true});
+  EXPECT_EQ(on.counters, (std::vector<std::uint64_t>{0, 1, 2, 0, 1, 0}));
+  run_text(text, 1000, off, {.final_mapping_id = 1});
+  EXPECT_EQ(off.counters, std::vector<std::uint64_t>(6, 0));
+
+  // Without a FINAL readout a result read ends the shot, unless reset=0.
+  CounterSession plain;
+  run_text("0 enqueue source=0b1010\n"
+           "1 get_corrections return_size=1 reset=0\n"
+           "2 enqueue source=0b1010\n"
+           "3 get_corrections return_size=1\n"
+           "4 enqueue source=0b1010\n",
+           1000, plain, {.sequence_counter = true});
+  EXPECT_EQ(plain.counters, (std::vector<std::uint64_t>{0, 1, 0}));
+}
+
 // ─── Signals ────────────────────────────────────────────────────────────────
 //
 // Signals: the schedule-level way to say "keep streaming until that round

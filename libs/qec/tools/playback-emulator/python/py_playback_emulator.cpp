@@ -211,7 +211,7 @@ py_run_result run_schedule(
     const std::optional<nb::dict> &cpu_roce_options_spec,
     std::uint32_t cpu_roce_timeout_ms,
     const std::optional<std::vector<std::uint64_t>> &null_decoder_ids,
-    std::uint64_t lead_in_ns) {
+    std::uint64_t lead_in_ns, bool sequence_counter) {
   if (!decoders && !udp_endpoints && !cpu_roce_endpoints && !null_decoder_ids)
     throw std::invalid_argument(
         "run: specify at least one of decoders=, udp_endpoints=, "
@@ -252,6 +252,7 @@ py_run_result run_schedule(
 
   run_params params;
   params.lead_in_ns = lead_in_ns;
+  params.sequence_counter = sequence_counter;
   if (decoders)
     for (const auto &row : decoders->syndrome_mapping)
       if (row.type == "final")
@@ -304,7 +305,7 @@ void bindPlaybackEmulator(nb::module_ &mod) {
       nb::arg("cpu_roce_options") = nb::none(),
       nb::arg("cpu_roce_timeout_ms") = 200,
       nb::arg("null_decoder_ids") = nb::none(),
-      nb::arg("lead_in_ns") = 20'000'000,
+      nb::arg("lead_in_ns") = 20'000'000, nb::arg("sequence_counter") = false,
       "Parse, plan, and run a line-oriented playback schedule. `sources` "
       "maps a schedule's source_id -> a spec dict tagged by \"type\": "
       "\"static\" ({\"rounds\": [[...]]}), \"stim_memory\" ({\"seed\": N (1), "
@@ -319,7 +320,8 @@ void bindPlaybackEmulator(nb::module_ &mod) {
       "\"connect_timeout_ms\" (5000)}), and `null_decoder_ids` (discards "
       "everything) names the decoder_ids that backend serves; at least one "
       "must be given, and backends may be mixed as long as no decoder_id "
-      "appears twice.");
+      "appears twice. `sequence_counter` numbers each decoder's enqueue "
+      "requests 0, 1, 2, ... for a require_sequential_counter config.");
 }
 
 } // namespace cudaq::qec::playback

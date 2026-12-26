@@ -373,6 +373,11 @@ RpcStatus DecodingSession::read_result_core(bool logical, int64_t first_arg,
       ++error_count;
       return RpcStatus::BAD_REQUEST;
     }
+    // A shot of known length has no result before its FINAL round: windows that
+    // already committed would otherwise answer OK for a shot whose end was
+    // lost.
+    if (enqueues_per_shot != 0 && !shot_closed)
+      return RpcStatus::NOT_READY;
     // Only an aggregate completed since the last snapshot makes a graph ready:
     // once enqueue has started a new volume, the snapshot is the previous
     // shot's result, which a decoder session would report as NOT_READY.
@@ -434,6 +439,13 @@ RpcStatus DecodingSession::read_result_core(bool logical, int64_t first_arg,
       graph_result_ =
           graph ? graph->streaming_result() : task_graph_streaming_result{};
       shot_state = ShotState::collecting;
+      // With a FINAL row the shot may still be running (a client may consume
+      // corrections as windows commit): keep counting, or a round lost right
+      // after this read would go unseen.
+      if (shot_closed || !has_final_mapping()) {
+        expected_counter = 0;
+        shot_closed = false;
+      }
     }
     out_len = result_len;
     return RpcStatus::OK;
@@ -452,6 +464,8 @@ RpcStatus DecodingSession::reset_core() {
     graph_result_ =
         graph ? graph->streaming_result() : task_graph_streaming_result{};
     shot_state = ShotState::collecting;
+    expected_counter = 0;
+    shot_closed = false;
     return RpcStatus::OK;
   } catch (const std::exception &e) {
     cudaq::qec::error("DecodingSession::reset_core: {}", e.what());
@@ -480,13 +494,61 @@ static void capture_syndromes(const slot::EnqueueView &req) {
   callback(packed.data(), packed.size());
 }
 
-bool DecodingSession::admit_enqueue() {
+const char *DecodingSession::input_gap(const slot::EnqueueView &req,
+                                       round_type type) const {
+  // A task graph discards rounds after FINAL until it is cleared, so a shot
+  // whose opening reset was lost must not be answered OK.
+  if (shot_closed)
+    return "a round arrived after FINAL without a reset";
+  if (req.counter != expected_counter)
+    return "a round was lost, repeated or reordered before the server";
+  if (enqueues_per_shot == 0)
+    return nullptr;
+  // expected_counter < enqueues_per_shot here, so the sum cannot wrap.
+  const bool last = req.counter + 1 == enqueues_per_shot;
+  if (type == round_type::FINAL && !last)
+    return "the shot ended with rounds missing";
+  if (type != round_type::FINAL && last)
+    return "the shot has more rounds than configured";
+  return nullptr;
+}
+
+bool DecodingSession::has_final_mapping() const {
+  for (const auto &[id, row] : mapping_table)
+    if (row.type == round_type::FINAL)
+      return true;
+  return false;
+}
+
+bool DecodingSession::admit_enqueue(const slot::EnqueueView &req,
+                                    round_type type) {
+  // Already refused until a reset; enqueue_core ignores the round, and the
+  // result read must keep reporting the failure rather than a gap after it.
+  if (shot_state == ShotState::failed)
+    return true;
   // The shot already lost a round: do not queue more work for a result nobody
   // can use.
   if (shot_state == ShotState::dropped) {
     ++drop_count;
     return false;
   }
+  if (!require_sequential_counter)
+    return true;
+  // Input integrity: a counter that is not this round's position in the shot
+  // means a round was lost, repeated or reordered before it got here (for
+  // example dropped by a lossy transport), and a shot of the wrong length means
+  // one never got a number at all. The decoder would otherwise decode a
+  // different stream than the one sent and report OK.
+  if (const char *why = input_gap(req, type)) {
+    cudaq::qec::error("DecodingSession: {} (counter {}, expected {}, "
+                      "enqueues_per_shot {})",
+                      why, req.counter, expected_counter, enqueues_per_shot);
+    ++drop_count;
+    shot_state = ShotState::dropped;
+    return false;
+  }
+  expected_counter = req.counter + 1;
+  shot_closed = type == round_type::FINAL;
   return true;
 }
 
@@ -530,7 +592,7 @@ void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
   stats.parsed(rid);
 
   // Refused rounds are answered at once so the intake thread keeps polling.
-  if (!admit_enqueue()) {
+  if (!admit_enqueue(req, mapping_it->second.type)) {
     slot::write_response(tx_slot, rid, ptp, RpcStatus::SYNDROMES_DROPPED);
     return;
   }

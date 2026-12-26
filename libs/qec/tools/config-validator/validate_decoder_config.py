@@ -725,6 +725,34 @@ def syndrome_mapping_checks(rows, where):
     return problems
 
 
+def input_integrity_checks(doc):
+    """multi_decoder_config::validate_input_integrity(), run by the parser."""
+    rows = doc.get("syndrome_mapping")
+    has_final = isinstance(rows, list) and any(
+        isinstance(row, dict) and row.get("type") == "final" for row in rows)
+    for index, decoder in enumerate(doc["decoders"]):
+        if not isinstance(decoder, dict):
+            continue
+        where = f"decoders/{index}"
+        who = f"decoder {decoder.get('id', '?')}"
+        counter = LlvmScalars.boolean(decoder.get("require_sequential_counter"))
+        if counter and decoder.get("dispatch") == "device_graph":
+            return [(where,
+                     f"{who}: require_sequential_counter is not supported with "
+                     "dispatch: device_graph, which does not check the counter")
+                   ]
+        if not LlvmScalars.integer(decoder.get("enqueues_per_shot", 0)):
+            continue
+        if not counter:
+            return [(where, f"{who}: enqueues_per_shot needs "
+                     "require_sequential_counter: true")]
+        if not has_final:
+            return [(where,
+                     f"{who}: enqueues_per_shot needs a syndrome_mapping "
+                     "row with type: final to mark the end of a shot")]
+    return []
+
+
 def server_checks_for_decoder(decoder, where):
     """Cross-field rules the server enforces while parsing one decoder entry."""
     who = f"decoder {decoder.get('id', '?')}"
@@ -858,6 +886,7 @@ def server_checks(doc):
         problems.extend(
             syndrome_mapping_checks(doc["syndrome_mapping"],
                                     "syndrome_mapping"))
+    problems.extend(input_integrity_checks(doc))
     return problems
 
 

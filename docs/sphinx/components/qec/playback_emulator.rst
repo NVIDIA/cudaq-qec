@@ -270,6 +270,13 @@ whole number of milliseconds. The tick and every timeout must be positive.
      - ``--lead-in``
      - 20 ms
      - Setup time between starting the run and tick 0.
+   * - ``sequence_counter``
+     - ``--sequence-counter``
+     - off
+     - Number each decoder's enqueue requests 0, 1, 2, ... within a shot, for
+       a decoder configured with ``require_sequential_counter``. Otherwise
+       every request carries 0. Without a ``type: final`` mapping row a
+       result read ends the shot; give one made mid-shot ``reset=0``.
    * - ``udp_timeout_ms``
      - ``--udp-timeout``
      - 200 ms

@@ -145,7 +145,15 @@ def test_pymatching_config_yaml_roundtrip():
     assert args["merge_strategy"] == "smallest_weight"
 
 
-def test_overload_option():
+def test_overload_and_input_integrity_options():
+    config = qec.decoder_config()
+    assert config.require_sequential_counter is False
+    assert config.enqueues_per_shot == 0
+    config.require_sequential_counter = True
+    config.enqueues_per_shot = 21
+    assert config.require_sequential_counter is True
+    assert config.enqueues_per_shot == 21
+
     options = qec.TaskGraphOptions()
     assert options.async_enqueue_wait_us == -1
     options.async_enqueue_wait_us = 2500

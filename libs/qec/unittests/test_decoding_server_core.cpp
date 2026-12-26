@@ -910,6 +910,171 @@ TEST(DecodingSessionInline, AsyncGraphAnswersBusyThenDroppedUntilReset) {
   EXPECT_EQ(tx[sizeof(RPCResponse)] & 1u, 1u);
 }
 
+// Input integrity (require_sequential_counter): a request whose counter is
+// not the previous one plus one means a round never arrived. The session
+// refuses the shot with SYNDROMES_DROPPED instead of decoding a stream with a
+// hole in it and reporting OK. Off by default: any counter is accepted.
+TEST(DecodingSessionInline, CounterGapMarksTheShotDroppedWhenRequired) {
+  std::vector<uint8_t> tx(64, 0);
+  const auto enqueue = [&tx](DecodingSession &session, uint32_t rid,
+                             uint64_t counter) {
+    auto request = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                                 make_enqueue_payload(counter, {1, 0}));
+    session.handle_enqueue(request.data(), tx.data(), request.size());
+  };
+
+  { // Default: the counter is an unchecked application tag.
+    auto [session, decoder] = make_graph_session();
+    enqueue(*session, 1, 7);
+    expect_tx_status(tx, RpcStatus::OK, 1);
+    enqueue(*session, 2, 99);
+    expect_tx_status(tx, RpcStatus::OK, 2);
+    EXPECT_EQ(session->drop_count.load(), 0u);
+  }
+
+  auto [session, decoder] = make_graph_session();
+  session->require_sequential_counter = true;
+  enqueue(*session, 1, 0);
+  expect_tx_status(tx, RpcStatus::OK, 1);
+  // Without a FINAL mapping a result read with reset ends the shot.
+  auto consume = make_cqr_slot(kGetCorrectionsFunctionId, 2,
+                               make_get_corrections_payload(1, true));
+  session->handle_get_corrections(consume.data(), tx.data(), consume.size());
+  expect_tx_status(tx, RpcStatus::OK, 2);
+  enqueue(*session, 1, 0);
+  expect_tx_status(tx, RpcStatus::OK, 1);
+  enqueue(*session, 2, 1);
+  expect_tx_status(tx, RpcStatus::OK, 2);
+  enqueue(*session, 3, 3); // 2 never arrived
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 3);
+  enqueue(*session, 4, 4);
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 4);
+  auto read = make_cqr_slot(kGetCorrectionsFunctionId, 5,
+                            make_get_corrections_payload(1, false));
+  session->handle_get_corrections(read.data(), tx.data(), read.size());
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 5);
+  EXPECT_EQ(session->drop_count.load(), 2u);
+
+  auto rst = make_cqr_slot(kResetDecoderFunctionId, 6, make_reset_payload());
+  session->handle_reset(rst.data(), tx.data(), rst.size());
+  expect_tx_status(tx, RpcStatus::OK, 6);
+  enqueue(*session, 7, 0); // a reset starts the numbering over
+  expect_tx_status(tx, RpcStatus::OK, 7);
+  enqueue(*session, 8, 0); // a repeat is as wrong as a gap
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 8);
+  session->handle_reset(rst.data(), tx.data(), rst.size());
+  enqueue(*session, 9, 1); // the shot's first round never arrived
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, 9);
+}
+
+// Shot boundaries and length with a FINAL mapping row. FINAL closes the shot
+// until it is cleared, a mid-shot result read with reset does not restart the
+// numbering, and enqueues_per_shot catches rounds that never got a number.
+TEST(DecodingSessionInline, ShotLengthAndBoundariesWithAFinalMapping) {
+  std::vector<uint8_t> tx(64, 0);
+  auto [session, decoder] = make_graph_session();
+  auto *s = session.get();
+  s->require_sequential_counter = true;
+  s->enqueues_per_shot = 3;
+  s->mapping_table[1] = {round_type::FINAL};
+  uint32_t rid = 0;
+  const auto enqueue = [&](uint64_t counter, uint64_t mapping,
+                           RpcStatus expected) {
+    auto request =
+        make_cqr_slot(kEnqueueSyndromesFunctionId, ++rid,
+                      make_enqueue_payload(counter, {1, 0}, mapping));
+    s->handle_enqueue(request.data(), tx.data(), request.size());
+    expect_tx_status(tx, expected, rid);
+  };
+  const auto read = [&](bool reset, RpcStatus expected) {
+    auto request = make_cqr_slot(kGetCorrectionsFunctionId, ++rid,
+                                 make_get_corrections_payload(1, reset));
+    s->handle_get_corrections(request.data(), tx.data(), request.size());
+    expect_tx_status(tx, expected, rid);
+  };
+  const auto read_logical = [&](RpcStatus expected) {
+    auto request =
+        make_cqr_slot(kGetLogicalMeasurementsFunctionId, ++rid,
+                      make_get_logical_measurements_payload(0, 1, false));
+    s->handle_get_logical_measurements(request.data(), tx.data(),
+                                       request.size());
+    expect_tx_status(tx, expected, rid);
+  };
+  const auto reset = [&] {
+    auto request =
+        make_cqr_slot(kResetDecoderFunctionId, ++rid, make_reset_payload());
+    s->handle_reset(request.data(), tx.data(), request.size());
+    expect_tx_status(tx, RpcStatus::OK, rid);
+  };
+  const auto ok = RpcStatus::OK, dropped = RpcStatus::SYNDROMES_DROPPED;
+
+  // Two complete shots, the first cleared by a result read with reset.
+  for (bool consume : {true, false}) {
+    enqueue(0, 0, ok);
+    enqueue(1, 0, ok);
+    enqueue(2, 1, ok);
+    read(consume, ok);
+  }
+  EXPECT_EQ(s->drop_count.load(), 0u);
+  // The reset that should open the third shot is lost.
+  enqueue(0, 0, dropped);
+  reset();
+
+  // One round fewer than the experiment sends, numbered without a gap.
+  enqueue(0, 0, ok);
+  enqueue(1, 1, dropped);
+  read(false, dropped);
+  read_logical(dropped);
+  reset();
+
+  // One round more.
+  enqueue(0, 0, ok);
+  enqueue(1, 0, ok);
+  enqueue(2, 0, dropped);
+  reset();
+
+  // The FINAL round never arrives: committed windows are not the result, and
+  // the next shot does not silently continue this one.
+  enqueue(0, 0, ok);
+  enqueue(1, 0, ok);
+  read(false, RpcStatus::NOT_READY);
+  enqueue(0, 0, dropped);
+  reset();
+
+  // Unset length: corrections can be consumed mid-shot, and the round lost
+  // right after such a read is still seen.
+  s->enqueues_per_shot = 0;
+  enqueue(0, 0, ok);
+  read(true, ok);
+  enqueue(2, 1, dropped);
+  reset();
+  enqueue(0, 0, ok);
+  read(true, ok);
+  enqueue(1, 0, ok);
+  enqueue(2, 1, ok);
+  reset();
+
+  // Any shot length, still gap-checked. A round after FINAL is refused even
+  // when its number follows on.
+  enqueue(0, 0, ok);
+  enqueue(1, 1, ok);
+  enqueue(2, 0, dropped);
+  reset();
+  enqueue(1, 1, dropped);
+  reset();
+
+  // A malformed request keeps its own error: the round after it is not
+  // reported as a gap, and a wrong return_size is not hidden by NOT_READY.
+  s->enqueues_per_shot = 3;
+  auto wide = make_cqr_slot(kGetCorrectionsFunctionId, ++rid,
+                            make_get_corrections_payload(2, false));
+  s->handle_get_corrections(wide.data(), tx.data(), wide.size());
+  expect_tx_status(tx, RpcStatus::BAD_REQUEST, rid);
+  enqueue(0, 7, RpcStatus::BAD_REQUEST);
+  enqueue(1, 0, ok);
+  read(false, RpcStatus::INTERNAL_ERROR);
+}
+
 TEST(DecodingSessionCreate, NullTaskGraphFailsCreate) {
   EXPECT_THROW(DecodingSession::create(
                    std::unique_ptr<cudaq::qec::decoding_task_graph>{}),
@@ -1303,6 +1468,34 @@ syndrome_mapping:
                            make_enqueue_payload(2, {1}, /*mapping_id=*/9));
   session.handle_enqueue(bad.data(), tx.data(), bad.size());
   expect_tx_status(tx, RpcStatus::BAD_REQUEST, 3);
+}
+
+TEST(SessionRegistryLoad, CarriesTheInputIntegrityOptionsToTheSession) {
+  auto config =
+      cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          R"(decoders:
+  - id: 0
+    type: single_error_lut
+    require_sequential_counter: true
+    enqueues_per_shot: 5
+    block_size: 1
+    syndrome_size: 1
+    H_sparse: [0,-1]
+    O_sparse: [0,-1]
+    D_sparse: [0,-1]
+syndrome_mapping:
+  - {id: 1, type: final}
+)");
+  SessionRegistry registry;
+  registry.load_from_config(config, "integrity_options");
+  EXPECT_TRUE(registry.get(0).require_sequential_counter);
+  EXPECT_EQ(registry.get(0).enqueues_per_shot, 5u);
+
+  // A configuration changed in code after parsing gets the same checks.
+  config.syndrome_mapping.clear();
+  SessionRegistry refused;
+  EXPECT_THROW(refused.load_from_config(config, "integrity_options"),
+               std::runtime_error);
 }
 
 TEST(DecodingSessionInline, AnUndeclaredMappingIdIsStillRejected) {

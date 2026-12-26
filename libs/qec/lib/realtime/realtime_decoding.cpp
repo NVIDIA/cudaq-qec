@@ -743,8 +743,9 @@ int configure_decoders(
   // than silently later, on a different transport.
   try {
     config.validate_syndrome_mapping();
+    config.validate_input_integrity();
   } catch (const std::exception &e) {
-    CUDA_QEC_WARN("Invalid syndrome_mapping: {}", e.what());
+    CUDA_QEC_WARN("Invalid decoder configuration: {}", e.what());
     return 1;
   }
 

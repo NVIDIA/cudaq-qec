@@ -97,6 +97,9 @@ void print_usage() {
          "                      derive decoder_ids from their --*-endpoint=);\n"
          "                      its 'type: final' row tags enqueue_data\n"
          "  --tick=DURATION     wall-clock width of one tick (default: 1us)\n"
+         "  --sequence-counter  number each decoder's enqueue requests 0, 1, "
+         "2, ... in the wire `counter` field (for servers configured with "
+         "require_sequential_counter)\n"
          "  --lead-in=DURATION  setup time before the first tick (default: "
          "20ms)\n"
          "  --backend=NAME      null | inproc | udp | cpu_roce (default: "
@@ -267,6 +270,8 @@ int main(int argc, char **argv) {
         schedule_path = a.substr(11);
       } else if (starts_with(a, "--tick=")) {
         tick_ns = parse_duration_ns(a.substr(7));
+      } else if (a == "--sequence-counter") {
+        params.sequence_counter = true;
       } else if (starts_with(a, "--lead-in=")) {
         params.lead_in_ns = parse_duration_ns(a.substr(10));
       } else if (starts_with(a, "--udp-timeout=")) {
