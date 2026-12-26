@@ -355,30 +355,13 @@ The client workflow is:
    raw logical readout once. An enqueue acknowledgement is not the correction;
    ``NOT_READY`` means the correction is not available yet.
 
-Two optional settings let a client learn that a shot's input is incomplete
-instead of timing out. Both are off by default.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 30 70
-
-   * - Setting
-     - Effect
-   * - ``task_graph.async_enqueue_wait_us``
-     - Graphs with ``async_streaming`` only. ``-1`` (default) waits for room
-       in the decoder's input queue indefinitely. With ``0`` or more, an
-       enqueue that still finds the queue full after that many microseconds
-       is answered ``BUSY`` and the round is not accepted.
-   * - ``require_sequential_counter``
-     - Per decoder, default ``false``. When ``true``, each enqueue request's
-       ``counter`` must be the previous accepted one plus one; the first
-       request after start-up or a reset sets the base. A gap is answered
-       ``SYNDROMES_DROPPED``.
-
-After either reply the shot cannot produce a correction: later enqueues and
+One optional setting lets a client learn that a decoder cannot keep up instead
+of timing out. ``task_graph.async_enqueue_wait_us``, for graphs with
+``async_streaming``, defaults to ``-1``: wait for room in the decoder's input
+queue indefinitely. With ``0`` or more, an enqueue that still finds the queue
+full after that many microseconds is answered ``BUSY`` and the round is not
+accepted. The shot then cannot produce a correction: later enqueues and
 ``get_corrections`` are answered ``SYNDROMES_DROPPED`` until ``reset_decoder``.
-A client that enables ``require_sequential_counter`` must number its requests;
-``playback-emulator --sequence-counter`` does so.
 
 For CUDA-Q clients, see :ref:`cpp_realtime_decoding_api`. Third-party clients
 must implement the protocol matching the server package; see
@@ -443,8 +426,7 @@ Troubleshooting
      - Use the same image for generation and serving. Check the selected
        plugin, its required arguments and its support for the generated model.
    * - Enqueue is answered ``BUSY`` or ``SYNDROMES_DROPPED``
-     - The decoder could not keep up, or a request was lost before the
-       server. Call ``reset_decoder`` and repeat the shot; lower the round
+     - The decoder could not keep up. Call ``reset_decoder`` and repeat the shot; lower the round
        rate, add workers or raise ``async_enqueue_wait_us`` if it recurs.
    * - No final correction or incorrect logical result
      - Check the decoder ID, raw measurement order and FINAL mapping. Send

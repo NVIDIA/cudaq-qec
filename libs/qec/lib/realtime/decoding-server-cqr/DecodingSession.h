@@ -47,10 +47,9 @@ using GraphResourcesPtr = std::unique_ptr<void, GraphResourcesDeleter>;
 /// owner assert (owner_thread below).
 struct DecodingSession {
   // `dropped`: this shot's input is incomplete -- a round was refused because
-  // the decoder's input queue stayed full (async_enqueue_wait_us), or a request
-  // arrived out of sequence (require_sequential_counter). The shot cannot be
-  // decoded; further rounds and result reads answer SYNDROMES_DROPPED until
-  // reset_decoder.
+  // the decoder's input queue stayed full (async_enqueue_wait_us). The shot
+  // cannot be decoded; further rounds and result reads answer
+  // SYNDROMES_DROPPED until reset_decoder.
   enum class ShotState { collecting, result_ready, failed, dropped };
 
   // -- Decode endpoint and GPU resources --
@@ -71,12 +70,6 @@ struct DecodingSession {
   // any later enqueue returns to collecting. It remains independent of
   // decoder_result::converged.
   ShotState shot_state = ShotState::collecting;
-
-  // Input integrity check (decoder_config::require_sequential_counter): the
-  // counter the next enqueue must carry, unset until a first request, a
-  // reset, or a result read with reset establishes the base.
-  bool require_sequential_counter = false;
-  std::optional<uint64_t> expected_counter;
   size_t accepted_syndromes = 0;
 
   // id -> round shape.  Never empty: create() installs the pass-through BULK
@@ -167,6 +160,17 @@ struct DecodingSession {
 
   // -- Payload-level cores (the single implementation of the decoder-facing
   //    logic; handle_* parse/validate the slot and delegate here) --
+
+  /// Whether a round may be enqueued: false once a round of the shot was
+  /// refused.  Every caller of enqueue_core() asks first and answers
+  /// SYNDROMES_DROPPED on false.
+  bool admit_enqueue();
+  /// The reply to a round passed to enqueue_core(): BUSY when the full queue
+  /// refused it, else OK.
+  cudaq::qec::decoding::rpc::RpcStatus enqueue_reply() const {
+    using cudaq::qec::decoding::rpc::RpcStatus;
+    return shot_state == ShotState::dropped ? RpcStatus::BUSY : RpcStatus::OK;
+  }
 
   /// Core of enqueue_syndromes.  Fire-and-forget contract: never produces a
   /// response; failures latch shot_state = failed and surface as

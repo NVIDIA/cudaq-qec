@@ -294,9 +294,11 @@ void DecodingSession::enqueue_core(const slot::EnqueueView &req,
         accepted_syndromes = 0;
       }
     }
-  } catch (const cudaq::qec::async_queue_full_error &) {
+  } catch (const cudaq::qec::async_queue_full_error &e) {
     // Overload: this round was not accepted. Not an internal error -- the
     // caller is told BUSY now and SYNDROMES_DROPPED for the rest of the shot.
+    // Logged once per shot: later rounds are refused before they get here.
+    cudaq::qec::error("DecodingSession: shot dropped: {}", e.what());
     ++drop_count;
     shot_state = ShotState::dropped;
   } catch (const std::exception &e) {
@@ -432,7 +434,6 @@ RpcStatus DecodingSession::read_result_core(bool logical, int64_t first_arg,
       graph_result_ =
           graph ? graph->streaming_result() : task_graph_streaming_result{};
       shot_state = ShotState::collecting;
-      expected_counter.reset();
     }
     out_len = result_len;
     return RpcStatus::OK;
@@ -451,7 +452,6 @@ RpcStatus DecodingSession::reset_core() {
     graph_result_ =
         graph ? graph->streaming_result() : task_graph_streaming_result{};
     shot_state = ShotState::collecting;
-    expected_counter.reset();
     return RpcStatus::OK;
   } catch (const std::exception &e) {
     cudaq::qec::error("DecodingSession::reset_core: {}", e.what());
@@ -478,6 +478,16 @@ static void capture_syndromes(const slot::EnqueueView &req) {
     if ((req.packed_bits[i / 8] >> (i % 8)) & 1u)
       packed[i / 8] |= static_cast<uint8_t>(1u << (7 - (i % 8)));
   callback(packed.data(), packed.size());
+}
+
+bool DecodingSession::admit_enqueue() {
+  // The shot already lost a round: do not queue more work for a result nobody
+  // can use.
+  if (shot_state == ShotState::dropped) {
+    ++drop_count;
+    return false;
+  }
+  return true;
 }
 
 void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
@@ -519,30 +529,10 @@ void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
   }
   stats.parsed(rid);
 
-  // The shot already lost a round to overload: do not queue more work for a
-  // result nobody can use. Answer at once so the intake thread keeps polling.
-  if (shot_state == ShotState::dropped) {
-    ++drop_count;
+  // Refused rounds are answered at once so the intake thread keeps polling.
+  if (!admit_enqueue()) {
     slot::write_response(tx_slot, rid, ptp, RpcStatus::SYNDROMES_DROPPED);
     return;
-  }
-
-  // Input integrity: a counter that is not the successor of the last
-  // accepted one means a round was lost, repeated or reordered before it
-  // reached this handler (for example dropped by a lossy transport). The
-  // decoder would otherwise decode a different stream than the one sent and
-  // report OK. Refuse the shot explicitly instead.
-  if (require_sequential_counter) {
-    if (expected_counter && req.counter != *expected_counter) {
-      cudaq::qec::error("DecodingSession::handle_enqueue: counter {} where {} "
-                        "was expected; syndromes were lost before the server",
-                        req.counter, *expected_counter);
-      ++drop_count;
-      shot_state = ShotState::dropped;
-      slot::write_response(tx_slot, rid, ptp, RpcStatus::SYNDROMES_DROPPED);
-      return;
-    }
-    expected_counter = req.counter + 1;
   }
 
   {
@@ -572,9 +562,7 @@ void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
   // failure latched above surfaces at the next get_corrections.
   // BUSY: this is the round that found the input queue full for the whole
   // async_enqueue_wait_us budget; it was not accepted.
-  slot::write_response(tx_slot, rid, ptp,
-                       shot_state == ShotState::dropped ? RpcStatus::BUSY
-                                                        : RpcStatus::OK);
+  slot::write_response(tx_slot, rid, ptp, enqueue_reply());
 }
 
 void DecodingSession::handle_get_corrections(const void *rx_slot, void *tx_slot,

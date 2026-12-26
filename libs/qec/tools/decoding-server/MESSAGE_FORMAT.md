@@ -92,6 +92,8 @@ Status:
 |---|---|
 | Accepted (not necessarily decoded) | `OK` |
 | `arg_len < 32 + B`, `N == 0`, `N > 2^20`, or mapping ID not configured | `BAD_REQUEST`, session latched `failed` |
+| Input queue full for `async_enqueue_wait_us` | `BUSY`, shot dropped |
+| Shot dropped, by this request or an earlier one (see the status codes below) | `SYNDROMES_DROPPED` |
 
 A decoder-side failure after acceptance cannot be reported here. The session
 latches `failed` and the next `get_corrections` returns `INTERNAL_ERROR`; only
@@ -129,6 +131,7 @@ Offset       | Size | Field
 | No decode completed yet in this epoch | `NOT_READY` | 0 |
 | `reset = 1` on a decoder with logical measurements before its shot has ended | `NOT_READY` | 0 |
 | Session latched `failed`, or decoder threw | `INTERNAL_ERROR` | 0 |
+| Shot dropped (see the status codes below) | `SYNDROMES_DROPPED` | 0 |
 
 `reset = 1` clears the correction bits after copying them out (decoder
 `clear_corrections()`); queued syndromes and decoder state survive. A decoder
@@ -182,6 +185,7 @@ Offset       | Size | Field
 | `arg_len < 25`, `R = 0`, `[first, first + R)` runs past the logical measurements, or the decoder has none | `BAD_REQUEST` | 0 |
 | One in the range not released yet, or `reset = 1` before the shot has ended | `NOT_READY` | 0 |
 | Session latched `failed`, or decoder threw | `INTERNAL_ERROR` | 0 |
+| Shot dropped (see the status codes below) | `SYNDROMES_DROPPED` | 0 |
 
 `reset = 1` consumes the shot after copying, as `get_corrections` does. A
 reset read of either result consumes the shot for both: after
@@ -224,7 +228,7 @@ message must keep `decoder_id` at offset 24.
 | `INTERNAL_ERROR` | 3 | Decoder exception, or latched enqueue failure |
 | `NOT_READY` | 4 | A read before its result is ready; retry |
 | `BUSY` | 5 | `enqueue_syndromes` only, and only with `async_enqueue_wait_us` set to 0 or more: the decoder's input queue stayed full for that long and this round was not accepted |
-| `SYNDROMES_DROPPED` | 6 | This shot's input is incomplete: an earlier round was answered `BUSY`, or (with `require_sequential_counter: true`) a request's `counter` was not the previous one plus one. Further rounds are not accepted and no result exists until `reset_decoder` |
+| `SYNDROMES_DROPPED` | 6 | This shot's input is incomplete: an earlier round was answered `BUSY`. Further rounds are not accepted and no result exists until `reset_decoder` |
 
 `arg_len` is validated as a lower bound; trailing bytes beyond the payload are
 ignored. Senders should still emit exact lengths.

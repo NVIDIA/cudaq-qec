@@ -98,8 +98,10 @@ DispatchResult dispatch_rpc(DecodingSession &dec, const std::uint8_t *bytes,
     const auto mapping = dec.mapping_table.find(view.syndrome_mapping_id);
     if (mapping == dec.mapping_table.end())
       return {RpcStatus::BAD_REQUEST, 0};
+    if (!dec.admit_enqueue())
+      return {RpcStatus::SYNDROMES_DROPPED, 0};
     dec.enqueue_core(view, mapping->second.type);
-    return {RpcStatus::OK, 0};
+    return {dec.enqueue_reply(), 0};
   }
 
   if (header->function_id == kGetCorrectionsFunctionId) {

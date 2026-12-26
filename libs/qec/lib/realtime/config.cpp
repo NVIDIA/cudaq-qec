@@ -2045,8 +2045,6 @@ struct MappingTraits<cudaq::qec::decoding::config::decoder_config> {
     // configs; make it optional here and enforce the constraint below.
     io.mapOptional("type", config.type, std::string{});
     io.mapOptional("task_graph", config.task_graph);
-    io.mapOptional("require_sequential_counter",
-                   config.require_sequential_counter, false);
     const std::string &schema_type = config.effective_decoder_type();
     const auto *schema =
         cudaq::qec::decoding::config::find_decoder_schema(schema_type);
@@ -3196,8 +3194,6 @@ std::string decoder_config_json_schema() {
        llvm::json::Object{{"$ref", "#/$defs/dem_chunks_or_name"}}},
       {"decoder_custom_args", llvm::json::Object{{"type", "object"}}},
       {"task_graph", llvm::json::Object{{"$ref", "#/$defs/task_graph"}}},
-      {"require_sequential_counter",
-       llvm::json::Object{{"type", "boolean"}, {"default", false}}},
   };
 
   // Per-type dispatch of decoder_custom_args, generated from the registry:

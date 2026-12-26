@@ -44,10 +44,6 @@ struct run_params {
   // syndrome_mapping_id each `enqueue_data` sends; a `type: final` row ends
   // the shot on the decoding server. Streams always send 0.
   std::int64_t final_mapping_id = 0;
-  /// Stamp each enqueue request's `counter` with its position in that
-  /// decoder's stream since the last reset (0, 1, 2, ...) instead of 0, for
-  /// servers configured with `require_sequential_counter`.
-  bool sequence_counter = false;
 };
 
 /// One pre-serialized round: where its frame sits in the run_plan's frame

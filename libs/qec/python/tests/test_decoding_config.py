@@ -145,6 +145,13 @@ def test_pymatching_config_yaml_roundtrip():
     assert args["merge_strategy"] == "smallest_weight"
 
 
+def test_overload_option():
+    options = qec.TaskGraphOptions()
+    assert options.async_enqueue_wait_us == -1
+    options.async_enqueue_wait_us = 2500
+    assert options.async_enqueue_wait_us == 2500
+
+
 def test_legacy_custom_arg_error_rates_are_accepted_but_not_plugin_params():
     dc = qec.decoder_config()
     dc.type = "pymatching"

@@ -57,16 +57,6 @@ struct task_graph_options {
   /// periods of a windowed graph's widest layer, so that many of its windows
   /// decode at once, else 32.
   std::size_t async_queue_capacity = 0;
-  /// Overload policy for asynchronous streaming: the longest a non-FINAL
-  /// enqueue_syndrome may wait for room in a full queue, in microseconds.
-  /// Negative, the default, waits indefinitely (back-pressure). Zero refuses
-  /// at once; a positive budget absorbs a short stall and refuses only if
-  /// the queue is still full when it expires. A refused round is not
-  /// accepted and enqueue_syndrome throws async_queue_full_error, so a
-  /// real-time caller can report overload instead of stalling its intake
-  /// without bound. decoding_task_graph::set_async_enqueue_wait_us() changes
-  /// it later.
-  std::int64_t async_enqueue_wait_us = -1;
   /// CPU reserved for the asynchronous coordinator, or -1 to inherit the
   /// constructing thread's affinity. This pins only the coordinator; decoder
   /// pool workers retain their separately configured affinity.
@@ -87,6 +77,16 @@ struct task_graph_options {
   /// `async_coordinator_cpu` is an error; one shared with another decoder's
   /// asynchronous graph is a warning. Synchronous graphs ignore it.
   std::vector<int> async_worker_cpus;
+  /// Overload policy for asynchronous streaming: the longest a non-FINAL
+  /// enqueue_syndrome may wait for room in a full queue, in microseconds.
+  /// Negative, the default, waits indefinitely (back-pressure). Zero refuses
+  /// at once; a positive budget absorbs a short stall and refuses only if
+  /// the queue is still full when it expires. A refused round is not
+  /// accepted and enqueue_syndrome throws async_queue_full_error, so a
+  /// real-time caller can report overload instead of stalling its intake
+  /// without bound. decoding_task_graph::set_async_enqueue_wait_us() changes
+  /// it later.
+  std::int64_t async_enqueue_wait_us = -1;
   bool operator==(const task_graph_options &) const = default;
 };
 
