@@ -5804,6 +5804,52 @@ TEST(DecoderNodeModelTest, AsyncStreamingOptionsParseAndRoundTrip) {
             config.task_graph->options);
 }
 
+// The overload option: absent means the existing behaviour (wait indefinitely)
+// and nothing is emitted for it; set, it parses, emits and round-trips; a wait
+// below -1 is refused.
+TEST(DecoderNodeModelTest, OverloadOptionsParseRoundTripAndDefault) {
+  ScopedDemFile dem;
+  const auto base =
+      node_model_yaml("          stim_dem_path: " + dem.path().string() + "\n");
+  const std::string marker = "    task_graph:\n";
+  ASSERT_NE(base.find(marker), std::string::npos);
+
+  const auto defaults = parse_one(base);
+  ASSERT_TRUE(defaults.task_graph.has_value());
+  EXPECT_EQ(defaults.task_graph->options.async_enqueue_wait_us, -1);
+  cudaq::qec::decoding::config::multi_decoder_config plain;
+  plain.decoders.push_back(defaults);
+  const auto plain_yaml = plain.to_yaml_str(200);
+  EXPECT_EQ(plain_yaml.find("async_enqueue_wait_us"), std::string::npos);
+
+  auto yaml = base;
+  const auto at = yaml.find(marker);
+  yaml.insert(at + marker.size(), "      async_streaming: true\n"
+                                  "      async_enqueue_wait_us: 2500\n");
+  const auto config = parse_one(yaml);
+  ASSERT_TRUE(config.task_graph.has_value());
+  EXPECT_EQ(config.task_graph->options.async_enqueue_wait_us, 2500);
+
+  cudaq::qec::decoding::config::multi_decoder_config multi_config;
+  multi_config.decoders.push_back(config);
+  const auto emitted = multi_config.to_yaml_str(200);
+  EXPECT_NE(emitted.find("async_enqueue_wait_us: 2500"), std::string::npos);
+  const auto round_tripped =
+      cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          emitted);
+  EXPECT_EQ(round_tripped.decoders.front().task_graph->options,
+            config.task_graph->options);
+
+  auto invalid = base;
+  invalid.insert(invalid.find(marker) + marker.size(),
+                 "      async_streaming: true\n"
+                 "      async_enqueue_wait_us: -2\n");
+  EXPECT_THROW(
+      (void)cudaq::qec::decoding::config::multi_decoder_config::from_yaml_str(
+          invalid),
+      std::runtime_error);
+}
+
 TEST(DecoderNodeModelTest, RejectsCoordinatorCpuBelowSentinel) {
   ScopedDemFile dem;
   auto yaml =

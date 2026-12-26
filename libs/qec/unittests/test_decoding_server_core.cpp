@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -68,8 +69,9 @@ public:
   decode(const std::vector<cudaq::qec::float_t> &syndrome) override {
     if (throw_on_decode)
       throw std::runtime_error("controlled decoder failure");
-    if (decode_delay.count() != 0)
-      std::this_thread::sleep_for(decode_delay);
+    const auto delay = decode_delay.load();
+    if (delay.count() != 0)
+      std::this_thread::sleep_for(delay);
     cudaq::qec::decoder_result result;
     result.converged = converged;
     result.result = {syndrome.at(0)};
@@ -78,7 +80,9 @@ public:
 
   bool converged = false;
   bool throw_on_decode = false;
-  std::chrono::milliseconds decode_delay{0};
+  /// Atomic: a test may change it while an async graph is decoding.
+  std::atomic<std::chrono::milliseconds> decode_delay{
+      std::chrono::milliseconds(0)};
 };
 
 // Claims graph dispatch and returns a heap-allocated (but otherwise inert --
@@ -839,6 +843,70 @@ TEST(DecodingSessionInline, AsyncGraphCountsEveryCompletedOperationInABurst) {
   expect_tx_status(tx, RpcStatus::OK, 3);
   EXPECT_EQ(session->decode_count.load(), 2u);
   EXPECT_EQ(session->graph->streaming_result().generation, 2u);
+  EXPECT_EQ(tx[sizeof(RPCResponse)] & 1u, 1u);
+}
+
+// Overload policy (zero wait budget) through the RPC surface: the round that
+// finds the asynchronous queue full is answered BUSY at once, the rest of that
+// shot and its result read are answered SYNDROMES_DROPPED, and a reset starts a
+// clean shot that decodes normally. Nothing here waits on the slow decoder
+// except the reset.
+TEST(DecodingSessionInline, AsyncGraphAnswersBusyThenDroppedUntilReset) {
+  auto [session, decoder] = make_graph_session(/*async_streaming=*/true);
+  session->graph->set_async_enqueue_wait_us(0);
+  decoder->decode_delay = std::chrono::milliseconds(50);
+  std::vector<uint8_t> tx(64, 0);
+  const auto status_of = [&tx] {
+    RPCResponse response;
+    std::memcpy(&response, tx.data(), sizeof(response));
+    return static_cast<RpcStatus>(response.status);
+  };
+
+  // Each two-bit call is one record and one 50 ms decode, so the queue fills
+  // long before the first decode returns.
+  uint32_t rid = 1;
+  bool busy = false;
+  for (; rid <= 200 && !busy; ++rid) {
+    auto request = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                                 make_enqueue_payload(2 * (rid - 1), {1, 0}));
+    session->handle_enqueue(request.data(), tx.data(), request.size());
+    if (status_of() == RpcStatus::BUSY)
+      busy = true;
+    else
+      expect_tx_status(tx, RpcStatus::OK, rid);
+  }
+  ASSERT_TRUE(busy) << "the queue never reported full";
+  EXPECT_GT(rid, 2u);
+
+  auto later = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                             make_enqueue_payload(2 * rid, {1, 0}));
+  session->handle_enqueue(later.data(), tx.data(), later.size());
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, rid);
+  ++rid;
+
+  auto read = make_cqr_slot(kGetCorrectionsFunctionId, rid,
+                            make_get_corrections_payload(1, false));
+  session->handle_get_corrections(read.data(), tx.data(), read.size());
+  expect_tx_status(tx, RpcStatus::SYNDROMES_DROPPED, rid);
+  ++rid;
+  EXPECT_GE(session->drop_count.load(), 2u);
+  EXPECT_EQ(session->error_count.load(), 0u);
+
+  decoder->decode_delay = std::chrono::milliseconds(0);
+  auto rst = make_cqr_slot(kResetDecoderFunctionId, rid, make_reset_payload());
+  session->handle_reset(rst.data(), tx.data(), rst.size());
+  expect_tx_status(tx, RpcStatus::OK, rid);
+  ++rid;
+
+  auto clean = make_cqr_slot(kEnqueueSyndromesFunctionId, rid,
+                             make_enqueue_payload(0, {1, 0}));
+  session->handle_enqueue(clean.data(), tx.data(), clean.size());
+  expect_tx_status(tx, RpcStatus::OK, rid);
+  ++rid;
+  auto reread = make_cqr_slot(kGetCorrectionsFunctionId, rid,
+                              make_get_corrections_payload(1, false));
+  session->handle_get_corrections(reread.data(), tx.data(), reread.size());
+  expect_tx_status(tx, RpcStatus::OK, rid);
   EXPECT_EQ(tx[sizeof(RPCResponse)] & 1u, 1u);
 }
 

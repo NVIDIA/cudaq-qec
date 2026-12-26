@@ -294,6 +294,13 @@ void DecodingSession::enqueue_core(const slot::EnqueueView &req,
         accepted_syndromes = 0;
       }
     }
+  } catch (const cudaq::qec::async_queue_full_error &e) {
+    // Overload: this round was not accepted. Not an internal error -- the
+    // caller is told BUSY now and SYNDROMES_DROPPED for the rest of the shot.
+    // Logged once per shot: later rounds are refused before they get here.
+    cudaq::qec::error("DecodingSession: shot dropped: {}", e.what());
+    ++drop_count;
+    shot_state = ShotState::dropped;
   } catch (const std::exception &e) {
     cudaq::qec::error("DecodingSession::enqueue_core: {}", e.what());
     ++error_count;
@@ -341,6 +348,10 @@ RpcStatus DecodingSession::read_result_core(bool logical, int64_t first_arg,
   // does not make partially accumulated decoder state safe to reuse.
   if (shot_state == ShotState::failed)
     return RpcStatus::INTERNAL_ERROR;
+  // A round of this shot was refused under overload: there is no valid
+  // result to read. Say so explicitly until the client resets.
+  if (shot_state == ShotState::dropped)
+    return RpcStatus::SYNDROMES_DROPPED;
 
   try {
     const auto target = target_of(*this);
@@ -469,6 +480,16 @@ static void capture_syndromes(const slot::EnqueueView &req) {
   callback(packed.data(), packed.size());
 }
 
+bool DecodingSession::admit_enqueue() {
+  // The shot already lost a round: do not queue more work for a result nobody
+  // can use.
+  if (shot_state == ShotState::dropped) {
+    ++drop_count;
+    return false;
+  }
+  return true;
+}
+
 void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
                                      std::size_t slot_size) noexcept {
   SingleCallerGuard serial_guard(*this);
@@ -508,6 +529,12 @@ void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
   }
   stats.parsed(rid);
 
+  // Refused rounds are answered at once so the intake thread keeps polling.
+  if (!admit_enqueue()) {
+    slot::write_response(tx_slot, rid, ptp, RpcStatus::SYNDROMES_DROPPED);
+    return;
+  }
+
   {
     BusyScope busy;
     try {
@@ -533,7 +560,9 @@ void DecodingSession::handle_enqueue(const void *rx_slot, void *tx_slot,
   // handler returns, so an earlier write would not reach the client sooner.
   // OK certifies ingestion (deferred-error contract unchanged); a decode
   // failure latched above surfaces at the next get_corrections.
-  slot::write_response(tx_slot, rid, ptp, RpcStatus::OK);
+  // BUSY: this is the round that found the input queue full for the whole
+  // async_enqueue_wait_us budget; it was not accepted.
+  slot::write_response(tx_slot, rid, ptp, enqueue_reply());
 }
 
 void DecodingSession::handle_get_corrections(const void *rx_slot, void *tx_slot,

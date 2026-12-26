@@ -429,7 +429,8 @@ cudaqx_qec_decoding_server_print_stats() {
                 << " logical_measurements="
                 << session->get_logical_measurements_count.load()
                 << " resets=" << session->reset_count.load()
-                << " errors=" << session->error_count.load() << std::endl;
+                << " errors=" << session->error_count.load()
+                << " dropped=" << session->drop_count.load() << std::endl;
     }
   }
   cudaq::qec::decoding_server::hopstats::report();

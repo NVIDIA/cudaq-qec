@@ -232,7 +232,7 @@ press **Ctrl+C in the server shell** to stop the server cleanly and print its
 counters. For this successful single-client run, check these values together:
 
 ```text
-QEC_DECODING_SERVER_DECODER_STATS id=0 decodes=1000 enqueues=13000 corrections=1000 resets=1000 errors=0
+QEC_DECODING_SERVER_DECODER_STATS id=0 decodes=1000 enqueues=13000 corrections=1000 resets=1000 errors=0 dropped=0
 QEC_DECODING_SERVER_RING decoder=0 dispatched=15000
 QEC_DECODING_SERVER_DISPATCHED count=15000
 ```
@@ -454,9 +454,10 @@ server.
 
 **Observability.** The host path reports per-ring and aggregate dispatch
 counts at orderly shutdown. `QEC_DECODING_SERVER_STATS=1` adds per-decoder
-`decodes`, `enqueues`, `corrections`, `resets` and `errors` counters, as shown
-in the smoke test. `QEC_DECODING_SERVER_HOP_STATS=1` records host-handler
-latency by RPC kind and stage, and prints `QEC_HOP_STATS` lines containing
+`decodes`, `enqueues`, `corrections`, `resets`, `errors` and `dropped`
+(enqueues refused because the shot's input is incomplete) counters, as shown in
+the smoke test. `QEC_DECODING_SERVER_HOP_STATS=1` records host-handler latency
+by RPC kind and stage, and prints `QEC_HOP_STATS` lines containing
 min/avg/p50/p90/p99/max durations in microseconds. These probes measure
 server handling, not transport latency. Set
 `QEC_DECODING_SERVER_HOP_STATS_CSV=<path>` as well to write raw samples in

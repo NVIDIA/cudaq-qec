@@ -6,6 +6,7 @@
 #include "allocation_counter.h"
 #include "task_graph_test_fixtures.h"
 #include "../lib/decoding_task/decoding_task_data_artifacts.h"
+#include "../lib/decoding_task/decoding_task_deadline_wait.h"
 #include "../lib/decoding_task/decoding_task_decode_window_node.h"
 #include "../lib/decoding_task/decoding_task_edge_value.h"
 #include "../lib/decoding_task/decoding_task_graph_utils.h"
@@ -43,6 +44,7 @@
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -11146,6 +11148,203 @@ TEST(DecodingTaskGraph, AsyncStreamingCopiesInputAndAppliesBackpressure) {
   EXPECT_EQ(probe->syndromes(),
             (std::vector<std::vector<float_t>>{{0}, {1}, {0}}));
 } // end - AsyncStreamingCopiesInputAndAppliesBackpressure
+
+// Overload policy with a zero wait budget: a BULK round that finds the bounded
+// queue full is refused at once with async_queue_full_error instead of
+// parking the producer. The refused round never reaches the decoder and FINAL
+// still waits for room.
+TEST(DecodingTaskGraph, AsyncStreamingRejectsWhenFullIfRequested) {
+  auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+  auto graph = make_async_stream_probe_graph(
+      probe, {.async_streaming = true, .async_queue_capacity = 2});
+  graph->set_async_enqueue_wait_us(0);
+  uint8_t first = 0;
+  uint8_t second = 1;
+  uint8_t refused = 1;
+  uint8_t last = 0;
+
+  EXPECT_FALSE(graph->enqueue_syndrome(&first, 1));
+  ASSERT_TRUE(probe->wait_for_count(1));
+  EXPECT_FALSE(graph->enqueue_syndrome(&second, 1));
+
+  EXPECT_THROW(graph->enqueue_syndrome(&refused, 1), async_queue_full_error);
+  EXPECT_THROW(graph->enqueue_syndrome(&refused, 1, round_type::BULK),
+               async_queue_full_error);
+
+  auto final = std::async(std::launch::async, [&] {
+    return graph->enqueue_syndrome(&last, 1, round_type::FINAL);
+  });
+  EXPECT_EQ(final.wait_for(std::chrono::milliseconds(20)),
+            std::future_status::timeout);
+  probe->release();
+  EXPECT_TRUE(final.get());
+  EXPECT_EQ(probe->syndromes(),
+            (std::vector<std::vector<float_t>>{{0}, {1}, {0}}));
+} // end - AsyncStreamingRejectsWhenFullIfRequested
+
+// A positive wait budget absorbs a stall shorter than the budget (the round is
+// accepted once the decoder frees a slot) and refuses only after the budget
+// expires when the queue stays full.
+TEST(DecodingTaskGraph, AsyncStreamingWaitBudgetAbsorbsShortStalls) {
+  using namespace std::chrono;
+  { // Stall shorter than the budget: accepted, no error.
+    auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+    auto graph = make_async_stream_probe_graph(
+        probe, {.async_streaming = true,
+                .async_queue_capacity = 2,
+                .async_enqueue_wait_us = 2'000'000});
+    uint8_t bit = 0;
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    ASSERT_TRUE(probe->wait_for_count(1));
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    auto third = std::async(std::launch::async,
+                            [&] { return graph->enqueue_syndrome(&bit, 1); });
+    EXPECT_EQ(third.wait_for(milliseconds(20)), std::future_status::timeout);
+    probe->release();
+    EXPECT_FALSE(third.get());
+    EXPECT_TRUE(graph->enqueue_syndrome(&bit, 1, round_type::FINAL));
+    EXPECT_EQ(probe->syndromes().size(), 4u);
+  }
+  { // Queue still full when the budget expires: refused, and not before.
+    auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+    auto graph =
+        make_async_stream_probe_graph(probe, {.async_streaming = true,
+                                              .async_queue_capacity = 2,
+                                              .async_enqueue_wait_us = 30'000});
+    uint8_t bit = 0;
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    ASSERT_TRUE(probe->wait_for_count(1));
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    const auto start = steady_clock::now();
+    EXPECT_THROW(graph->enqueue_syndrome(&bit, 1), async_queue_full_error);
+    const auto waited = steady_clock::now() - start;
+    EXPECT_GE(waited, milliseconds(30));
+    EXPECT_LT(waited, seconds(30));
+    probe->release();
+    EXPECT_TRUE(graph->enqueue_syndrome(&bit, 1, round_type::FINAL));
+    EXPECT_EQ(probe->syndromes().size(), 3u);
+  }
+} // end - AsyncStreamingWaitBudgetAbsorbsShortStalls
+
+// A wait budget too large to add to the clock must behave as an unbounded
+// wait. Computing "now + budget" for such a value overflows the deadline into
+// the past, which would refuse the round at once.
+TEST(DecodingTaskGraph, AsyncStreamingHugeWaitBudgetDoesNotRefuse) {
+  using namespace std::chrono;
+  for (const std::int64_t budget :
+       {std::numeric_limits<std::int64_t>::max(),
+        std::numeric_limits<std::int64_t>::max() / 1000 + 1}) {
+    auto probe = std::make_shared<async_stream_probe>(/*blocked=*/true);
+    auto graph =
+        make_async_stream_probe_graph(probe, {.async_streaming = true,
+                                              .async_queue_capacity = 2,
+                                              .async_enqueue_wait_us = budget});
+    uint8_t bit = 0;
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    ASSERT_TRUE(probe->wait_for_count(1));
+    EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+    auto third = std::async(std::launch::async,
+                            [&] { return graph->enqueue_syndrome(&bit, 1); });
+    EXPECT_EQ(third.wait_for(milliseconds(20)), std::future_status::timeout);
+    probe->release();
+    EXPECT_FALSE(third.get());
+    EXPECT_TRUE(graph->enqueue_syndrome(&bit, 1, round_type::FINAL));
+    EXPECT_EQ(probe->syndromes().size(), 4u);
+  }
+} // end - AsyncStreamingHugeWaitBudgetDoesNotRefuse
+
+// Rounds that meet the wait deadline while the decoder is freeing slots: a
+// slot seen free is used even if the budget has just expired, and a refusal
+// leaves nothing behind. Whatever the interleaving, the decoder must see
+// exactly the accepted rounds, once each and in order.
+TEST(DecodingTaskGraph,
+     AsyncStreamingDeadlineBoundaryKeepsAcceptedRoundsExact) {
+  for (const std::int64_t budget :
+       {std::int64_t{0}, std::int64_t{1}, std::int64_t{20}}) {
+    auto probe = std::make_shared<async_stream_probe>();
+    auto graph =
+        make_async_stream_probe_graph(probe, {.async_streaming = true,
+                                              .async_queue_capacity = 2,
+                                              .async_enqueue_wait_us = budget});
+    std::vector<std::vector<float_t>> accepted;
+    std::size_t refused = 0;
+    for (std::uint32_t i = 0; i < 4000; ++i) {
+      const uint8_t bit = ((i * 2654435761u) >> 13) & 1u;
+      try {
+        EXPECT_FALSE(graph->enqueue_syndrome(&bit, 1));
+        accepted.push_back({static_cast<float_t>(bit)});
+      } catch (const async_queue_full_error &) {
+        ++refused;
+      }
+    }
+    const uint8_t last = 1;
+    EXPECT_TRUE(graph->enqueue_syndrome(&last, 1, round_type::FINAL));
+    accepted.push_back({1});
+    EXPECT_EQ(accepted.size() + refused, 4001u);
+    EXPECT_EQ(probe->syndromes(), accepted);
+  }
+} // end - AsyncStreamingDeadlineBoundaryKeepsAcceptedRoundsExact
+
+// The enqueue wait budget on a scripted clock, one tick per clock read.
+// Documented contract: a round is refused only if the queue is still full
+// once the budget has run out, and a zero budget refuses at once.
+TEST(DecodingTaskGraph, EnqueueWaitDeadlineIsCheckedBeforeTheLastPoll) {
+  struct script {
+    int deadline = 0;
+    int free_at = 0; // first tick at which the queue has room
+    int tick = 0;
+    int polls = 0;
+    int polls_after_deadline = 0;
+    int relaxes = 0;
+    bool run() {
+      return poll_until_deadline(
+          [&] {
+            ++polls;
+            if (tick >= deadline)
+              ++polls_after_deadline;
+            return tick >= free_at;
+          },
+          [&] { return ++tick; }, deadline, [&] { ++relaxes; });
+    }
+  };
+  { // Room appears before the budget runs out: accepted.
+    script s{.deadline = 10, .free_at = 4};
+    EXPECT_TRUE(s.run());
+    EXPECT_EQ(s.polls, 4);
+    EXPECT_EQ(s.polls_after_deadline, 0);
+  }
+  { // Room appears exactly as the budget runs out: the queue is not "still
+    // full", so the round is accepted. A poll taken before the clock read
+    // would have refused it.
+    script s{.deadline = 10, .free_at = 10};
+    EXPECT_TRUE(s.run());
+    EXPECT_EQ(s.polls_after_deadline, 1);
+  }
+  { // Still full when the budget runs out: refused on one poll made at the
+    // deadline, with no further waiting.
+    script s{.deadline = 10, .free_at = 11};
+    EXPECT_FALSE(s.run());
+    EXPECT_EQ(s.polls, 10);
+    EXPECT_EQ(s.polls_after_deadline, 1);
+    EXPECT_EQ(s.relaxes, 9);
+  }
+  { // The clock jumps far past the deadline between polls (a descheduled
+    // producer): one poll decides, accepted if there is room by then.
+    script late{.deadline = 10, .free_at = 500, .tick = 999};
+    EXPECT_TRUE(late.run());
+    EXPECT_EQ(late.polls, 1);
+    script full{.deadline = 10, .free_at = 5000, .tick = 999};
+    EXPECT_FALSE(full.run());
+    EXPECT_EQ(full.polls, 1);
+    EXPECT_EQ(full.relaxes, 0);
+  }
+  { // Zero budget: refused at once, one poll and no waiting.
+    script s{.deadline = 0, .free_at = 3};
+    EXPECT_FALSE(s.run());
+    EXPECT_EQ(s.polls, 1);
+    EXPECT_EQ(s.relaxes, 0);
+  }
+} // end - EnqueueWaitDeadlineIsCheckedBeforeTheLastPoll
 
 TEST(DecodingTaskGraph, AsyncStreamingPinsItsCoordinatorWhenRequested) {
 #if !defined(__linux__)

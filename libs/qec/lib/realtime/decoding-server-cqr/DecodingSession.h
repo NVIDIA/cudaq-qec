@@ -46,7 +46,11 @@ using GraphResourcesPtr = std::unique_ptr<void, GraphResourcesDeleter>;
 /// serves its decoders from one dispatcher thread — enforced by a debug-only
 /// owner assert (owner_thread below).
 struct DecodingSession {
-  enum class ShotState { collecting, result_ready, failed };
+  // `dropped`: this shot's input is incomplete -- a round was refused because
+  // the decoder's input queue stayed full (async_enqueue_wait_us). The shot
+  // cannot be decoded; further rounds and result reads answer
+  // SYNDROMES_DROPPED until reset_decoder.
+  enum class ShotState { collecting, result_ready, failed, dropped };
 
   // -- Decode endpoint and GPU resources --
   //
@@ -80,6 +84,9 @@ struct DecodingSession {
   std::atomic<uint64_t> get_logical_measurements_count{0};
   std::atomic<uint64_t> reset_count{0};
   std::atomic<uint64_t> error_count{0};
+  /// Enqueue requests not accepted because the shot is, or just became,
+  /// dropped (see ShotState::dropped).
+  std::atomic<uint64_t> drop_count{0};
   std::atomic<uint64_t> busy_count{0};
 
   /// Single-caller tripwire, armed in debug builds only (zero release-build
@@ -153,6 +160,17 @@ struct DecodingSession {
 
   // -- Payload-level cores (the single implementation of the decoder-facing
   //    logic; handle_* parse/validate the slot and delegate here) --
+
+  /// Whether a round may be enqueued: false once a round of the shot was
+  /// refused.  Every caller of enqueue_core() asks first and answers
+  /// SYNDROMES_DROPPED on false.
+  bool admit_enqueue();
+  /// The reply to a round passed to enqueue_core(): BUSY when the full queue
+  /// refused it, else OK.
+  cudaq::qec::decoding::rpc::RpcStatus enqueue_reply() const {
+    using cudaq::qec::decoding::rpc::RpcStatus;
+    return shot_state == ShotState::dropped ? RpcStatus::BUSY : RpcStatus::OK;
+  }
 
   /// Core of enqueue_syndromes.  Fire-and-forget contract: never produces a
   /// response; failures latch shot_state = failed and surface as

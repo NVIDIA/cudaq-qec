@@ -386,6 +386,9 @@ static void validate_task_graph(const decoder_config &config) {
   if (tg.options.async_coordinator_cpu < -1)
     throw std::runtime_error(
         who + ": task_graph.async_coordinator_cpu must be -1 or nonnegative");
+  if (tg.options.async_enqueue_wait_us < -1)
+    throw std::runtime_error(
+        who + ": task_graph.async_enqueue_wait_us must be -1 or nonnegative");
   if (tg.options.async_num_workers == std::size_t{0})
     throw std::runtime_error(
         who + ": task_graph.async_num_workers must be at least 1");
@@ -2005,6 +2008,8 @@ struct MappingTraits<task_graph_spec_t> {
     io.mapOptional("async_streaming", tg.options.async_streaming, false);
     io.mapOptional("async_queue_capacity", tg.options.async_queue_capacity,
                    std::size_t{0});
+    io.mapOptional("async_enqueue_wait_us", tg.options.async_enqueue_wait_us,
+                   std::int64_t{-1});
     io.mapOptional("async_coordinator_cpu", tg.options.async_coordinator_cpu,
                    -1);
     io.mapOptional("async_spin_pause_iters", tg.options.async_spin_pause_iters,
@@ -3063,6 +3068,9 @@ llvm::json::Object task_graph_json_schema() {
                 {"async_queue_capacity", llvm::json::Object{{"type", "integer"},
                                                             {"minimum", 0},
                                                             {"default", 0}}},
+                {"async_enqueue_wait_us",
+                 llvm::json::Object{
+                     {"type", "integer"}, {"minimum", -1}, {"default", -1}}},
                 {"async_coordinator_cpu",
                  llvm::json::Object{
                      {"type", "integer"}, {"minimum", -1}, {"default", -1}}},

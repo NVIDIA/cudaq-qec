@@ -355,6 +355,14 @@ The client workflow is:
    raw logical readout once. An enqueue acknowledgement is not the correction;
    ``NOT_READY`` means the correction is not available yet.
 
+One optional setting lets a client learn that a decoder cannot keep up instead
+of timing out. ``task_graph.async_enqueue_wait_us``, for graphs with
+``async_streaming``, defaults to ``-1``: wait for room in the decoder's input
+queue indefinitely. With ``0`` or more, an enqueue that still finds the queue
+full after that many microseconds is answered ``BUSY`` and the round is not
+accepted. The shot then cannot produce a correction: later enqueues and
+``get_corrections`` are answered ``SYNDROMES_DROPPED`` until ``reset_decoder``.
+
 For CUDA-Q clients, see :ref:`cpp_realtime_decoding_api`. Third-party clients
 must implement the protocol matching the server package; see
 `Decoding Server Message Format <https://github.com/NVIDIA/cudaq-qec/blob/main/libs/qec/tools/decoding-server/MESSAGE_FORMAT.md>`__.
@@ -417,6 +425,9 @@ Troubleshooting
    * - Generated configuration is rejected by the server
      - Use the same image for generation and serving. Check the selected
        plugin, its required arguments and its support for the generated model.
+   * - Enqueue is answered ``BUSY`` or ``SYNDROMES_DROPPED``
+     - The decoder could not keep up. Call ``reset_decoder`` and repeat the shot; lower the round
+       rate, add workers or raise ``async_enqueue_wait_us`` if it recurs.
    * - No final correction or incorrect logical result
      - Check the decoder ID, raw measurement order and FINAL mapping. Send
        the data readout, then apply the returned correction exactly once.
