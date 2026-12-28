@@ -5,7 +5,8 @@
 
 // The `decode_window` node and its kind: decodes whichever window its
 // `input` carries, applies the deltas and residuals on its `receive_<i>`
-// inputs, and publishes its frame update and one output per send. Its kind
+// inputs, and publishes its frame update and one output per send. A window
+// from a predecode_window node arrives with its receives applied. Its kind
 // builds it from the store, template and layer a windowed topology
 // resolves, with the inner decoder its `inner:` block names.
 
@@ -93,11 +94,20 @@ bool decode_window_node::fire(std::int64_t k,
   if (!inputs[0])
     throw std::invalid_argument("decode_window: instance " + std::to_string(k) +
                                 " has no window on its input");
-  const auto *window_input = inputs[0]->get_if<window_rows>();
-  if (!window_input)
+  // A window from ingest, or one a predecode_window node has received.
+  const auto *window = inputs[0]->get_if<window_rows>();
+  const auto *received = inputs[0]->get_if<predecode_result>();
+  if (!window && !received)
     throw std::invalid_argument("decode_window: instance " + std::to_string(k) +
-                                "'s input 'input' holds no window_rows");
-  const auto &window = *window_input;
+                                "'s input 'input' holds no window_rows or "
+                                "predecode_result");
+  if (received && !receives_.empty())
+    throw std::invalid_argument(
+        "decode_window: instance " + std::to_string(k) +
+        "'s input 'input' holds a predecode_result, whose receives are "
+        "applied, but the node has " +
+        std::to_string(receives_.size()) + " receives");
+  const auto window_k = window ? window->k : received->k;
   for (std::size_t i = 0; i < receives_.size(); ++i) {
     received_[i] = nullptr;
     if (!inputs[1 + i])
@@ -110,12 +120,13 @@ bool decode_window_node::fire(std::int64_t k,
     receives_[i] = receive_of(*send);
     received_[i] = &receives_[i];
   }
-  if (offset_ && window.k - k != *offset_)
+  if (offset_ && window_k - k != *offset_)
     throw std::invalid_argument(
         "decode_window: instance " + std::to_string(k) + " carries window " +
-        std::to_string(window.k) + ", but this shot's instances are " +
+        std::to_string(window_k) + ", but this shot's instances are " +
         std::to_string(*offset_) + " below their windows");
-  const auto &fired = core_->fire(slot_, window, received_);
+  const auto &fired = window ? core_->fire(slot_, *window, received_)
+                             : core_->fire(slot_, *received);
   if (!fired.failure.empty()) {
     failure_ = &fired.failure;
     return false;
@@ -128,14 +139,14 @@ bool decode_window_node::fire(std::int64_t k,
                                          : task_graph_closure::open;
   for (std::size_t i = 0; i < corrections_.size(); ++i)
     corrections_[i] ^= frame.bits[i] & 1;
-  offset_ = window.k - k;
+  offset_ = window_k - k;
   for (std::size_t s = 0; s < sends_.size(); ++s)
     copy_send(fired.sends[s], sends_[s].get<window_send_payload>());
   // A prefix or terminal variant's results lie in its one workspace: a shot
   // fires each such window once, so nothing rewrites them while they are
   // copied, which this checks rather than assumes.
   if (!core_->holds(fired))
-    throw std::logic_error("decode_window: window " + std::to_string(window.k) +
+    throw std::logic_error("decode_window: window " + std::to_string(window_k) +
                            "'s variant fired again in another slot while "
                            "this fire's results were read");
   commit_ = {static_cast<std::uint64_t>(fired.commit.begin),
@@ -190,11 +201,13 @@ decode_window_node::output_type(std::size_t slot) const {
   return std::nullopt;
 }
 
-// A window on `input`, a send on each receive.
+// A window on `input`, from ingest or as a predecode_window node received
+// it, and a send on each receive.
 bool decode_window_node::accepts_input_type(std::size_t slot,
                                             edge_value_type type) const {
   if (slot == 0)
-    return type == edge_value_type::of<window_rows>();
+    return type == edge_value_type::of<window_rows>() ||
+           type == edge_value_type::of<predecode_result>();
   return slot < inputs_.size() &&
          type == edge_value_type::of<window_send_payload>();
 }

@@ -53,6 +53,24 @@ __attribute__((visibility("default"))) bool
 decoder_needs_model_matrices(const std::string &decoder_name,
                              decoder_model_source source);
 
+/// @brief Whether `decoder_name` asks to be told about the window it decodes.
+///
+/// A windowed decoder builds each inner decoder from a slice of the model. An
+/// inner decoder that relates columns to each other, as correlated matching
+/// does, also needs to know which observables each column flips and which
+/// columns of the slice are not whole fault mechanisms. It asks by listing
+/// `truncated_columns` in its parameter schema, and is then given the
+/// window's columns of O and the parameters
+/// - `truncated_columns`: indices of columns the window has cut, which keep
+///   the whole mechanism's observables but have lost detectors;
+/// - `virtual_columns`: indices of columns that are not faults, where the
+///   window has any.
+///
+/// Every other decoder is built as before: it may reject a parameter it does
+/// not know, and may behave differently once its model names observables.
+__attribute__((visibility("default"))) bool
+decoder_takes_window_columns(const std::string &decoder_name);
+
 /// @brief The primary result basis requested from a decoder.
 enum class decode_result_type : std::uint8_t {
   errors,      ///< Primary result is an error frame.
@@ -171,6 +189,29 @@ public:
   virtual std::optional<std::uint64_t> committed_round_count() const {
     return std::nullopt;
   }
+};
+
+/// @brief Optional access to an error result as the columns that fired.
+///
+/// A decoder built for error output returns one value per column of H, of
+/// which almost all are zero. Implement this separate capability to return
+/// the columns that are 1 as a list, for a caller that would otherwise scan
+/// the whole result. Keeping it separate leaves decoder's layout and virtual
+/// interface unchanged.
+class __attribute__((visibility("default"))) fired_column_provider {
+public:
+  virtual ~fired_column_provider() = default;
+
+  /// Decode @p syndrome as decode() does, and write the columns of H that
+  /// its error result sets to @p columns, each once, in any order. The
+  /// earlier contents of @p columns are discarded. A decoder that allocates
+  /// nothing in decode() allocates nothing here once @p columns has the
+  /// capacity.
+  /// @return Whether the decoder converged.
+  /// @throws std::runtime_error if the decoder was not built for error
+  /// output, and whatever decode() throws.
+  virtual bool decode_fired_columns(const std::vector<float_t> &syndrome,
+                                    std::vector<std::uint32_t> &columns) = 0;
 };
 
 /// @brief Decoder results

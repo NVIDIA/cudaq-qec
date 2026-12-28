@@ -4,12 +4,12 @@
  */
 
 #include "decoding_task_predecoder_node.h"
+#include "decoding_task_decoding_window.h"
 #include "decoding_task_graph_utils.h"
 #include "decoding_task_window_node.h"
 #include "cudaq/qec/logger.h"
 
 #include <algorithm>
-#include <any>
 #include <stdexcept>
 #include <string>
 
@@ -133,21 +133,12 @@ void predecoder_node::decode_into(const std::vector<float_t> &dets,
     // Keep the decoder result contract intact: pre_L is the observable result,
     // while the model's second output is named auxiliary data.
     const auto n_obs = o_->num_rows(), n_dets = d_->num_rows();
-    const std::vector<float_t> *model_residual = nullptr;
+    const std::vector<float_t> *model_residual = residual_detectors_of(dr);
     if (dr.result.size() != n_obs)
       throw std::out_of_range("predecoder_node: residual_from model expects " +
                               std::to_string(n_obs) +
                               " observable values, but the inner decoder " +
                               "returned " + std::to_string(dr.result.size()));
-    if (!dr.opt_results.has_value())
-      throw std::out_of_range(
-          "predecoder_node: residual_from model requires the inner decoder to "
-          "return residual_detectors in opt_results");
-    for (const auto &[key, value] : *dr.opt_results)
-      if (key == "residual_detectors") {
-        model_residual = std::any_cast<std::vector<float_t>>(&value);
-        break;
-      }
     if (!model_residual)
       throw std::out_of_range(
           "predecoder_node: residual_from model requires the inner decoder to "

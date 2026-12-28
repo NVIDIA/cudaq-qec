@@ -480,8 +480,10 @@ extended_dem extended_dem_from_css_matrices(const css_code_matrices &code,
   const uint32_t d = nz + nx;
   const uint32_t k = kz + kx;
 
-  check_rate_vector_size(noise.pm_per_check, static_cast<std::size_t>(d),
-                         "pm_per_check", "n_checks");
+  // pm_per_check holds the d checks, then the n data readouts. A chunk has
+  // no readout, so it uses only the first d entries.
+  check_rate_vector_size(noise.pm_per_check, static_cast<std::size_t>(d) + n,
+                         "pm_per_check", "n_measurements");
 
   const auto x_qubits = active_qubits(noise.px, noise.px_per_qubit, n);
   const auto z_qubits = active_qubits(noise.pz, noise.pz_per_qubit, n);
@@ -531,15 +533,21 @@ extended_dem extended_dem_from_css_matrices(const css_code_matrices &code,
     priors.push_back(qubit_rate(noise.py, noise.py_per_qubit, q));
     ++col;
   }
+  // Data faults persist into later rounds, so they fire only this round's
+  // detectors (the prev_round band). Measurement errors flip a single
+  // outcome, so they fire this round's and the next round's detectors.
+  col_list next_cols(n_faults);
   for (const std::size_t ck : m_checks) {
     syn_cols[col].push_back(static_cast<sparse_binary_matrix::index_type>(ck));
+    next_cols[col].push_back(static_cast<sparse_binary_matrix::index_type>(ck));
     priors.push_back(check_rate(noise.pm, noise.pm_per_check, ck));
     ++col;
   }
 
-  // Build syndrome matrix once; H = vstack(syn, syn) for two seam bands.
-  auto syn_mat = sparse_binary_matrix::from_nested_csc(d, n_faults, syn_cols);
-  result.H = vstack(syn_mat, syn_mat);
+  // H = vstack(prev_round band, next_round band).
+  auto prev_mat = sparse_binary_matrix::from_nested_csc(d, n_faults, syn_cols);
+  auto next_mat = sparse_binary_matrix::from_nested_csc(d, n_faults, next_cols);
+  result.H = vstack(prev_mat, next_mat);
   result.O = sparse_binary_matrix::from_nested_csc(k, n_faults, obs_cols);
   result.error_rates = std::move(priors);
 
