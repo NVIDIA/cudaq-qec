@@ -16,6 +16,8 @@
 import os
 import sys
 
+from docutils import nodes
+
 sys.path.insert(0, os.path.abspath('@CUDAQ_INSTALL_DIR@'))
 sys.path.insert(0, os.path.abspath('@CMAKE_BINARY_DIR@/python'))
 
@@ -210,9 +212,34 @@ _fixup_class_modules()
 del _fixup_class_modules
 
 
+def open_cpp_tabs_on_cpp_page(app, doctree, docname):
+    """Opens the C++ tab of every tab set on the C++ API page"""
+    # The built-in decoder sections are shared by the C++ and Python API pages
+    # (both include the same `*_api.rst` files), and their examples list the
+    # Python tab first.  `sphinx_inline_tabs` opens the first tab of a set, so
+    # on the C++ API page move that mark to the C++ tab.  The tab sets exist
+    # only in the HTML build, and they are in place when this event fires.
+    if docname != 'api/qec/cpp_api':
+        return
+    for tab_set in doctree.findall(nodes.Element):
+        if 'tab-set' not in tab_set.get('classes', []):
+            continue
+        children = [n for n in tab_set.children if isinstance(n, nodes.Element)]
+        inputs = [n for n in children if 'tab-input' in n.get('classes', [])]
+        labels = [n for n in children if 'tab-label' in n.get('classes', [])]
+        cpp_inputs = [
+            i for i, label in zip(inputs, labels) if label.astext() == 'C++'
+        ]
+        if cpp_inputs:
+            for i in inputs:
+                i.attributes.pop('checked', None)
+            cpp_inputs[0]['checked'] = True
+
+
 def setup(app):
     app.connect('autodoc-process-signature', process_signature)
     app.connect('autodoc-process-docstring', process_docstring)
+    app.connect('doctree-resolved', open_cpp_tabs_on_cpp_page)
     app.add_css_file('cudaq_override.css')
 
 

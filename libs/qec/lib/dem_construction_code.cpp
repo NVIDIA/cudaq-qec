@@ -35,9 +35,10 @@ css_code_matrices css_matrices_from_code(const code &qec_code) {
 
 detector_error_model dem_from_css_matrices(const code &qec_code,
                                            const css_noise_params &noise,
-                                           std::size_t num_rounds) {
+                                           std::size_t num_rounds,
+                                           bool z_basis) {
   return dem_from_css_matrices(css_matrices_from_code(qec_code), noise,
-                               num_rounds);
+                               num_rounds, z_basis);
 }
 
 } // namespace cudaq::qec

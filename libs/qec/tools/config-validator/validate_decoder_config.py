@@ -27,7 +27,7 @@ and 2 for a usage or schema error.
 
 What is checked: key names and their placement, value types, which model
 form a decoder entry uses (flat ``H_sparse``/``O_sparse``/``D_sparse``
-matrices, ``dem_chunks``, or ``stim_dem_path``), the parameter names of each
+matrices, ``dem_chunks``, or ``stim_dem``/``stim_dem_path``), the parameter names of each
 decoder type, and the cross-field rules the server applies while parsing
 (required fields per form, ``H_sparse``/``D_sparse`` row counts against
 ``syndrome_size``, matrix entries below ``block_size``, fields a form
@@ -465,6 +465,27 @@ def _is_int_list(value):
         LlvmScalars.integer(v) is not None for v in value)
 
 
+def _args_rates(args, path="decoder_custom_args"):
+    """Every ``error_rate_vec`` in ``args`` and the parameter sections nested
+    in it, as ``(path, value)`` pairs in document order.
+
+    The parser takes rates from any section a registered schema nests (a
+    subschema or a discriminated parameter, such as ``sliding_window``'s
+    ``inner_decoder_params``) and moves them to the decoder. In arguments
+    that passed the schema every mapping is such a section, since no other
+    parameter kind holds one.
+    """
+    found = []
+    if not isinstance(args, dict):
+        return found
+    for key, value in args.items():
+        if key == "error_rate_vec":
+            found.append((f"{path}.{key}", value))
+        elif isinstance(value, dict):
+            found.extend(_args_rates(value, f"{path}.{key}"))
+    return found
+
+
 def _number_list(value):
     if _is_empty_sequence_scalar(value):
         return []
@@ -718,13 +739,23 @@ def server_checks_for_decoder(decoder, where):
     D = _ints(decoder.get("D_sparse"))
     block_size = LlvmScalars.integer(decoder.get("block_size", "0")) or 0
     syndrome_size = LlvmScalars.integer(decoder.get("syndrome_size", "0")) or 0
-    args = decoder.get("decoder_custom_args")
-    rates = decoder.get("error_rate_vec") or (
-        args.get("error_rate_vec") if isinstance(args, dict) else None) or []
+    args_rates = _args_rates(decoder.get("decoder_custom_args"))
+    if len(args_rates) > 1:
+        return fail("error_rate_vec is supplied more than once in "
+                    f"decoder_custom_args: '{args_rates[0][0]}' and "
+                    f"'{args_rates[1][0]}'. Supply model error rates in "
+                    "exactly one location.")
+    if "error_rate_vec" in decoder and args_rates:
+        return fail("error_rate_vec is supplied both at the decoder "
+                    f"configuration level and at '{args_rates[0][0]}'. "
+                    "Supply model error rates in exactly one location.")
+    rates = decoder.get("error_rate_vec") or (args_rates[0][1]
+                                              if args_rates else None) or []
     if _is_empty_sequence_scalar(rates):
         rates = []
     has_chunks = "dem_chunks" in decoder
-    from_dem = bool(decoder.get("stim_dem_path"))
+    from_dem = bool(decoder.get("stim_dem_path") or decoder.get("stim_dem"))
+    dem_key = "stim_dem_path" if decoder.get("stim_dem_path") else "stim_dem"
 
     if "task_graph" in decoder:
         if not has_chunks and not H:
@@ -733,8 +764,12 @@ def server_checks_for_decoder(decoder, where):
         if not H:
             return problems  # Chunk form carries its own DEM.
 
+    if decoder.get("stim_dem_path") and decoder.get("stim_dem"):
+        return fail(f"{who} sets both stim_dem and stim_dem_path; the model "
+                    "comes in exactly one form, inline or by file")
+
     if has_chunks and from_dem:
-        return fail(f"dem_chunks and stim_dem_path must not both be set for "
+        return fail(f"dem_chunks and {dem_key} must not both be set for "
                     f"{who}; each describes the whole DEM on its own.")
 
     def reject_derived(key, present, source):
@@ -761,14 +796,14 @@ def server_checks_for_decoder(decoder, where):
         if problems:
             return problems
     elif from_dem:
-        reject_derived("H_sparse", bool(H), "stim_dem_path")
-        reject_derived("O_sparse", bool(O), "stim_dem_path")
-        reject_derived("error_rate_vec", bool(rates), "stim_dem_path")
+        reject_derived("H_sparse", bool(H), dem_key)
+        reject_derived("O_sparse", bool(O), dem_key)
+        reject_derived("error_rate_vec", bool(rates), dem_key)
         if problems:
             return problems
         if not D:
             return fail(f"D_sparse is required for {who} alongside "
-                        "stim_dem_path, which describes the DEM but not the "
+                        f"{dem_key}, which describes the DEM but not the "
                         "detectors this decoder is sent.")
     else:
         missing = [
@@ -780,8 +815,9 @@ def server_checks_for_decoder(decoder, where):
                         f"{', '.join(missing)}. A flat DEM names block_size, "
                         "syndrome_size, H_sparse, O_sparse and D_sparse "
                         "together; use dem_chunks to describe the same DEM one "
-                        "round at a time, or stim_dem_path to name the model "
-                        "text itself, instead.")
+                        "round at a time, or stim_dem or stim_dem_path to "
+                        "give the model text itself, inline or by file, "
+                        "instead.")
         if not H and syndrome_size > 0:
             return fail(f"H_sparse is required for {who} unless dem_chunks is "
                         "present, which describes the same DEM one round at a "
@@ -825,6 +861,21 @@ def server_checks(doc):
     return problems
 
 
+def _model_form_problems(doc, error):
+    """The parser's message for a decoder entry that fits no model form.
+
+    The schema's oneOf over the model forms only says that the entry matches
+    none of them. When that is the only schema error, the parser's
+    cross-field checks name the rule the entry breaks, such as a Stim model
+    given both inline and by file. Returns [] for any other error.
+    """
+    path = list(error.absolute_path)
+    if error.validator != "oneOf" or len(path) != 2 or path[0] != "decoders":
+        return []
+    return server_checks_for_decoder(doc["decoders"][path[1]],
+                                     f"decoders/{path[1]}")
+
+
 def validate_document(doc, validator, allow_task_graph=False, known_types=None):
     """Return ``[(where, message), ...]`` for ``doc``; empty when it is valid."""
     if isinstance(doc, dict) and isinstance(doc.get("transport"), EmptyScalar):
@@ -858,6 +909,10 @@ def validate_document(doc, validator, allow_task_graph=False, known_types=None):
         best = jsonschema.exceptions.best_match([err])
         where = "/".join(str(p) for p in best.absolute_path) or "<root>"
         if any(where == p or where.startswith(p + "/") for p in skip_prefixes):
+            continue
+        form = _model_form_problems(doc, err)
+        if form:
+            problems.extend(form)
             continue
         problems.append((where, best.message))
     if not problems:

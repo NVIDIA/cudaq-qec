@@ -56,6 +56,7 @@ cases in quantum error correction.
    Overview <performance/index>
    Improving Relay BP Decoding With Gamma Ensembles <performance/nv_qldpc_gamma_ensemble_user_guide>
    Sweeping Relay BP Stopping Criteria From a Single Run <performance/nv_qldpc_relay_solutions_user_guide>
+   Relay BP Performance Across CUDA-Q QEC Releases <performance/nv_qldpc_relay_bp_release_perf_user_guide>
    Improving BP+OSD Decoding With Min-LLR OSD Initialization <performance/nv_qldpc_minllr_osd_user_guide>
    Accuracy and Latency of TCBP+JOBS <performance/nv_qldpc_tcbp_jobs_user_guide>
    Bounding realtime decode latency with NV-Fusion <performance/nv_fusion_latency_user_guide>

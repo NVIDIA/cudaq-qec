@@ -216,10 +216,32 @@ memory_window_node::compile_model(std::size_t start_phase, bool terminal,
     throw std::invalid_argument(
         "memory window: model and measurement/output layouts disagree");
   m.fault_offsets = dem_chunks_to_fault_offsets(chunks);
-  m.dec = get_decoder(
-      ctx.decoder_type,
-      decoder_init(m.h, std::nullopt, std::move(closed.error_rates), m.d),
-      decoder_output_request{decode_result_type::errors}, ctx.decoder_params);
+  // A decoder that asks (see decoder_takes_window_columns) is also given the
+  // observables and the columns the window cut: closing drops the last
+  // chunk's outgoing band, so unless the window ends with the shot, the last
+  // round's faults that reach into the next lose those detectors.
+  std::optional<sparse_binary_matrix> observables;
+  auto decoder_params = ctx.decoder_params;
+  if (decoder_takes_window_columns(ctx.decoder_type)) {
+    const auto &last = chunks.back();
+    std::vector<std::size_t> truncated;
+    if (!terminal && last.has_seam(spec_->seam.from_seam)) {
+      const auto &band = last.get_seam(spec_->seam.from_seam);
+      const auto columns = last.H.to_nested_csc();
+      for (std::size_t c = 0; c < columns.size(); ++c)
+        if (std::any_of(columns[c].begin(), columns[c].end(), [&](auto row) {
+              return row >= band.row_begin && row < band.row_end;
+            }))
+          truncated.push_back(m.fault_offsets[n - 1] + c);
+    }
+    observables = m.o;
+    decoder_params.insert("truncated_columns", truncated);
+  } // end - if(decoder_takes_window_columns)
+  m.dec = get_decoder(ctx.decoder_type,
+                      decoder_init(m.h, std::move(observables),
+                                   std::move(closed.error_rates), m.d),
+                      decoder_output_request{decode_result_type::errors},
+                      decoder_params);
   if (m.dec->get_result_type() == decode_result_type::observables ||
       m.dec->get_syndrome_size() != m.h.num_rows() ||
       m.dec->get_block_size() != m.fault_offsets.back() ||

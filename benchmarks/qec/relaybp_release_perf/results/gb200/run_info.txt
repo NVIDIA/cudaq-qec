@@ -1,0 +1,47 @@
+tag: gb200_final
+host: gb200-node-1
+date: 2026-11-24T16:15:20-08:00
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+CUDA_VISIBLE_DEVICES=0
+versions: 0.8.1 0.9.0 0.9.1
+codes: 144_12_12 288_12_18
+ps: 0.001 0.002 0.003
+modes: serial batched
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: gb200_hard_gross
+host: gb200-node-2
+date: 2026-11-25T11:17:58-08:00
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+CUDA_VISIBLE_DEVICES=0
+versions: 0.8.1 0.9.0 0.9.1
+codes: 144_12_12
+ps: 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+
+tag: gb200_hard_twogross
+host: gb200-node-3
+date: 2026-11-25T11:17:46-08:00
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+NVIDIA GB200, 580.126.20, 10.0, 189471 MiB, 2062 MHz
+CUDA_VISIBLE_DEVICES=0
+versions: 0.8.1 0.9.0 0.9.1
+codes: 288_12_18
+ps: 0.003
+modes: serial batched
+cases: hard
+num_batches: 10 serial_shots: 5000 batch_size: default
+bench_args: 
+

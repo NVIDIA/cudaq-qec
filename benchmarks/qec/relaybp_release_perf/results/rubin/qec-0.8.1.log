@@ -1,0 +1,25 @@
+/workspaces/relaybp_work/venvs/qec-0.8.1/lib/python3.12/site-packages/cudaq_qec/__init__.py:13: FutureWarning: The CUDA-Q `sample` and `observe` algorithmic primitives will change in a future release. Existing code may require updates. See https://nvidia.github.io/cuda-quantum/latest/using/migration/upcoming_changes.html for details.
+  import cudaq
+# CUDA-Q QEC 0.8.1 (https://github.com/NVIDIA/cudaqx e0015a269e25795fa743b1f4af76140b6ce616b0) (cudaq-qec-cu13==0.8.1) on NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+0.8.1 144_12_12 hard syndrome serial  B=    1 shots=    10        2.4 dec/s   23.412 us/iter mean_it=18080.0 conv=0.0000 LER=n/a
+0.8.1 144_12_12 hard syndrome batched B=32768 shots= 32768       13.5 dec/s    4.097 us/iter mean_it=18080.0 conv=0.0000 LER=n/a
+/workspaces/relaybp_work/venvs/qec-0.8.1/lib/python3.12/site-packages/cudaq_qec/__init__.py:13: FutureWarning: The CUDA-Q `sample` and `observe` algorithmic primitives will change in a future release. Existing code may require updates. See https://nvidia.github.io/cuda-quantum/latest/using/migration/upcoming_changes.html for details.
+  import cudaq
+# CUDA-Q QEC 0.8.1 (https://github.com/NVIDIA/cudaqx e0015a269e25795fa743b1f4af76140b6ce616b0) (cudaq-qec-cu13==0.8.1) on NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+0.8.1 288_12_18 hard syndrome serial  B=    1 shots=    10        1.8 dec/s   31.276 us/iter mean_it=18080.0 conv=0.0000 LER=n/a
+0.8.1 288_12_18 hard syndrome batched B= 8192 shots=  8192        4.2 dec/s   13.050 us/iter mean_it=18080.0 conv=0.0000 LER=n/a
+/workspaces/relaybp_work/venvs/qec-0.8.1/lib/python3.12/site-packages/cudaq_qec/__init__.py:13: FutureWarning: The CUDA-Q `sample` and `observe` algorithmic primitives will change in a future release. Existing code may require updates. See https://nvidia.github.io/cuda-quantum/latest/using/migration/upcoming_changes.html for details.
+  import cudaq
+# CUDA-Q QEC 0.8.1 (https://github.com/NVIDIA/cudaqx e0015a269e25795fa743b1f4af76140b6ce616b0) (cudaq-qec-cu13==0.8.1) on NVIDIA VR NVL72, 620.69, 10.7, 286524 MiB, 2424 MHz
+0.8.1 144_12_12 p=0.001 serial  B=    1 shots=  5000      876.4 dec/s   29.804 us/iter mean_it=38.3 conv=1.0000 LER=0.00e+00
+0.8.1 144_12_12 p=0.001 batched B=32768 shots=327680     4235.3 dec/s    6.124 us/iter mean_it=38.6 conv=1.0000 LER=0.00e+00
+0.8.1 144_12_12 p=0.002 serial  B=    1 shots=  5000      533.4 dec/s   27.323 us/iter mean_it=68.6 conv=1.0000 LER=0.00e+00
+0.8.1 144_12_12 p=0.002 batched B=32768 shots=327680     2545.6 dec/s    5.707 us/iter mean_it=68.8 conv=1.0000 LER=6.10e-06
+0.8.1 144_12_12 p=0.003 serial  B=    1 shots=  5000      274.7 dec/s   26.081 us/iter mean_it=139.6 conv=1.0000 LER=0.00e+00
+0.8.1 144_12_12 p=0.003 batched B=32768 shots=327680     1140.2 dec/s    5.990 us/iter mean_it=146.4 conv=0.9999 LER=1.43e-04
+0.8.1 288_12_18 p=0.001 serial  B=    1 shots=  5000      447.0 dec/s   38.939 us/iter mean_it=57.5 conv=1.0000 LER=0.00e+00
+0.8.1 288_12_18 p=0.001 batched B= 8192 shots= 81920     1069.5 dec/s   16.141 us/iter mean_it=57.9 conv=1.0000 LER=0.00e+00
+0.8.1 288_12_18 p=0.002 serial  B=    1 shots=  5000      309.7 dec/s   35.739 us/iter mean_it=90.4 conv=1.0000 LER=0.00e+00
+0.8.1 288_12_18 p=0.002 batched B= 8192 shots= 81920      672.3 dec/s   16.459 us/iter mean_it=90.4 conv=1.0000 LER=0.00e+00
+0.8.1 288_12_18 p=0.003 serial  B=    1 shots=  5000      212.1 dec/s   34.002 us/iter mean_it=138.7 conv=1.0000 LER=0.00e+00
+0.8.1 288_12_18 p=0.003 batched B= 8192 shots= 81920      396.8 dec/s   17.843 us/iter mean_it=141.3 conv=1.0000 LER=0.00e+00

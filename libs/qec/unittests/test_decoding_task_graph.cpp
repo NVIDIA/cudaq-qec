@@ -11715,6 +11715,35 @@ TEST(DecodingTaskGraph, AsyncStreamingMatchesSynchronousGraphKinds) {
               {.async_streaming = true, .async_queue_capacity = 2}));
 } // end - AsyncStreamingMatchesSynchronousGraphKinds
 
+// An asynchronous graph's coordinator keeps the pool, its workers parked,
+// between sessions. run_async() runs on the pool itself, so it takes the
+// pool back first, and the next session takes it again.
+TEST(DecodingTaskGraph, AsyncGraphHandsThePoolToRunAsyncBetweenShots) {
+  auto left = decoding_task_graph::from_spec(rep5_spec(5), "single_error_lut");
+  auto right = decoding_task_graph::from_spec(rep5_spec(5), "single_error_lut");
+  auto graph = decoding_task_graph::combine(
+      std::move(left), std::move(right),
+      {.async_streaming = true, .async_queue_capacity = 2});
+  measurement_results shot;
+  shot.bits.assign(graph->get_num_msyn_per_decode(), 0);
+  for (std::size_t i = 0; i < shot.bits.size(); ++i)
+    shot.bits[i] = static_cast<uint8_t>(i % 2);
+  const auto expected = graph->run(shot);
+
+  for (int pass = 0; pass < 20; ++pass) {
+    EXPECT_NO_THROW((void)graph->enqueue_syndrome(
+        shot.bits.data(), shot.bits.size(), round_type::FINAL));
+    const std::vector<uint8_t> streamed(graph->get_obs_corrections(),
+                                        graph->get_obs_corrections() +
+                                            graph->get_num_observables());
+    graph->reset_decoder();
+    const auto one_shot = graph->run_async(shot).get();
+
+    EXPECT_EQ(streamed, expected.bits) << "pass " << pass;
+    EXPECT_EQ(one_shot.bits, expected.bits) << "pass " << pass;
+  }
+} // end - AsyncGraphHandsThePoolToRunAsyncBetweenShots
+
 TEST(DecodingTaskGraph, StreamingExecutesIndependentBranchesConcurrently) {
   if (std::thread::hardware_concurrency() < 2)
     GTEST_SKIP() << "parallel graph execution needs at least two CPU threads";
@@ -13954,6 +13983,8 @@ public:
     }
   }
   void pool_exit() { pool_in_flight_.fetch_sub(1); }
+  /// Delaying nodes inside their callback now.
+  std::size_t pool_in_flight() const { return pool_in_flight_.load(); }
   std::size_t pool_high_water() const { return pool_high_water_.load(); }
   std::vector<std::pair<uint8_t, uint8_t>> pairs() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -14860,6 +14891,62 @@ TEST(DecodingTaskGraph, SkippedRecordDoesNotHandNodeOnEarly) {
   for (std::size_t i = 0; i < seen.size(); ++i)
     EXPECT_EQ(seen[i], i) << "X ran records out of order";
 }
+
+// measurements -> A -> T -> J.a and A -> H -> S -> J.b, J a pool of two. S
+// skips record 0, so J keeps that record's copy, with one input, until the
+// record completes, and the worker that completes it resets the copy while
+// holding no event. When that reset throws, the worker must not take
+// another's place among the running ones: the session's failure surfaces
+// only once T, inside record 1, has returned. H holds record 0 open until T
+// is there.
+TEST(DecodingTaskGraph, AFailureOutsideAnEventWaitsForRunningCallbacks) {
+  if (std::thread::hardware_concurrency() < 3)
+    GTEST_SKIP() << "pipelining needs at least three CPU threads";
+  ASSERT_TRUE(pipeline_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  // T sleeps on the record carrying 1, long enough to outlast the failure.
+  nodes.push_back(pipeline_node("T", "pass", /*hold_ms=*/300, /*hold_bit=*/1));
+  nodes.push_back(pipeline_node("H", "pass"));
+  nodes.push_back(pipeline_node("S", "skip"));
+  nodes.push_back(pipeline_node("J", "join", 0, -1, /*max_in_flight=*/2));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"A", "output", "H", "input"},
+       {"H", "output", "S", "input"},
+       {"T", "output", "J", "a"},
+       {"S", "output", "J", "b"},
+       {"J", "output", "output", "input"}},
+      {.async_streaming = true,
+       .async_queue_capacity = 8,
+       .async_num_workers = 3});
+  const std::vector<uint8_t> records = {0, 1};
+  probe->block_on("H", 0);
+  graph->enqueue_syndrome(&records[0], 1);
+  graph->enqueue_syndrome(&records[1], 1);
+  const bool held = probe->wait_until_blocking();
+  for (int i = 0; i < 2000 && probe->pool_in_flight() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const bool sleeping = probe->pool_in_flight() == 1;
+  probe->fail_reset("J");
+  probe->release();
+  const auto result = graph->streaming_result();
+  const auto in_callback = probe->pool_in_flight();
+  probe->fail_reset("");
+  graph->reset_decoder();
+
+  EXPECT_TRUE(held) << "H never took record 0";
+  EXPECT_TRUE(sleeping) << "T never took record 1";
+  EXPECT_EQ(result.status, task_graph_streaming_status::failed);
+  EXPECT_NE(result.error.find("probe node J failed to reset"),
+            std::string::npos)
+      << result.error;
+  EXPECT_EQ(in_callback, 0u) << "the session ended under a running callback";
+} // end - AFailureOutsideAnEventWaitsForRunningCallbacks
 
 TEST(DecodingTaskGraph, ConcurrentRecordsBufferEdgeValuesPerRecord) {
   if (std::thread::hardware_concurrency() < 3)
@@ -16899,6 +16986,11 @@ static void expect_feedback_with_detached_work(bool multi_node) {
       graph->enqueue_syndrome(&records[i], 1, round_type::BULK);
       wait_for_scheduler_records(*probe, "A", i + 1);
     }
+    // The cycle's laps trail ingest. Let them catch up, or the coalesced
+    // record's first lap is fed from outside it and its laps no longer hold
+    // its ingest.
+    if (multi_node)
+      wait_for_scheduler_records(*probe, "M", singles + 1);
     for (std::size_t i = singles + 1; i + 1 < rounds; ++i)
       graph->enqueue_syndrome(&records[i], 1, round_type::BULK);
     first_fire.release();
@@ -18527,6 +18619,796 @@ TEST(DecodingTaskGraph, SerialRelayPreallocatesOneSnapshotBatchPerRecord) {
   EXPECT_EQ(probe->records("C.value"), expected);
 } // end - TEST(SerialRelayPreallocatesOneSnapshotBatchPerRecord)
 
+// An indexed join whose `send` output is a 64 KiB measurement frame.
+class large_send_join : public index_probe_node {
+public:
+  explicit large_send_join(const std::string &id)
+      : index_probe_node(id, "join_send", 1 << 30, 0, -1, false,
+                         active_pipeline_probe) {}
+
+  // Copy the join's bit into the frame.
+  bool fire(std::int64_t k,
+            const std::vector<const edge_value *> &inputs) override {
+    const bool published = index_probe_node::fire(k, inputs);
+    frame_.get<measurement_results>().bits[0] =
+        index_probe_node::streaming_output(1)
+            ->get<measurement_results>()
+            .bits[0];
+    return published;
+  }
+
+  // Declare the frame size so the graph can preallocate its snapshots.
+  std::optional<std::size_t>
+  output_value_size(std::size_t slot) const override {
+    if (slot == 1)
+      return snapshot_relay_probe::frame_bytes;
+    return index_probe_node::output_value_size(slot);
+  }
+
+  // Publish the frame wherever the base node publishes its send value.
+  const edge_value *streaming_output(std::size_t slot) const override {
+    const auto *value = index_probe_node::streaming_output(slot);
+    return slot == 1 && value ? &frame_ : value;
+  }
+
+private:
+  edge_value frame_{measurement_results{
+      std::vector<uint8_t>(snapshot_relay_probe::frame_bytes)}};
+};
+
+// An indexed sink with one input that logs instance k's bit b as 2k + b
+// under "<id>.kv", since its fires can run in any order.
+class bit_reader_join : public index_probe_node {
+public:
+  explicit bit_reader_join(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, false,
+                         active_pipeline_probe),
+        id_(id) {}
+
+  // One required input.
+  std::vector<std::string> inputs() const override { return {"a"}; }
+
+  // Log the bit of either payload type without publishing.
+  bool fire(std::int64_t k,
+            const std::vector<const edge_value *> &inputs) override {
+    const auto *frame = inputs[0]->get_if<measurement_results>();
+    const auto bit =
+        frame ? frame->bits[0] : inputs[0]->get<logical_outcome>().bits[0];
+    active_pipeline_probe->log(id_ + ".kv",
+                               2 * static_cast<std::size_t>(k) + bit);
+    return false;
+  }
+
+private:
+  std::string id_;
+};
+
+// Publish `burst` consecutive indices from each delivery, with values that
+// alternate in pairs of indices, so a delivery reading another one's
+// snapshot shows.
+class alternating_burst_node : public index_probe_node {
+public:
+  // Several times a single-copy join's snapshot pool were the burst not
+  // counted, and few enough that the burst's deliveries are not held back
+  // to replay one subtree at a time.
+  static constexpr std::int64_t burst = 8;
+
+  explicit alternating_burst_node(const std::string &id,
+                                  std::int64_t length = burst)
+      : index_probe_node(id, "tag", 1 << 30, 0, -1, false,
+                         active_pipeline_probe),
+        length_(length) {
+    if (length < 1)
+      throw std::invalid_argument(
+          "alternating_burst_node: a burst publishes at least one index");
+  }
+
+  // Start the next run of indices.
+  bool enqueue_edge_value(const edge_value &, std::size_t) override {
+    end_ = next_ + length_;
+    return true;
+  }
+  // Size delivery storage for the whole burst.
+  std::size_t max_publications_per_delivery() const override {
+    return static_cast<std::size_t>(length_);
+  }
+  // Number the publications across the shot.
+  std::optional<std::int64_t> published_index(std::size_t) const override {
+    return next_;
+  }
+  // Advance to the next index until the run ends.
+  bool publish_next() override { return ++next_ < end_; }
+  // Index k carries the bit floor(k / 2) mod 2.
+  const edge_value *streaming_output(std::size_t slot) const override {
+    return slot == 0 ? &bits_[(next_ >> 1) & 1] : nullptr;
+  }
+  // Each shot numbers from 0.
+  bool flush() override {
+    next_ = end_ = 0;
+    return false;
+  }
+  // Forget the shot's numbering with the rest of the node's state.
+  void reset_streaming_state() override {
+    index_probe_node::reset_streaming_state();
+    next_ = end_ = 0;
+  }
+
+private:
+  std::int64_t length_ = burst; ///< indices each delivery publishes
+  std::int64_t next_ = 0;
+  std::int64_t end_ = 0;
+  edge_value bits_[2] = {edge_value{logical_outcome{{0}, true}},
+                         edge_value{logical_outcome{{1}, true}}};
+};
+
+// alternating_burst_node that declares one publication per delivery, so the
+// graph preallocates for one and only growth makes room for the rest.
+class undeclared_burst_node : public alternating_burst_node {
+public:
+  using alternating_burst_node::alternating_burst_node;
+  // Declare one publication while publishing a burst.
+  std::size_t max_publications_per_delivery() const override { return 1; }
+};
+
+// undeclared_burst_node with a burst long enough that the event store,
+// sized for the one publication it declares, holds some deliveries back.
+class held_back_burst_node : public undeclared_burst_node {
+public:
+  // More than half this graph's event store and within its replay queue:
+  // the fires T's values complete take half the store, so T's later
+  // deliveries wait their turn with a snapshot each, as J's do.
+  static constexpr std::int64_t burst = 128;
+
+  explicit held_back_burst_node(const std::string &id)
+      : undeclared_burst_node(id, burst) {}
+};
+
+// A registered payload that owns heap storage and reports it, as a plugin's
+// would.
+struct test_bulk_payload {
+  std::vector<uint8_t> bytes;
+};
+template <>
+struct edge_value_storage<test_bulk_payload> {
+  static std::size_t bytes(const test_bulk_payload &value) {
+    return sizeof(value) + value.bytes.size();
+  }
+};
+CUDAQ_REGISTER_EDGE_VALUE_TYPE(test_bulk_payload, "test_bulk_payload")
+
+// A 64 KiB payload of type Payload: what a decode window sends or ingest
+// hands over, or a registered payload of a plugin.
+template <typename Payload>
+Payload large_payload();
+template <>
+window_send_payload large_payload<window_send_payload>() {
+  window_send_payload send;
+  send.values.resize(snapshot_relay_probe::frame_bytes);
+  return send;
+}
+template <>
+window_rows large_payload<window_rows>() {
+  window_rows rows;
+  rows.detectors.resize(snapshot_relay_probe::frame_bytes);
+  return rows;
+}
+template <>
+test_bulk_payload large_payload<test_bulk_payload>() {
+  return {std::vector<uint8_t>(snapshot_relay_probe::frame_bytes)};
+}
+
+// An indexed join whose `send` output is a 64 KiB payload of type Payload.
+template <typename Payload>
+class large_payload_join : public index_probe_node {
+public:
+  explicit large_payload_join(const std::string &id)
+      : index_probe_node(id, "join_send", 1 << 30, 0, -1, false,
+                         active_pipeline_probe),
+        payload_(large_payload<Payload>()) {}
+
+  // Send the payload instead of a measurement frame.
+  std::optional<edge_value_type> output_type(std::size_t slot) const override {
+    if (slot == 1)
+      return edge_value_type::of<Payload>();
+    return index_probe_node::output_type(slot);
+  }
+  // Size the graph's buffers for it, as a window node does.
+  edge_value streaming_output_buffer(std::size_t slot) const override {
+    if (slot == 1)
+      return payload_;
+    return index_probe_node::streaming_output_buffer(slot);
+  }
+  // Publish it wherever the base node publishes its send value.
+  const edge_value *streaming_output(std::size_t slot) const override {
+    const auto *value = index_probe_node::streaming_output(slot);
+    return slot == 1 && value ? &payload_ : value;
+  }
+
+private:
+  edge_value payload_;
+};
+
+// An indexed sink with one input of any type, which it ignores.
+class payload_reader_join : public index_probe_node {
+public:
+  explicit payload_reader_join(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, false,
+                         active_pipeline_probe) {}
+
+  // One required input.
+  std::vector<std::string> inputs() const override { return {"a"}; }
+  // Take whatever the producer sends.
+  bool accepts_input_type(std::size_t slot, edge_value_type) const override {
+    return slot == 0;
+  }
+  // Fire without publishing.
+  bool fire(std::int64_t, const std::vector<const edge_value *> &) override {
+    return false;
+  }
+};
+
+// A staged `join` whose corrections are a 64 KiB frame, so the output it
+// feeds stages intervals that wide.
+class wide_staged_join : public index_probe_node {
+public:
+  explicit wide_staged_join(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, /*staged=*/true,
+                         active_pipeline_probe) {}
+
+  // One observable per frame byte.
+  std::size_t num_observables() const override { return frame_.size(); }
+  // The whole frame, as wide as num_observables().
+  const uint8_t *corrections() const override { return frame_.data(); }
+
+private:
+  std::vector<uint8_t> frame_ =
+      std::vector<uint8_t>(snapshot_relay_probe::frame_bytes);
+};
+
+static const bool snapshot_probe_kinds_registered = [] {
+  const auto add = []<typename Probe>(std::string name) {
+    task_graph_node_kind_spec kind;
+    kind.name = std::move(name);
+    kind.requires_decoder = false;
+    kind.requires_dem = false;
+    register_node_kind(std::move(kind), {}, [](node_build_context &ctx) {
+      return std::make_unique<Probe>(ctx.id);
+    });
+  };
+  add.operator()<large_send_join>("test_large_send_join");
+  add.operator()<bit_reader_join>("test_bit_reader_join");
+  add.operator()<alternating_burst_node>("test_alternating_burst");
+  add.operator()<undeclared_burst_node>("test_undeclared_burst");
+  add.operator()<held_back_burst_node>("test_held_back_burst");
+  add.operator()<large_payload_join<window_send_payload>>(
+      "test_window_send_join");
+  add.operator()<large_payload_join<window_rows>>("test_window_rows_join");
+  add.operator()<large_payload_join<test_bulk_payload>>("test_bulk_send_join");
+  add.operator()<payload_reader_join>("test_payload_reader_join");
+  add.operator()<wide_staged_join>("test_wide_staged_join");
+  return true;
+}();
+
+// A node config of one of the kinds registered above, with one copy.
+static task_graph_node_config kind_node(std::string id, std::string kind) {
+  task_graph_node_config config;
+  config.id = std::move(id);
+  config.kind = std::move(kind);
+  config.max_in_flight = 1;
+  return config;
+}
+
+// The sorted "<id>.kv" entries for instances 0..count-1 of a join that
+// reads T[k] at `a` and T[k - 1] at `b`, where T[k] is bit_of(k).
+template <typename bit_function>
+static std::vector<std::size_t> expected_pair_bits(std::size_t count,
+                                                   bit_function bit_of) {
+  std::vector<std::size_t> expected(count);
+  for (std::size_t k = 0; k < count; ++k)
+    expected[k] = 2 * k + (k == 0 ? bit_of(0) : bit_of(k) ^ bit_of(k - 1));
+  return expected;
+}
+
+// An indexed producer's snapshots are sized for the deliveries it can have
+// in flight, not for the whole event store of every record context.
+TEST(DecodingTaskGraph, IndexedProducerPreallocatesFewSnapshotsPerRecord) {
+  if (QEC_TEST_SANITIZED)
+    GTEST_SKIP() << "the sanitizer replaces the counting operator new";
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(kind_node("J", "test_large_send_join"));
+  nodes.push_back(kind_node("K", "test_bit_reader_join"));
+  std::unique_ptr<decoding_task_graph> graph;
+  std::size_t bytes = 0;
+  allocation_counter::during(
+      [&] {
+        graph = decoding_task_graph::from_topology(
+            std::move(nodes),
+            {{"measurements", "output", "A", "input"},
+             {"A", "output", "T", "input"},
+             {"T", "output", "J", "a"},
+             {"T", "output", "J", "b", /*index_offset=*/-1},
+             {"J", "send", "K", "a"},
+             {"A", "output", "output", "input"}},
+            {.async_streaming = true, .async_num_workers = 2});
+      },
+      &bytes);
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  // Two frame snapshots per record context and K's join table, sized by the
+  // record contexts too, take about 5 MB. An event store's worth of
+  // snapshots per record took about 150 MB.
+  EXPECT_LT(bytes, 8 * 1024 * 1024u);
+  const auto rounds = pipeline_records(40);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  auto read = probe->records("K.kv");
+  std::sort(read.begin(), read.end());
+  EXPECT_EQ(read, expected_pair_bits(rounds.size(), [&](std::size_t k) {
+              return std::size_t{rounds[k]};
+            }));
+} // end - TEST(IndexedProducerPreallocatesFewSnapshotsPerRecord)
+
+// Streams two shots through A -> T -> J -> K, where T, of kind
+// @p burst_kind, publishes a burst of @p burst indices from each delivery,
+// so J fires many times in one record, with one worker. Every fire must
+// read its own value. Returns the snapshot warnings.
+static std::vector<std::string>
+stream_burst_shots(const std::string &burst_kind,
+                   std::int64_t burst = alternating_burst_node::burst) {
+  namespace logging = cudaq::qec::detail;
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(kind_node("T", burst_kind));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(kind_node("K", "test_bit_reader_join"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "a"},
+       {"T", "output", "J", "b", /*index_offset=*/-1},
+       {"J", "output", "K", "a"},
+       {"A", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  EXPECT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  std::mutex mutex;
+  std::vector<std::string> warnings;
+  logging::forwarder_config config;
+  config.callback = [&](logging::forwarded_log_record &&record) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (record.level == logging::log_level::warn &&
+        record.message.find("snapshots") != std::string::npos)
+      warnings.push_back(record.message);
+  };
+  logging::set_forwarder(std::move(config));
+  // Two records of one burst each per shot.
+  const auto instances = static_cast<std::size_t>(2 * burst);
+  const uint8_t bit = 0;
+  std::vector<std::size_t> expected;
+  for (int shot = 0; shot < 2; ++shot) {
+    SCOPED_TRACE(shot);
+    graph->reset_decoder();
+    graph->enqueue_syndrome(&bit, 1, round_type::BULK);
+    graph->enqueue_syndrome(&bit, 1, round_type::FINAL);
+    EXPECT_EQ(graph->streaming_result().status,
+              task_graph_streaming_status::complete)
+        << graph->streaming_result().error;
+    // The log keeps the earlier shot's entries.
+    const auto shot_expected = expected_pair_bits(
+        instances, [](std::size_t k) { return (k >> 1) & 1u; });
+    expected.insert(expected.end(), shot_expected.begin(), shot_expected.end());
+    std::sort(expected.begin(), expected.end());
+    auto read = probe->records("K.kv");
+    std::sort(read.begin(), read.end());
+    EXPECT_EQ(read, expected);
+  } // end - for(shot)
+  logging::flush_logs();
+  logging::clear_forwarder();
+  return warnings;
+} // end - stream_burst_shots()
+
+// J fires once for each value of T's burst, so its wire to K is
+// preallocated for the burst and never grows.
+TEST(DecodingTaskGraph, ABurstFitsItsPreallocatedSnapshots) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings = stream_burst_shots("test_alternating_burst");
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+}
+
+// J and K join by index, so each value for them is filed in its join as it
+// is published and takes no delivery snapshot: a burst T does not declare
+// runs no pool dry, and every fire reads its own value.
+TEST(DecodingTaskGraph, ABurstIntoAnIndexedJoinTakesNoSnapshots) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings = stream_burst_shots("test_undeclared_burst");
+  EXPECT_TRUE(warnings.empty()) << ::testing::PrintToString(warnings);
+}
+
+// A burst long enough that the store holds deliveries back: those take
+// snapshots, and both T's own pool and J's, which fires once per value, run
+// dry. Each pool grows rather than fail, every fire reads its own value, and
+// each node's FINAL flush says so once over the two shots, by name.
+TEST(DecodingTaskGraph, DeliverySnapshotsGrowAndSaySoOnce) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  const auto warnings =
+      stream_burst_shots("test_held_back_burst", held_back_burst_node::burst);
+  ASSERT_EQ(warnings.size(), 2u) << ::testing::PrintToString(warnings);
+  for (const std::string id : {"T", "J"})
+    EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(),
+                            [&](const std::string &warning) {
+                              return warning.find("snapshots of node '" + id +
+                                                  "' grew past") !=
+                                     std::string::npos;
+                            }),
+              1)
+        << id << ": " << ::testing::PrintToString(warnings);
+} // end - TEST(DeliverySnapshotsGrowAndSaySoOnce)
+
+// Where @p node's event for @p record first appears in @p events.
+static std::size_t
+event_position(const std::vector<std::pair<std::string, std::size_t>> &events,
+               const std::string &node, std::size_t record) {
+  const auto it =
+      std::find(events.begin(), events.end(), std::make_pair(node, record));
+  return static_cast<std::size_t>(it - events.begin());
+}
+
+// T feeds J, which joins by index, before it feeds R, which takes its
+// inputs by record; both reach K. T's value for J is filed as T publishes
+// it, and T's delivery to R still waits for the fire that filing completes
+// to drain: O counts J's completion of each record before R runs.
+TEST(DecodingTaskGraph, RecordOrderedSiblingWaitsForAFireFiledAtPublication) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(index_node("R", "tag"));
+  nodes.push_back(index_node("K", "join"));
+  // A record-ordered consumer keeps J's fire attached.
+  nodes.push_back(completion_observer("O"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "b", /*index_offset=*/-1},
+       {"T", "output", "J", "a"},
+       {"T", "output", "R", "input"},
+       {"J", "output", "K", "a"},
+       {"R", "output", "K", "b", /*index_offset=*/-1},
+       {"J", "done", "O", "input"},
+       {"K", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "O", k), events.size());
+    ASSERT_LT(event_position(events, "R", k), events.size());
+    EXPECT_LT(event_position(events, "O", k), event_position(events, "R", k));
+  }
+} // end - TEST(RecordOrderedSiblingWaitsForAFireFiledAtPublication)
+
+// P, declared after J, sends J a value over a backward wire that closes no
+// cycle. That delivery keeps its event, so the fire of J it completes waits
+// for P's fire to drain, K's fire included, as a lap of a feedback loop does.
+TEST(DecodingTaskGraph, BackwardWireOutsideACycleKeepsItsDelivery) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(pipeline_node("A", "source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("J", "join"));
+  nodes.push_back(index_node("P", "join_send"));
+  nodes.push_back(index_node("K", "join"));
+  // Record-ordered consumers keep the fires of J and K attached.
+  nodes.push_back(completion_observer("X"));
+  nodes.push_back(completion_observer("Y"));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "A", "input"},
+       {"A", "output", "T", "input"},
+       {"T", "output", "J", "a", /*index_offset=*/-1},
+       {"T", "output", "P", "b", /*index_offset=*/-1},
+       {"T", "output", "K", "b", /*index_offset=*/-1},
+       {"T", "output", "P", "a"},
+       {"P", "send", "J", "b", /*index_offset=*/-1},
+       {"P", "output", "K", "a"},
+       {"J", "done", "X", "input"},
+       {"K", "done", "Y", "input"},
+       {"J", "output", "output", "input"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  // J[k + 1] reads T[k] and P[k], so P's fire k completes it.
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "K", k), events.size());
+    ASSERT_LT(event_position(events, "J", k + 1), events.size());
+    EXPECT_LT(event_position(events, "K", k),
+              event_position(events, "J", k + 1));
+  }
+} // end - TEST(BackwardWireOutsideACycleKeepsItsDelivery)
+
+// A `source` that reads the logical value, so it sets no record size.
+class logical_source_probe : public pipeline_probe_node {
+public:
+  explicit logical_source_probe(const std::string &id)
+      : pipeline_probe_node(id, "source", active_pipeline_probe) {}
+  // Take each record whole.
+  bool reads_logical() const override { return true; }
+};
+
+// A `source` that numbers its publications across the shot, so it can feed
+// an indexed join directly.
+class indexed_source_probe : public pipeline_probe_node {
+public:
+  explicit indexed_source_probe(const std::string &id)
+      : pipeline_probe_node(id, "source", active_pipeline_probe) {}
+  // Publish the record under the next index.
+  bool enqueue(const uint8_t *syndrome, std::size_t len,
+               round_type type) override {
+    published_ = next_++;
+    return pipeline_probe_node::enqueue(syndrome, len, type);
+  }
+  // The index of the record just taken.
+  std::optional<std::int64_t> published_index(std::size_t) const override {
+    return published_;
+  }
+  // Each shot numbers from 0.
+  void reset_streaming_state() override {
+    pipeline_probe_node::reset_streaming_state();
+    next_ = published_ = 0;
+  }
+
+private:
+  std::int64_t next_ = 0;
+  std::int64_t published_ = 0;
+};
+
+// A `join` that applies no corrections, so it may sit below a node that
+// reads the logical value.
+class silent_join_probe : public index_probe_node {
+public:
+  explicit silent_join_probe(const std::string &id)
+      : index_probe_node(id, "join", 1 << 30, 0, -1, false,
+                         active_pipeline_probe) {}
+  // Nothing to fold into an output.
+  std::size_t num_observables() const override { return 0; }
+};
+
+static const bool root_probe_kinds_registered = [] {
+  const auto add = []<typename Probe>(std::string name) {
+    task_graph_node_kind_spec kind;
+    kind.name = std::move(name);
+    kind.requires_decoder = false;
+    kind.requires_dem = false;
+    register_node_kind(std::move(kind), {}, [](node_build_context &ctx) {
+      return std::make_unique<Probe>(ctx.id);
+    });
+  };
+  add.operator()<logical_source_probe>("test_logical_source");
+  add.operator()<indexed_source_probe>("test_indexed_source");
+  add.operator()<silent_join_probe>("test_silent_join");
+  return true;
+}();
+
+// L and B both take the measurements and meet at J, which joins by index
+// and takes B's value directly. B's value waits for L's work, the earlier
+// root's, as its delivery event always did: J does not fire on it while
+// L's branch is still on its way to R.
+TEST(DecodingTaskGraph, LaterRootsIndexedValueWaitsForTheEarlierRoot) {
+  ASSERT_TRUE(pipeline_probe_registered && index_probe_registered &&
+              root_probe_kinds_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::vector<task_graph_node_config> nodes;
+  nodes.push_back(kind_node("L", "test_logical_source"));
+  nodes.push_back(kind_node("B", "test_indexed_source"));
+  nodes.push_back(index_node("T", "tag"));
+  nodes.push_back(index_node("R", "tag"));
+  nodes.push_back(kind_node("J", "test_silent_join"));
+  // The logical output folds B's corrections with L's reading.
+  task_graph_node_config fold;
+  fold.id = "X";
+  fold.kind = "xor";
+  nodes.push_back(std::move(fold));
+  auto graph = decoding_task_graph::from_topology(
+      std::move(nodes),
+      {{"measurements", "output", "L", "input"},
+       {"measurements", "output", "B", "input"},
+       {"L", "output", "T", "input"},
+       {"T", "output", "R", "input"},
+       {"B", "output", "J", "a"},
+       {"R", "output", "J", "b", /*index_offset=*/-1},
+       {"B", "output", "output", "input"},
+       {"B", "output", "X", "a"},
+       {"L", "output", "X", "b"},
+       {"X", "output", "output", "logical"}},
+      {.async_streaming = true, .async_num_workers = 1});
+  ASSERT_TRUE(graph->supports_streaming())
+      << graph->streaming_incompatibility_reason();
+  const auto rounds = pipeline_records(6);
+  for (std::size_t i = 0; i + 1 < rounds.size(); ++i)
+    graph->enqueue_syndrome(&rounds[i], 1, round_type::BULK);
+  graph->enqueue_syndrome(&rounds.back(), 1, round_type::FINAL);
+  EXPECT_EQ(graph->streaming_result().status,
+            task_graph_streaming_status::complete)
+      << graph->streaming_result().error;
+  const auto events = probe->events();
+  for (std::size_t k = 0; k < rounds.size(); ++k) {
+    SCOPED_TRACE(k);
+    ASSERT_LT(event_position(events, "R", k), events.size());
+    ASSERT_LT(event_position(events, "J", k), events.size());
+    EXPECT_LT(event_position(events, "R", k), event_position(events, "J", k));
+  }
+} // end - TEST(LaterRootsIndexedValueWaitsForTheEarlierRoot)
+
+// A value reports the bytes a copy of it takes: the built-in and window
+// payloads count their elements, a registered type counts what its
+// edge_value_storage specialization says, and one without counts its size.
+TEST(DecodingTaskGraph, EdgeValueReportsItsPayloadStorage) {
+  ASSERT_TRUE(dummy_value_registered && snapshot_probe_kinds_registered);
+  EXPECT_EQ(edge_value{}.storage_bytes(), 0u);
+  EXPECT_EQ(edge_value{measurement_results{std::vector<uint8_t>(100)}}
+                .storage_bytes(),
+            sizeof(measurement_results) + 100);
+  EXPECT_EQ(
+      edge_value{detection_events{std::vector<float_t>(100)}}.storage_bytes(),
+      sizeof(detection_events) + 100 * sizeof(float_t));
+  EXPECT_EQ(
+      edge_value{logical_outcome{std::vector<uint8_t>(100)}}.storage_bytes(),
+      sizeof(logical_outcome) + 100);
+  EXPECT_EQ(edge_value{completion{}}.storage_bytes(), sizeof(completion));
+  EXPECT_EQ(edge_value{large_payload<window_send_payload>()}.storage_bytes(),
+            sizeof(window_send_payload) + snapshot_relay_probe::frame_bytes);
+  EXPECT_EQ(edge_value{large_payload<window_rows>()}.storage_bytes(),
+            sizeof(window_rows) + snapshot_relay_probe::frame_bytes);
+  EXPECT_EQ(edge_value{large_payload<test_bulk_payload>()}.storage_bytes(),
+            sizeof(test_bulk_payload) + snapshot_relay_probe::frame_bytes);
+  EXPECT_EQ(
+      edge_value{test_dummy_value{std::vector<float>(100)}}.storage_bytes(),
+      sizeof(test_dummy_value));
+} // end - TEST(EdgeValueReportsItsPayloadStorage)
+
+// Storage a node's input reach reserves, before it is allocated, is checked
+// against one budget: join-table entries for the instances its inputs lead
+// by, with the payloads of any registered type, an interval for each of them
+// in every staged output the node feeds, and, in a feedback cycle, drop
+// storage in every record context. Past it the build names the node and its
+// reach; a modest reach still builds. An offset past any shot is refused
+// first, before any arithmetic on it.
+TEST(DecodingTaskGraph, InputReachPastTheStorageBudgetIsRefused) {
+  ASSERT_TRUE(index_probe_registered && snapshot_probe_kinds_registered);
+  // T feeds J's required input at `offset`, and J's own output feeds `b` one
+  // back when `feedback`, else T does at the same instance.
+  const auto join = [](std::int64_t offset, bool feedback) {
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(index_node("T", "tag"));
+    nodes.push_back(index_node("J", "join_send"));
+    std::vector<task_graph_edge> edges{{"measurements", "output", "A", "input"},
+                                       {"A", "output", "T", "input"},
+                                       {"T", "output", "J", "a", offset},
+                                       {"J", "output", "output", "input"}};
+    edges.push_back(feedback ? task_graph_edge{"J", "send", "J", "b", -1}
+                             : task_graph_edge{"T", "output", "J", "b"});
+    return decoding_task_graph::from_topology(
+        std::move(nodes), std::move(edges),
+        {.async_streaming = true, .async_queue_capacity = 16});
+  };
+  // K reads the 64 KiB payload of J, of node kind `sender`, `reach`
+  // instances back.
+  const auto payloads = [](const std::string &sender, std::int64_t reach) {
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(index_node("T", "tag"));
+    nodes.push_back(kind_node("J", sender));
+    nodes.push_back(kind_node("K", "test_payload_reader_join"));
+    return decoding_task_graph::from_topology(
+        std::move(nodes),
+        {{"measurements", "output", "A", "input"},
+         {"A", "output", "T", "input"},
+         {"T", "output", "J", "a"},
+         {"T", "output", "J", "b", /*index_offset=*/-1},
+         {"J", "send", "K", "a", -reach},
+         {"A", "output", "output", "input"}},
+        {.async_streaming = true, .async_queue_capacity = 16});
+  };
+  // J reads one-byte values of T `reach` instances back and stages 64 KiB
+  // corrections into the output.
+  const auto staged = [](std::int64_t reach) {
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(index_node("T", "tag"));
+    nodes.push_back(kind_node("J", "test_wide_staged_join"));
+    return decoding_task_graph::from_topology(
+        std::move(nodes),
+        {{"measurements", "output", "A", "input"},
+         {"A", "output", "T", "input"},
+         {"T", "output", "J", "a", -reach},
+         {"T", "output", "J", "b"},
+         {"J", "output", "output", "input"}},
+        {.async_streaming = true, .async_queue_capacity = 16});
+  };
+  const auto refused = [](const auto &build, const std::string &text) {
+    try {
+      build();
+      ADD_FAILURE() << "expected: " << text;
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find(text), std::string::npos)
+          << e.what();
+    }
+  };
+  const std::vector<std::string> senders{
+      "test_large_send_join", "test_window_send_join", "test_window_rows_join",
+      "test_bulk_send_join"};
+  EXPECT_NO_THROW(join(-1024, /*feedback=*/true));
+  EXPECT_NO_THROW(join(-1024, /*feedback=*/false));
+  for (const auto &sender : senders)
+    EXPECT_NO_THROW(payloads(sender, 16)) << sender;
+  {
+    const auto graph = staged(16);
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+  }
+  // Drop storage: 2^20 instances of absences in 16 record contexts.
+  refused([&] { join(-(std::int64_t{1} << 20), /*feedback=*/true); },
+          "node 'J' reaches 1048576 instances back through its inputs");
+  // Join entries alone, without feedback: 2^30 of them.
+  refused([&] { join(-(std::int64_t{1} << 30), /*feedback=*/false); },
+          "node 'J' reaches 1073741824 instances back through its inputs");
+  // Payloads: 2^15 entries of a 64 KiB measurement frame, window send,
+  // window's rows or registered payload take 2 GiB.
+  for (const auto &sender : senders) {
+    SCOPED_TRACE(sender);
+    refused([&] { payloads(sender, std::int64_t{1} << 15); },
+            "node 'K' reaches 32768 instances back through its inputs");
+  }
+  // Staged intervals: 2^15 entries of narrow inputs, each with a 64 KiB
+  // interval in the output's stager, take 2 GiB.
+  refused([&] { staged(std::int64_t{1} << 15); },
+          "node 'J' reaches 32768 instances back through its inputs");
+  // Past any shot: refused while the edges are compiled.
+  for (const auto offset :
+       {-(std::int64_t{1} << 31) - 1, std::numeric_limits<std::int64_t>::min()})
+    refused([&] { join(offset, /*feedback=*/false); },
+            "has index_offset " + std::to_string(offset) +
+                "; it must be zero or negative, and no less than "
+                "-2147483648");
+} // end - TEST(InputReachPastTheStorageBudgetIsRefused)
+
 // Keep record-ordered completions in publication order across a burst.
 TEST(DecodingTaskGraph, LargePublicationBurstDeliversOrderedCompletions) {
   ASSERT_TRUE(index_probe_registered && feedback_probe_kinds_registered);
@@ -18784,7 +19666,7 @@ TEST(DecodingTaskGraph, IndexedJoinHandlesManyInstancesPerRecord) {
 // With T stopped after 3 instances, J's later instances wait on their
 // required input until FINAL resolves them, more than the join table's
 // preallocation: it grows rather than fail, and its FINAL flush says so,
-// outside the lock. The grown table serves the next shot, which says
+// naming J, outside the lock. The grown table serves the next shot, which says
 // nothing.
 TEST(DecodingTaskGraph, IndexedJoinGrowsAndSaysSoOnce) {
   namespace logging = cudaq::qec::detail;
@@ -18816,7 +19698,8 @@ TEST(DecodingTaskGraph, IndexedJoinGrowsAndSaysSoOnce) {
   logging::flush_logs();
   logging::clear_forwarder();
   ASSERT_EQ(warnings.size(), 1u);
-  EXPECT_NE(warnings[0].find("grew past its"), std::string::npos)
+  EXPECT_NE(warnings[0].find("join table of node 'J' grew past its"),
+            std::string::npos)
       << warnings[0];
 }
 
@@ -19044,6 +19927,135 @@ TEST(DecodingTaskGraph, StagedRecordOrderedNodePublishesDeltas) {
   EXPECT_EQ(result.outputs[0].coverage_end_round, records.size());
   EXPECT_EQ(result.values[0], 1); // the parity of the records
 }
+
+// A staged record-ordered node that commits ahead of a gap: its first record
+// commits rounds 1 to `ahead`, one interval each, and its second commits
+// round 0, which the others wait for. Every interval flips the observable.
+class gap_commit_node : public index_probe_node {
+public:
+  // Many times the intervals a stager preallocates for one record-ordered
+  // contributor.
+  static constexpr std::uint64_t ahead = 64;
+
+  explicit gap_commit_node(const std::string &id)
+      : index_probe_node(id, "running", 1 << 30, 0, -1, /*staged=*/true,
+                         active_pipeline_probe) {}
+
+  // Start the record's run: [1, ahead + 1) first, then [0, 1).
+  bool enqueue_edge_value(const edge_value &, std::size_t) override {
+    if (records_ > 1)
+      return false;
+    next_ = records_ == 0 ? 1 : 0;
+    end_ = records_ == 0 ? ahead + 1 : 1;
+    ++records_;
+    flip_ = 1;
+    return true;
+  }
+  // Size delivery storage for the first record's run.
+  std::size_t max_publications_per_delivery() const override { return ahead; }
+  // Commit the next round until the run ends.
+  bool publish_next() override {
+    if (next_ + 1 >= end_)
+      return false;
+    ++next_;
+    flip_ = 1;
+    return true;
+  }
+  // One round per publication.
+  std::optional<committed_coverage> streaming_coverage() const override {
+    return committed_coverage{next_, next_ + 1};
+  }
+  // The publication's flip, which the graph clears after taking it.
+  const uint8_t *corrections() const override { return &flip_; }
+  void clear_corrections() override { flip_ = 0; }
+  // Publish on `output` whenever a run is current.
+  const edge_value *streaming_output(std::size_t slot) const override {
+    return slot == 0 && records_ != 0 ? &value_ : nullptr;
+  }
+  // Each shot starts over.
+  bool flush() override {
+    records_ = 0;
+    return false;
+  }
+  void reset_streaming_state() override {
+    index_probe_node::reset_streaming_state();
+    records_ = next_ = end_ = 0;
+    flip_ = 0;
+  }
+
+private:
+  std::uint64_t records_ = 0;
+  std::uint64_t next_ = 0;
+  std::uint64_t end_ = 0;
+  uint8_t flip_ = 0;
+  edge_value value_{logical_outcome{{1}, true}};
+};
+
+static const bool gap_commit_registered = [] {
+  task_graph_node_kind_spec kind;
+  kind.name = "test_gap_commit";
+  kind.requires_decoder = false;
+  kind.requires_dem = false;
+  register_node_kind(std::move(kind), {}, [](node_build_context &ctx) {
+    return std::make_unique<gap_commit_node>(ctx.id);
+  });
+  return true;
+}();
+
+// G's first record commits rounds past a gap, more intervals than the stager
+// preallocated. The stager grows rather than fail the shot, folds every
+// round once the second record fills the gap, and says so once per graph,
+// whether records retire on the caller's thread or the dispatcher's.
+TEST(DecodingTaskGraph, StagerGrowsAndSaysSoOnce) {
+  namespace logging = cudaq::qec::detail;
+  ASSERT_TRUE(index_probe_registered && gap_commit_registered);
+  auto probe = std::make_shared<pipeline_probe>();
+  active_pipeline_probe = probe;
+  std::mutex mutex;
+  std::vector<std::string> warnings;
+  logging::forwarder_config config;
+  config.callback = [&](logging::forwarded_log_record &&record) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (record.level == logging::log_level::warn &&
+        record.message.find("stager") != std::string::npos)
+      warnings.push_back(record.message);
+  };
+  logging::set_forwarder(std::move(config));
+  const uint8_t bit = 0;
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async ? "async" : "sync");
+    std::vector<task_graph_node_config> nodes;
+    nodes.push_back(pipeline_node("A", "source"));
+    nodes.push_back(kind_node("G", "test_gap_commit"));
+    auto graph = decoding_task_graph::from_topology(
+        std::move(nodes),
+        {{"measurements", "output", "A", "input"},
+         {"A", "output", "G", "input"},
+         {"G", "output", "output", "input"}},
+        {.async_streaming = async});
+    ASSERT_TRUE(graph->supports_streaming())
+        << graph->streaming_incompatibility_reason();
+    for (int shot = 0; shot < 2; ++shot) {
+      SCOPED_TRACE(shot);
+      graph->reset_decoder();
+      graph->enqueue_syndrome(&bit, 1, round_type::BULK);
+      // Every committed round waits for round 0.
+      EXPECT_EQ(graph->streaming_result().outputs[0].coverage_end_round, 0u);
+      graph->enqueue_syndrome(&bit, 1, round_type::FINAL);
+      const auto result = graph->streaming_result();
+      EXPECT_EQ(result.status, task_graph_streaming_status::complete)
+          << result.error;
+      EXPECT_EQ(result.outputs[0].coverage_end_round,
+                gap_commit_node::ahead + 1);
+      EXPECT_EQ(result.values[0], (gap_commit_node::ahead + 1) % 2);
+    } // end - for(shot)
+  } // end - for(async)
+  logging::flush_logs();
+  logging::clear_forwarder();
+  ASSERT_EQ(warnings.size(), 2u);
+  for (const auto &warning : warnings)
+    EXPECT_NE(warning.find("grew past"), std::string::npos) << warning;
+} // end - TEST(StagerGrowsAndSaysSoOnce)
 
 TEST(DecodingTaskGraph, StagedOutputRejectsMixedContributors) {
   ASSERT_TRUE(index_probe_registered);
@@ -19872,5 +20884,198 @@ TEST(PatternKind, RegistrationReplacesTheOtherForm) {
   EXPECT_EQ(find_node_pattern(name), nullptr);
   EXPECT_EQ(find_task_graph_node_kind(name), nullptr);
 } // end - TEST(PatternKind, RegistrationReplacesTheOtherForm)
+
+// ---------------------------------------------------------------------------
+// What a guarded or arbitrary-length sliding window tells a decoder that asks
+//
+// These windows commit fault columns themselves, so they request an error
+// frame and withhold the observables. A decoder that asks (see
+// decoder_takes_window_columns) is given them, and an arbitrary-length
+// window also names the columns it cut.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What a sliding window's decoder was made with.
+struct sliding_window_description {
+  bool has_observable_model = false;
+  std::size_t num_columns = 0;
+  std::size_t num_observables = 0;
+  decode_result_type output = decode_result_type::errors;
+  bool has_truncated_columns = false;
+  std::vector<std::size_t> truncated_columns;
+  /// Detectors of each column.
+  std::vector<std::size_t> column_weights;
+};
+
+// One description per decoder made, in order; cleared by each test.
+std::vector<sliding_window_description> sliding_window_descriptions;
+
+void record_sliding_window_description(
+    const decoder_init &inputs, decoder_output_request output,
+    const cudaqx::heterogeneous_map &params) {
+  sliding_window_description d;
+  d.has_observable_model = inputs.has_observable_model();
+  d.num_columns = inputs.num_error_mechanisms();
+  d.num_observables = inputs.num_observables();
+  d.output = output.primary;
+  d.has_truncated_columns = params.contains("truncated_columns");
+  if (d.has_truncated_columns)
+    d.truncated_columns =
+        params.get<std::vector<std::size_t>>("truncated_columns");
+  for (const auto &column : inputs.detector_error_matrix().to_nested_csc())
+    d.column_weights.push_back(column.size());
+  sliding_window_descriptions.push_back(std::move(d));
+} // end - record_sliding_window_description()
+
+// Records what it is made with, and asks about its window in its schema.
+class sliding_asking_probe final : public decoder {
+public:
+  sliding_asking_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_asking_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_asking_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_asking_probe)
+
+struct sliding_asking_probe_schema_registrar {
+  sliding_asking_probe_schema_registrar() {
+    using k = decoding::config::param_kind;
+    decoding::config::register_decoder_schema(
+        {"sliding_asking_probe", {{"truncated_columns", k::f64_vec}}});
+  }
+};
+sliding_asking_probe_schema_registrar register_sliding_asking_probe_schema;
+
+// Records what it is made with, and has no schema, so asks nothing.
+class sliding_silent_probe final : public decoder {
+public:
+  sliding_silent_probe(decoder_init inputs, decoder_output_request output,
+                       const cudaqx::heterogeneous_map &params)
+      : decoder(std::move(inputs), output) {
+    record_sliding_window_description(get_inputs(), output, params);
+  }
+
+  decoder_result decode(const std::vector<float_t> &) override {
+    return {true, std::vector<float_t>(block_size, 0.0)};
+  }
+
+  CUDAQ_EXTENSION_CUSTOM_CREATOR_FUNCTION(
+      sliding_silent_probe,
+      static std::unique_ptr<decoder> create(
+          decoder_init inputs, std::optional<decoder_output_request> output,
+          const cudaqx::heterogeneous_map &params) {
+        return std::make_unique<sliding_silent_probe>(
+            std::move(inputs),
+            output.value_or(decoder_output_request{decode_result_type::errors}),
+            params);
+      })
+};
+CUDAQ_EXT_PT_REGISTER_TYPE(sliding_silent_probe)
+
+// A guarded sliding window over the rep-5 memory, decoding with @p decoder.
+// The rep-5 phases give one H for both seams, so every fault of a round also
+// flips its checks in the next: every column crosses a round.
+std::unique_ptr<decoding_task_graph>
+guarded_probe_graph(const std::string &decoder, bool arbitrary_length) {
+  std::vector<task_graph_node_config> nodes;
+  task_graph_node_config node;
+  node.id = "w";
+  node.kind = "sliding_window";
+  node.dem = rep5_spec(5);
+  node.decoder_type = decoder;
+  node.node_params.insert("window_size", std::size_t{5});
+  node.node_params.insert("step_size", std::size_t{3});
+  node.node_params.insert("start_guard", std::size_t{1});
+  node.node_params.insert("end_guard", std::size_t{1});
+  if (arbitrary_length)
+    node.node_params.insert("arbitrary_length", true);
+  nodes.push_back(std::move(node));
+  return decoding_task_graph::from_topology(std::move(nodes));
+}
+
+} // namespace
+
+// A guarded window's model is a whole shot, so nothing is cut: an asking
+// decoder is given the observables and still returns an error frame.
+TEST(DecodingTaskGraph, GuardedWindowGivesAnAskingDecoderItsObservables) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", false);
+  ASSERT_EQ(sliding_window_descriptions.size(), 1u);
+  const auto &d = sliding_window_descriptions.front();
+  EXPECT_TRUE(d.has_observable_model);
+  EXPECT_EQ(d.num_observables, graph->get_num_observables());
+  EXPECT_EQ(d.output, decode_result_type::errors);
+  EXPECT_FALSE(d.has_truncated_columns);
+}
+
+// An arbitrary-length window prepares one decoder per window layout, beside
+// the whole closed window's decoder that every sliding window node has. Each
+// gets the observables. A layout that ends before the shot does names its
+// last round's faults as cut; one that holds the readout round cuts nothing.
+TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAskingDecoder) {
+  sliding_window_descriptions.clear();
+  auto graph = guarded_probe_graph("sliding_asking_probe", true);
+  ASSERT_FALSE(sliding_window_descriptions.empty());
+  std::size_t closed_window = 0;
+  std::size_t cutting = 0;
+  std::size_t whole = 0;
+  for (const auto &d : sliding_window_descriptions) {
+    EXPECT_TRUE(d.has_observable_model);
+    EXPECT_EQ(d.num_observables, graph->get_num_observables());
+    EXPECT_EQ(d.output, decode_result_type::errors);
+    if (!d.has_truncated_columns) {
+      ++closed_window;
+      continue;
+    }
+    if (d.truncated_columns.empty()) {
+      ++whole;
+      continue;
+    }
+    ++cutting;
+    // The last nine columns, each with half the detectors the same fault
+    // has a round earlier, where it is whole.
+    ASSERT_EQ(d.truncated_columns.size(), 9u);
+    for (std::size_t i = 0; i < 9; ++i) {
+      const auto column = d.num_columns - 9 + i;
+      EXPECT_EQ(d.truncated_columns[i], column);
+      EXPECT_EQ(2 * d.column_weights[column], d.column_weights[column - 9]);
+    }
+  } // end - for(d)
+  EXPECT_EQ(closed_window, 1u);
+  EXPECT_GT(cutting, 0u);
+  EXPECT_GT(whole, 0u);
+} // end - TEST(ArbitraryLengthMemory, WindowsDescribeThemselvesToAnAsking...)
+
+// A decoder that does not ask is made as before by both kinds of window: no
+// observable model and no parameter it might reject.
+TEST(DecodingTaskGraph, GuardedWindowsLeaveOtherDecodersAsTheyWere) {
+  for (const bool arbitrary_length : {false, true}) {
+    sliding_window_descriptions.clear();
+    auto graph = guarded_probe_graph("sliding_silent_probe", arbitrary_length);
+    ASSERT_FALSE(sliding_window_descriptions.empty());
+    for (const auto &d : sliding_window_descriptions) {
+      EXPECT_FALSE(d.has_observable_model);
+      EXPECT_FALSE(d.has_truncated_columns);
+      EXPECT_EQ(d.output, decode_result_type::errors);
+    }
+  }
+}
 
 } // namespace cudaq::qec
