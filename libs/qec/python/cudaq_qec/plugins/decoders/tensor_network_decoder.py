@@ -282,6 +282,7 @@ class TensorNetworkDecoder:
             virtual=True)
 
         if hasattr(self, "full_tn"):
+            previous_tn = self.full_tn
             self.full_tn = TensorNetwork()
             self.full_tn = self.full_tn.combine(self.code_tn, virtual=True)
             self.full_tn = self.full_tn.combine(self.logical_tn, virtual=True)
@@ -291,6 +292,7 @@ class TensorNetworkDecoder:
                                                     virtual=True)
 
             self._set_tensor_type(self.full_tn)
+            self._reset_stale_paths(previous_tn)
 
     def init_noise_model(self,
                          noise_model: TensorNetwork,
@@ -308,6 +310,7 @@ class TensorNetworkDecoder:
             f"but expected {len(self.error_inds)} for the error indices.")
         self.noise_model = noise_model
         self._set_tensor_type(self.noise_model)
+        previous_tn = self.full_tn
         self.full_tn = TensorNetwork()
         self.full_tn = self.full_tn.combine(self.code_tn, virtual=True)
         self.full_tn = self.full_tn.combine(self.logical_tn, virtual=True)
@@ -317,6 +320,33 @@ class TensorNetworkDecoder:
         if contract:
             for ie in self.error_inds:
                 self.full_tn.contract_ind(ie)
+
+        self._reset_stale_paths(previous_tn)
+
+    def _reset_stale_paths(self, previous_tn: TensorNetwork) -> None:
+        """Reset the contraction paths if `full_tn` has a new structure.
+
+        A path lists tensors by position, so it only fits the network it was
+        found for. New values in the same structure keep their path.
+
+        Args:
+            previous_tn (TensorNetwork): The network `full_tn` replaced.
+        """
+
+        def structure(tn: TensorNetwork) -> tuple[str, list[tuple[int, ...]]]:
+            equation = tn.get_equation(output_inds=(self.logical_obs_inds[0],))
+            return equation, [t.shape for t in tn.tensors]
+
+        if structure(self.full_tn) == structure(previous_tn):
+            return
+
+        is_cutensornet = (
+            self.contractor_config.contractor_name == "cutensornet")
+        self.path_single = None if is_cutensornet else "auto"
+        self.path_batch = None if is_cutensornet else "auto"
+        self.slicing_single = tuple()
+        self.slicing_batch = tuple()
+        self._batch_size = 1
 
     def flip_syndromes(self, values: list[float]) -> None:
         """Modify the tensor network in place to represent a given syndrome.
