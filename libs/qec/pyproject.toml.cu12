@@ -68,12 +68,12 @@ tensor_network_decoder = [
   "cuquantum-python-cu12>=26.3.0"
 ]
 trt_decoder = [
-  "tensorrt-cu12"
+  "tensorrt-cu12>=10.13,<11"
 ]
 all = [
   "quimb",
   "opt_einsum",
   "torch",
   "cuquantum-python-cu12>=26.3.0",
-  "tensorrt-cu12; platform_machine == 'x86_64'"
+  "tensorrt-cu12>=10.13,<11; platform_machine == 'x86_64'"
 ]
