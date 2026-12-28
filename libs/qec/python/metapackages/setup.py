@@ -6,6 +6,7 @@ import importlib.util
 import site, glob
 import tomllib
 from setuptools import setup
+from setuptools.command.sdist import sdist
 from typing import Optional
 
 # Get the package name the Python environment that is running this script.
@@ -217,6 +218,26 @@ def _infer_best_package() -> str:
     return cudaq_qec_bdist
 
 
+class _DynamicDepsSdist(sdist):
+    """Marks Requires-Dist and Provides-Extra dynamic in the sdist's PKG-INFO.
+
+    Both are empty in the sdist and only filled in at install time. Without
+    the mark, tools that trust static sdist metadata, such as uv, take the
+    empty lists as final and install this package alone.
+    """
+
+    def make_release_tree(self, base_dir, files):
+        super().make_release_tree(base_dir, files)
+        pkg_info = os.path.join(base_dir, 'PKG-INFO')
+        with open(pkg_info, encoding='utf-8') as f:
+            # Header order does not matter, so add the marks after the first
+            # line, Metadata-Version.
+            first_line, rest = f.read().split('\n', 1)
+        with open(pkg_info, 'w', encoding='utf-8') as f:
+            f.write(f'{first_line}\nDynamic: Requires-Dist\n'
+                    f'Dynamic: Provides-Extra\n{rest}')
+
+
 # This setup handles 2 cases:
 #   1. At the release time, we use it to generate source distribution (which contains
 #      this script).
@@ -228,9 +249,10 @@ setup_dir = os.path.dirname(os.path.abspath(__file__))
 data_files = []
 install_requires = []
 opt_deps = {}
+cmdclass = {}
 if os.environ.get('CUDAQ_META_WHEEL_BUILD', '0') == '1':
-    # Case 1: create source distribution, do nothing.
-    pass
+    # Case 1: create source distribution, with its dependencies marked dynamic.
+    cmdclass = {'sdist': _DynamicDepsSdist}
 else:
     # Case 2: install `package_name` source distribution
     with open(os.path.join(setup_dir, "_version.txt"), "r") as f:
@@ -258,4 +280,5 @@ setup(
     data_files=data_files,
     install_requires=install_requires,
     extras_require=opt_deps,
+    cmdclass=cmdclass,
 )
