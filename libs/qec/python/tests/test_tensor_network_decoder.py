@@ -84,6 +84,69 @@ def test_decoder_replace_logical_observable():
     assert decoder.logical_tags == new_logical_tags
 
 
+def _posteriors(decoder, syndromes):
+    """The posteriors of a batch, checked against decoding one by one."""
+    batch = np.asarray(decoder.decode_batch(syndromes).result).ravel()
+    single = [decoder.decode(s.tolist()).result[0] for s in syndromes]
+    np.testing.assert_allclose(batch, single)
+    return batch
+
+
+@pytest.mark.parametrize("contract_noise_model", [True, False])
+def test_decoder_replace_logical_observable_after_decoding(
+        contract_noise_model):
+    H, logical, noise = make_simple_code()
+    syndromes = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+    new_logical = np.array([[1, 1, 1]])
+
+    def make_decoder(logical_obs):
+        return qec.get_decoder("tensor_network_decoder",
+                               H,
+                               logical_obs=logical_obs,
+                               noise_model=noise,
+                               contract_noise_model=contract_noise_model)
+
+    decoder = make_decoder(logical)
+    decoder.optimize_path(optimize="auto")
+    _posteriors(decoder, syndromes)
+
+    decoder.replace_logical_observable(new_logical)
+    np.testing.assert_allclose(
+        _posteriors(decoder, syndromes),
+        _posteriors(make_decoder(new_logical), syndromes))
+
+
+@pytest.mark.parametrize("contract", [True, False])
+@pytest.mark.parametrize("contract_noise_model", [True, False])
+def test_decoder_init_noise_model_after_decoding(contract_noise_model,
+                                                 contract):
+    H, logical, noise = make_simple_code()
+    syndromes = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+    new_noise = [0.3, 0.05, 0.2]
+
+    def make_decoder(noise_model):
+        return qec.get_decoder("tensor_network_decoder",
+                               H,
+                               logical_obs=logical,
+                               noise_model=noise_model,
+                               contract_noise_model=contract_noise_model)
+
+    decoder = make_decoder(noise)
+    decoder.optimize_path(optimize="auto")
+    _posteriors(decoder, syndromes)
+    path_single, path_batch = decoder.path_single, decoder.path_batch
+
+    decoder.init_noise_model(factorized_noise_model(decoder.error_inds,
+                                                    new_noise),
+                             contract=contract)
+    if contract == contract_noise_model:
+        # Only the values changed, so the paths still fit.
+        assert decoder.path_single is path_single
+        assert decoder.path_batch is path_batch
+    np.testing.assert_allclose(_posteriors(decoder, syndromes),
+                               _posteriors(make_decoder(new_noise), syndromes))
+
+
 def test_decoder_replace_logical_observable_shape_error():
     H, logical, noise = make_simple_code()
     import cudaq_qec as qec
