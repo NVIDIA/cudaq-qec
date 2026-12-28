@@ -28,9 +28,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://nvidia.github.io/cudaqx"
-Documentation = "https://nvidia.github.io/cudaqx/components/qec/introduction.html"
-Repository = "https://github.com/NVIDIA/cudaqx"
+Homepage = "https://nvidia.github.io/cudaq-qec"
+Documentation = "https://nvidia.github.io/cudaq-qec/components/qec/index.html"
+Repository = "https://github.com/NVIDIA/cudaq-qec"
 
 [build-system]
 requires = ["setuptools", "nvidia-ml-py"]
