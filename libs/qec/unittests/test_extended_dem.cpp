@@ -8,13 +8,13 @@
 //
 // The central invariant under test:
 //   dem_close(dem_stitch_all(T one-round chunks)) ==
-//   dem_from_css_matrices(code, noise, T)
+//   flat_rounds_only(code, noise, T)
 //
 // Additional cases:
 //   - One-round chunk structure (in_syndrome == out_syndrome, no interior)
 //   - Stitch dimensions (interior grows by one seam per stitch)
 //   - Tag validation (mismatched tags throw)
-//   - dem_close() row ordering matches monolithic model
+//   - dem_close() row ordering matches flat_rounds_only()
 //   - Per-qubit noise propagates correctly through stitch
 
 #include "task_graph_test_fixtures.h"
@@ -66,6 +66,32 @@ css_noise_params px_only(double p) {
   return n;
 }
 
+// dem_from_css_matrices() without the readout band and the readout columns.
+// Valid only for codes with only Z checks and Z logicals (rep3).
+detector_error_model flat_rounds_only(const css_code_matrices &code,
+                                      const css_noise_params &noise,
+                                      std::size_t num_rounds = 1) {
+  auto flat = dem_from_css_matrices(code, noise, num_rounds);
+  const std::size_t rows = flat.num_detectors() - code.hz.num_rows();
+  const std::size_t cols =
+      flat.num_error_mechanisms() - (noise.pm > 0.0 ? code.hz.num_cols() : 0);
+  detector_error_model out;
+  out.detector_error_matrix = cudaqx::tensor<uint8_t>({rows, cols});
+  out.observables_flips_matrix =
+      cudaqx::tensor<uint8_t>({flat.num_observables(), cols});
+  for (std::size_t c = 0; c < cols; ++c) {
+    for (std::size_t r = 0; r < rows; ++r)
+      out.detector_error_matrix.at({r, c}) =
+          flat.detector_error_matrix.at({r, c});
+    for (std::size_t r = 0; r < flat.num_observables(); ++r)
+      out.observables_flips_matrix.at({r, c}) =
+          flat.observables_flips_matrix.at({r, c});
+  }
+  out.error_rates.assign(flat.error_rates.begin(),
+                         flat.error_rates.begin() + cols);
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // seam_id name registry
 // ---------------------------------------------------------------------------
@@ -114,7 +140,7 @@ TEST(ExtendedDem, OneRound_SyndromeMatchesFlatDem) {
   css_noise_params noise = px_only(0.01);
 
   auto dem_chunk = extended_dem_from_css_matrices(code, noise);
-  auto flat = dem_from_css_matrices(code, noise);
+  auto flat = flat_rounds_only(code, noise);
 
   // In the new model, H has 2d rows (prev_round seam [0,d) + next_round
   // [d,2d)). dem_close writes the to_seam (prev_round) rows first, matching the
@@ -205,7 +231,7 @@ TEST(ExtendedDem, Stitch_TreeFoldMatchesLeftFold) {
   auto left = dem_stitch(dem_stitch(dem_stitch(c, c, s, t), c, s, t), c, s, t);
   auto tree = dem_stitch(dem_stitch(c, c, s, t), dem_stitch(c, c, s, t), s, t);
   auto right = dem_stitch(c, dem_stitch(c, dem_stitch(c, c, s, t), s, t), s, t);
-  auto flat = dem_from_css_matrices(code, noise, 4);
+  auto flat = flat_rounds_only(code, noise, 4);
 
   for (const auto *shape : {&left, &tree, &right}) {
     auto closed = dem_close(*shape);
@@ -219,16 +245,16 @@ TEST(ExtendedDem, Stitch_TreeFoldMatchesLeftFold) {
 
 // ---------------------------------------------------------------------------
 // dem_close() — invariant: dem_close(dem_stitch_all(T)) ==
-// dem_from_css_matrices(T)
+// flat_rounds_only(T)
 // ---------------------------------------------------------------------------
 
-// T=1: close of a single chunk == single-round monolithic DEM.
+// T=1: close of a single chunk == flat_rounds_only(code, noise, 1).
 TEST(ExtendedDem, Close_T1_MatchesMonolithic) {
   css_code_matrices code = rep3();
   css_noise_params noise = px_only(0.01);
 
   auto closed = dem_close(extended_dem_from_css_matrices(code, noise));
-  auto flat = dem_from_css_matrices(code, noise);
+  auto flat = flat_rounds_only(code, noise);
 
   EXPECT_EQ(closed.num_detectors(), flat.num_detectors());
   EXPECT_EQ(closed.num_observables(), flat.num_observables());
@@ -241,7 +267,7 @@ TEST(ExtendedDem, Close_T1_MatchesMonolithic) {
 }
 
 // T=2: dem_close(dem_stitch(c0, c1, seam_name::next_round,
-// seam_name::prev_round)) == dem_from_css_matrices(code, noise, 2).
+// seam_name::prev_round)) == flat_rounds_only(code, noise, 2).
 TEST(ExtendedDem, Close_T2_MatchesMonolithic) {
   css_code_matrices code = rep3();
   css_noise_params noise = px_only(0.01);
@@ -251,7 +277,7 @@ TEST(ExtendedDem, Close_T2_MatchesMonolithic) {
   auto stitched =
       dem_stitch(c0, c1, seam_name::next_round, seam_name::prev_round);
   auto closed = dem_close(stitched);
-  auto flat = dem_from_css_matrices(code, noise, 2);
+  auto flat = flat_rounds_only(code, noise, 2);
 
   EXPECT_EQ(closed.num_detectors(), flat.num_detectors());
   EXPECT_EQ(closed.num_error_mechanisms(), flat.num_error_mechanisms());
@@ -270,7 +296,7 @@ TEST(ExtendedDem, Close_T3_MatchesMonolithic) {
   std::vector<extended_dem> dem_chunks(
       3, extended_dem_from_css_matrices(code, noise));
   auto closed = dem_close(dem_stitch_all(dem_chunks));
-  auto flat = dem_from_css_matrices(code, noise, 3);
+  auto flat = flat_rounds_only(code, noise, 3);
 
   EXPECT_EQ(closed.num_detectors(), flat.num_detectors());
   EXPECT_EQ(closed.num_error_mechanisms(), flat.num_error_mechanisms());
@@ -289,7 +315,7 @@ TEST(ExtendedDem, Close_T5_MatchesMonolithic) {
   std::vector<extended_dem> dem_chunks(
       5, extended_dem_from_css_matrices(code, noise));
   auto closed = dem_close(dem_stitch_all(dem_chunks));
-  auto flat = dem_from_css_matrices(code, noise, 5);
+  auto flat = flat_rounds_only(code, noise, 5);
 
   EXPECT_EQ(closed.num_detectors(), flat.num_detectors());
   EXPECT_EQ(closed.num_observables(), flat.num_observables());
@@ -429,7 +455,7 @@ TEST(ExtendedDem, CloseAll_T4_MatchesCloseStitchAll) {
   EXPECT_EQ(via_close_all.error_rates, via_stitch.error_rates);
 }
 
-// dem_close_all output matches dem_from_css_matrices for the same T rounds.
+// dem_close_all output matches flat_rounds_only for the same T rounds.
 TEST(ExtendedDem, CloseAll_T5_MatchesMonolithic) {
   css_code_matrices code = rep3();
   css_noise_params noise = px_only(0.01);
@@ -437,7 +463,7 @@ TEST(ExtendedDem, CloseAll_T5_MatchesMonolithic) {
   std::vector<extended_dem> dem_chunks(
       5, extended_dem_from_css_matrices(code, noise));
   auto via_close_all = dem_close_all(dem_chunks);
-  auto monolithic = dem_from_css_matrices(code, noise, 5);
+  auto monolithic = flat_rounds_only(code, noise, 5);
 
   EXPECT_EQ(via_close_all.num_detectors(), monolithic.num_detectors());
   EXPECT_EQ(via_close_all.num_error_mechanisms(),
@@ -484,7 +510,7 @@ TEST(ExtendedDem, MeasurementErrors_OneRoundDemChunk_ExtraColumns) {
   EXPECT_EQ(obs_dense.at({0, 1}), 0u);
 }
 
-// dem_close_all on T pm-only chunks must match dem_from_css_matrices(T, pm).
+// dem_close_all on T pm-only chunks must match flat_rounds_only(T, pm).
 TEST(ExtendedDem, MeasurementErrors_CloseAll_MatchesMonolithic) {
   css_noise_params noise;
   noise.pm = 0.005;
@@ -493,7 +519,7 @@ TEST(ExtendedDem, MeasurementErrors_CloseAll_MatchesMonolithic) {
   std::vector<extended_dem> dem_chunks(
       T, extended_dem_from_css_matrices(rep3(), noise));
   auto via_close_all = dem_close_all(dem_chunks);
-  auto monolithic = dem_from_css_matrices(rep3(), noise, T);
+  auto monolithic = flat_rounds_only(rep3(), noise, T);
 
   EXPECT_EQ(via_close_all.num_detectors(), monolithic.num_detectors());
   EXPECT_EQ(via_close_all.num_error_mechanisms(),
@@ -2790,7 +2816,7 @@ TEST(ExtendedDemNoiseValidation, RejectsBadPerElementRates) {
                std::invalid_argument);
 
   css_noise_params per_check;
-  per_check.pm_per_check = {0.01, 2.0};
+  per_check.pm_per_check = {0.01, 2.0, 0.0, 0.0, 0.0};
   EXPECT_THROW(extended_dem_from_css_matrices(rep3(), per_check),
                std::invalid_argument);
 }
@@ -2803,18 +2829,17 @@ TEST(ExtendedDemNoiseValidation, AcceptsTheEndpointsOfTheUnitInterval) {
   EXPECT_NO_THROW(extended_dem_from_css_matrices(rep3(), css_noise_params{}));
 }
 
-// pm_per_check is sized by checks, not qubits, so its message must say so --
-// the two dimensions differ and a wrong one sends the reader to the wrong
-// field.
-TEST(ExtendedDemNoiseValidation, PerCheckLengthErrorNamesTheCheckCount) {
+// pm_per_check is sized by measurements (checks, then data readouts), not
+// qubits, so its message must say so.
+TEST(ExtendedDemNoiseValidation, PerCheckLengthErrorNamesTheMeasurementCount) {
   css_noise_params noise;
-  noise.pm_per_check = {0.01}; // rep3 has 2 checks
+  noise.pm_per_check = {0.01, 0.01}; // rep3 has 2 checks and 3 data readouts
   try {
     extended_dem_from_css_matrices(rep3(), noise);
     ADD_FAILURE() << "expected a length mismatch";
   } catch (const std::invalid_argument &error) {
     const std::string message = error.what();
-    EXPECT_NE(message.find("n_checks"), std::string::npos) << message;
+    EXPECT_NE(message.find("n_measurements"), std::string::npos) << message;
     EXPECT_EQ(message.find("n_qubits"), std::string::npos) << message;
   }
 }
@@ -2928,7 +2953,7 @@ TEST(DemConstruction, ZeroRatesDemHasCorrectShape) {
   css_code_matrices code = rep3();
   css_noise_params noise; // all rates default to zero
   const auto flat = dem_from_css_matrices(code, noise, 3);
-  EXPECT_EQ(flat.detector_error_matrix.shape()[0], 3u * 2u); // T*d detectors
+  EXPECT_EQ(flat.detector_error_matrix.shape()[0], 4u * 2u); // (T+1)*d rows
   EXPECT_EQ(flat.detector_error_matrix.shape()[1], 0u);      // no fault columns
   EXPECT_EQ(flat.observables_flips_matrix.shape()[0], 1u);   // 1 observable
   EXPECT_EQ(flat.observables_flips_matrix.shape()[1], 0u);

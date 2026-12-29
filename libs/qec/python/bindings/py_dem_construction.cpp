@@ -64,15 +64,17 @@ void bindDemConstruction(nb::module_ &mod) {
   // -------------------------------------------------------------------------
   nb::class_<css_noise_params>(
       mod, "CssNoise",
-      "Phenomenological noise parameters for CSS code-capacity DEM\n"
+      "Phenomenological noise parameters for CSS memory DEM\n"
       "construction. Scalar rates apply uniformly; per-element vectors\n"
-      "override when non-empty (length must equal n_qubits or n_checks).")
+      "override when non-empty (length must equal n_qubits, or n_checks + "
+      "n_qubits for pm_per_check).")
       .def(nb::init<>())
       .def_rw("px", &css_noise_params::px, "Uniform X data-qubit error rate")
       .def_rw("py", &css_noise_params::py, "Uniform Y data-qubit error rate")
       .def_rw("pz", &css_noise_params::pz, "Uniform Z data-qubit error rate")
       .def_rw("pm", &css_noise_params::pm,
-              "Uniform syndrome measurement error rate per check per round")
+              "Uniform measurement error rate per check per round and per\n"
+              "data readout; overridden by pm_per_check if set.")
       .def_rw("px_per_qubit", &css_noise_params::px_per_qubit,
               "Per-qubit X rates (overrides px when non-empty)")
       .def_rw("py_per_qubit", &css_noise_params::py_per_qubit,
@@ -80,7 +82,8 @@ void bindDemConstruction(nb::module_ &mod) {
       .def_rw("pz_per_qubit", &css_noise_params::pz_per_qubit,
               "Per-qubit Z rates")
       .def_rw("pm_per_check", &css_noise_params::pm_per_check,
-              "Per-check measurement error rates (Z-checks first)");
+              "Per-measurement error rates: Z checks, then X checks, then\n"
+              "the data readouts (length n_checks + n_qubits).");
 
   // -------------------------------------------------------------------------
   // dem_from_css_matrices — matrix-based overload
@@ -88,15 +91,17 @@ void bindDemConstruction(nb::module_ &mod) {
   mod.def(
       "dem_from_css_matrices",
       [](const css_code_matrices &code, const css_noise_params &noise,
-         std::size_t num_rounds) {
-        return dem_from_css_matrices(code, noise, num_rounds);
+         std::size_t num_rounds, bool z_basis) {
+        return dem_from_css_matrices(code, noise, num_rounds, z_basis);
       },
       nb::arg("code"), nb::arg("noise"), nb::arg("num_rounds") = 1,
-      "Build a T-round code-capacity DEM from CSS generator matrices.\n\n"
+      nb::arg("z_basis") = true,
+      "Build a T-round memory DEM from CSS generator matrices.\n\n"
       "Args:\n"
       "    code:       CssCodes instance with hz/hx/lz/lx matrices.\n"
       "    noise:      CssNoise instance with error rates.\n"
       "    num_rounds: Number of syndrome measurement rounds (default 1).\n"
+      "    z_basis:    Z-basis memory if True (default), else X basis.\n"
       "Returns:\n"
       "    detector_error_model ready for any decoder.");
 
@@ -118,17 +123,19 @@ void bindDemConstruction(nb::module_ &mod) {
   mod.def(
       "dem_from_css_matrices",
       [](const code &qec_code, const css_noise_params &noise,
-         std::size_t num_rounds) {
-        return dem_from_css_matrices(qec_code, noise, num_rounds);
+         std::size_t num_rounds, bool z_basis) {
+        return dem_from_css_matrices(qec_code, noise, num_rounds, z_basis);
       },
       nb::arg("code"), nb::arg("noise"), nb::arg("num_rounds") = 1,
-      "Build a T-round code-capacity DEM directly from a code object.\n\n"
+      nb::arg("z_basis") = true,
+      "Build a T-round memory DEM directly from a code object.\n\n"
       "Equivalent to dem_from_css_matrices(css_matrices_from_code(code),\n"
-      "noise, num_rounds).\n\n"
+      "noise, num_rounds, z_basis).\n\n"
       "Args:\n"
       "    code:       A cudaq_qec.Code instance.\n"
       "    noise:      CssNoise instance.\n"
       "    num_rounds: Number of syndrome rounds (default 1).\n"
+      "    z_basis:    Z-basis memory if True (default), else X basis.\n"
       "Returns:\n"
       "    detector_error_model.");
 }

@@ -704,6 +704,8 @@ void bindDecoder(nb::module_ &mod) {
           "detector_error_matrix",
           [](const detector_error_model &self) -> nb::object {
             const auto &t = self.detector_error_matrix;
+            if (t.rank() != 2)
+              throw std::runtime_error("detector_error_matrix is not rank 2");
             auto rows = t.shape()[0];
             auto cols = t.shape()[1];
             size_t shape[2] = {rows, cols};
@@ -739,6 +741,9 @@ void bindDecoder(nb::module_ &mod) {
           "observables_flips_matrix",
           [](const detector_error_model &self) -> nb::object {
             const auto &t = self.observables_flips_matrix;
+            if (t.rank() != 2)
+              throw std::runtime_error(
+                  "observables_flips_matrix is not rank 2");
             auto rows = t.shape()[0];
             auto cols = t.shape()[1];
             size_t shape[2] = {rows, cols};

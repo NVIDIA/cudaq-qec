@@ -29,19 +29,22 @@ namespace cudaq::qec {
 ///         operator matrices.
 css_code_matrices css_matrices_from_code(const code &qec_code);
 
-/// @brief Build a T-round code-capacity DEM directly from a code object.
+/// @brief Build a T-round memory DEM directly from a code object.
 ///
 /// Convenience wrapper equivalent to:
-///   dem_from_css_matrices(css_matrices_from_code(qec_code), noise, num_rounds)
+///   dem_from_css_matrices(css_matrices_from_code(qec_code), noise, num_rounds,
+///                         z_basis)
 ///
 /// @param qec_code   A constructed CSS code object.
 /// @param noise      Per-qubit depolarizing noise parameters.
 /// @param num_rounds Number of syndrome measurement rounds T (default 1).
-/// @return           A T-round code-capacity DEM. See
+/// @param z_basis    Z-basis memory experiment if true (default), else X.
+/// @return           A T-round memory DEM. See
 ///                   dem_from_css_matrices(css_code_matrices, css_noise_params,
-///                   std::size_t) for full semantics.
+///                   std::size_t, bool) for full semantics.
 detector_error_model dem_from_css_matrices(const code &qec_code,
                                            const css_noise_params &noise,
-                                           std::size_t num_rounds = 1);
+                                           std::size_t num_rounds = 1,
+                                           bool z_basis = true);
 
 } // namespace cudaq::qec
