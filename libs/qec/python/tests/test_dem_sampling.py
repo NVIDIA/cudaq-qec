@@ -344,6 +344,29 @@ class TestPyTorchInput:
         with pytest.raises((RuntimeError, TypeError)):
             dem_sampling(H, 4, probs, seed=7, backend="cpu")
 
+    @pytest.mark.skipif(_HAS_TORCH and torch.cuda.is_available(),
+                        reason="Requires PyTorch without CUDA access")
+    def test_force_gpu_without_cuda(self):
+        """CPU tensors are valid here, so report the unavailable GPU."""
+        H = torch.tensor([[1]], dtype=torch.uint8, device="cpu")
+        probs = torch.tensor([0.5], dtype=torch.float64, device="cpu")
+        with pytest.raises(RuntimeError,
+                           match="GPU backend requested but unavailable"):
+            dem_sampling(H, 1, probs, seed=7, backend="gpu")
+
+    @pytest.mark.parametrize("tensor_input", ["matrix", "probabilities"])
+    def test_force_gpu_with_one_cpu_tensor(self, tensor_input):
+        """Mixed inputs fail the torch path even on a machine with CUDA."""
+        H = np.array([[1]], dtype=np.uint8)
+        probs = np.array([0.5], dtype=np.float64)
+        if tensor_input == "matrix":
+            H = torch.from_numpy(H)
+        else:
+            probs = torch.from_numpy(probs)
+        with pytest.raises(RuntimeError,
+                           match="GPU backend requested but unavailable"):
+            dem_sampling(H, 1, probs, seed=7, backend="gpu")
+
     @pytest.mark.skipif(not _HAS_RUNTIME_GPU_BACKEND,
                         reason="GPU backend unavailable in this environment")
     def test_force_gpu_backend(self):
