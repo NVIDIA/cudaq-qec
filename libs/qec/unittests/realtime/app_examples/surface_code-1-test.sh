@@ -40,6 +40,13 @@ EXTRA_CLI_ARGS=${EXTRA_CLI_ARGS:-}
 
 export CUDAQ_DEFAULT_SIMULATOR=stim
 
+# In-process host_dispatch builds decoders lazily on the first RPC; unoptimized
+# Debug builds of multi_error_lut at larger round counts can exceed the 5 s
+# default DeviceCallChannel timeout.
+if [[ "${CUDAQ_DEVICE_CALL_CHANNEL:-}" == "host_dispatch" ]]; then
+  export CUDAQ_DEVICE_CALL_TIMEOUT_MS=${CUDAQ_DEVICE_CALL_TIMEOUT_MS:-60000}
+fi
+
 NUM_SHOTS=1000
 
 # Get timestamp suffix in YYYY-MM-DD-HH-MM-SS, with random number appended using /dev/urandom.
@@ -203,6 +210,8 @@ else
     loaded=$(counts --load_dem $CHUNKS_FILE || true)
     if [[ -z "$characterized" || "$characterized" != "$loaded" ]]; then
       echo "Error: --dem_chunks at num_rounds=$rounds gave '$loaded', expected '$characterized'"
+      echo "--- dem_chunks-$FULL_SUFFIX.log ---"
+      cat "dem_chunks-$FULL_SUFFIX.log"
       return_code=1
     else
       echo "--dem_chunks at num_rounds=$rounds matches the characterized DEM"
