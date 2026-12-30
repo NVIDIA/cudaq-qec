@@ -167,13 +167,9 @@ public:
   template <typename T>
   const T get(const std::vector<std::string> &keys,
               const T &defaultValue) const {
-    for (auto &key : keys) {
-      try {
+    for (auto &key : keys)
+      if (contains(key))
         return get<T>(key);
-      } catch (...) {
-        // do nothing
-      }
-    }
     return defaultValue;
   }
 
@@ -182,13 +178,12 @@ public:
   /// @param key The key of the value to retrieve
   /// @param defaultValue The default value to return if the key is not found
   /// @return The value associated with the key or the default value
+  /// @throw std::runtime_error if the key is present but the type doesn't match
   template <typename T>
   const T get(const std::string key, const T &defaultValue) const {
-    try {
-      return get<T>(key);
-    } catch (...) {
-    }
-    return defaultValue;
+    if (!contains(key))
+      return defaultValue;
+    return get<T>(key);
   }
 
   /// @brief Get the size of the map

@@ -2468,12 +2468,11 @@ TEST(DecoderYAMLTest, ValidateCustomArgsChecksValueKinds) {
   }
 
   // A std::size_t stored under an f64 param (the generic conversion used
-  // for dicts assigned before `type` is set) is equally unreadable at
-  // emission and must be rejected too.
+  // for dicts assigned before `type` is set) reads as a double.
   cudaqx::heterogeneous_map generic;
   generic.insert("clip_value", std::size_t{2});
   config.decoder_custom_args = generic;
-  EXPECT_THROW(config.validate_custom_args(), std::runtime_error);
+  EXPECT_NO_THROW(config.validate_custom_args());
 
   // Canonically-typed values pass.
   cudaqx::heterogeneous_map good;

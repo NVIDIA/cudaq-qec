@@ -49,13 +49,13 @@ struct RelatedTypesMap<short> {
 /// @brief Specialization of RelatedTypesMap for double
 template <>
 struct RelatedTypesMap<double> {
-  using types = std::tuple<float>;
+  using types = std::tuple<float, int, long, std::size_t>;
 };
 
 /// @brief Specialization of RelatedTypesMap for float
 template <>
 struct RelatedTypesMap<float> {
-  using types = std::tuple<double>;
+  using types = std::tuple<double, int, long, std::size_t>;
 };
 
 /// @brief Specialization of RelatedTypesMap for std::string
