@@ -38,6 +38,11 @@ COLUMNS = [
     "ler",
 ]
 INDEX = {name: i for i, name in enumerate(COLUMNS)}
+CSV_ALIASES = {
+    "d": "distance",
+    "det_rounds": "detector_rounds",
+    "rounds_s": "rounds_per_second",
+}
 NUMERIC_FIELDS = {
     "p50",
     "p90",
@@ -66,6 +71,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def column_indices(header: list[str]) -> dict[str, int]:
+    """Map the benchmark's column names to the fields used by the plots."""
+    indices = {}
+    for i, name in enumerate(header):
+        field = CSV_ALIASES.get(name, name)
+        if field in indices:
+            raise ValueError(f"Duplicate CSV column: {field}")
+        indices[field] = i
+    for field in COLUMNS:
+        if field not in indices:
+            raise ValueError(f"Missing CSV column: {field}")
+    return indices
+
+
 def parse_logs(log_directory: Path) -> list[dict]:
     stream: dict[tuple, dict] = {}
 
@@ -74,29 +93,52 @@ def parse_logs(log_directory: Path) -> list[dict]:
         *sorted(log_directory.glob("log*.out")),
     ]
     for path in paths:
+        # A header applies only to its own file. Old logs can be headerless.
+        indices = INDEX
         with path.open(newline="") as handle:
-            for raw in csv.reader(handle):
-                if len(raw) < len(COLUMNS) or raw[0].strip() != "csv":
+            reader = csv.reader(handle)
+            for raw in reader:
+                if len(raw) < 2 or raw[0].strip() != "csv":
                     continue
-                if not raw[INDEX["distance"]].strip().isdigit():
+                mode = raw[1].strip()
+                if mode == "mode":
+                    try:
+                        indices = column_indices([name.strip() for name in raw])
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"{path.name}:{reader.line_num}: {exc}") from exc
                     continue
-                row = {name: raw[i].strip() for i, name in enumerate(COLUMNS)}
+                if mode != "stream":
+                    continue
+                # Preserve the legacy reader's checks for incomplete records.
+                if len(indices) == len(COLUMNS) and (
+                        len(raw) < len(COLUMNS) or
+                        not raw[indices["distance"]].strip().isdigit()):
+                    continue
+                if len(raw) != len(indices):
+                    raise ValueError(
+                        f"{path.name}:{reader.line_num}: expected {len(indices)} "
+                        f"CSV columns, got {len(raw)}. Check the CSV header.")
+                # The study compares direct decoder runs only.
+                if ("execution" in indices and
+                        raw[indices["execution"]].strip() != "decoder"):
+                    continue
+                row = {name: raw[indices[name]].strip() for name in COLUMNS}
                 for field in ("distance", "rounds", "instances", "shots"):
                     row[field] = int(row[field])
                 for field in NUMERIC_FIELDS:
                     row[field] = float(row[field])
                 row["source"] = path.name
 
-                if row["mode"] == "stream":
-                    key = (
-                        row["decoder"],
-                        row["distance"],
-                        row["rounds"],
-                        row["instances"],
-                    )
-                    # Prefer a dedicated per-run log; consolidated scheduler
-                    # output supplements keys whose log file is missing.
-                    stream.setdefault(key, row)
+                key = (
+                    row["decoder"],
+                    row["distance"],
+                    row["rounds"],
+                    row["instances"],
+                )
+                # Prefer a dedicated per-run log; consolidated scheduler
+                # output supplements keys whose log file is missing.
+                stream.setdefault(key, row)
 
     return list(stream.values())
 

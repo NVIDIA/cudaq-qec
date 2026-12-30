@@ -54,3 +54,8 @@ including the conceptual fusion-block diagram.
 It reads CSV records from both per-run `.txt` logs and consolidated
 `log*.out` files; consolidated output supplements records missing from the
 per-run logs.
+
+Keep the `csv,mode,...` header when copying benchmark output. The plotter
+uses the column names to read streaming results for direct decoder runs
+(`execution=decoder` when present). A new header starts a new section in
+the same file. Legacy 18-column logs also work without a header.
