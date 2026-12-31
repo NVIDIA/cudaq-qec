@@ -178,6 +178,12 @@ target_link_libraries(test_sparse_binary_matrix PRIVATE GTest::gtest_main
 add_dependencies(CUDAQXQECUnitTests test_sparse_binary_matrix)
 gtest_discover_tests(test_sparse_binary_matrix DISCOVERY_TIMEOUT ${CUDAQX_GTEST_DISCOVERY_TIMEOUT})
 
+add_executable(test_loss_model test_loss_model.cpp)
+target_link_libraries(test_loss_model PRIVATE GTest::gtest_main
+                                      cudaq-qec-decoders)
+add_dependencies(CUDAQXQECUnitTests test_loss_model)
+gtest_discover_tests(test_loss_model DISCOVERY_TIMEOUT ${CUDAQX_GTEST_DISCOVERY_TIMEOUT})
+
 add_executable(test_thread_pool test_thread_pool.cpp)
 target_link_libraries(test_thread_pool PRIVATE GTest::gtest_main
                                                cudaq-qec-decoders)
