@@ -107,6 +107,34 @@ Legacy convenience wrappers (delegate to ``cpu::sample_dem``; prefer the
 .. doxygenfunction:: cudaq::qec::dem_sampling(const cudaqx::tensor<uint8_t> &, std::size_t, const std::vector<double> &)
 .. doxygenfunction:: cudaq::qec::dem_sampling(const cudaqx::tensor<uint8_t> &, std::size_t, const std::vector<double> &, unsigned)
 
+.. _loss_model_cpp_api:
+
+Atom Loss Model
+===============
+
+Types for the Pauli envelope of a circuit with atom loss. The location form
+(``loss_location_model``) lists the possible loss locations of each measured
+atom. The Pauli envelope form (``pauli_envelope_model``) lists the envelope
+elements and their weights explicitly. Both forms use the detector, observable, and
+measurement indices of the lossless detector error model.
+
+.. doxygenstruct:: cudaq::qec::pauli_envelope_model
+    :members:
+
+.. doxygenstruct:: cudaq::qec::pauli_flips
+    :members:
+
+.. doxygenstruct:: cudaq::qec::loss_location
+    :members:
+
+.. doxygenstruct:: cudaq::qec::atom_record
+    :members:
+
+.. doxygenstruct:: cudaq::qec::loss_location_model
+    :members:
+
+.. doxygenfunction:: cudaq::qec::pauli_envelope_from_locations
+
 Decoder Interfaces
 ==================
 
